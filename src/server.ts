@@ -169,8 +169,28 @@ app.get('/api/projects/:id/activity', (req, res): void => {
 interface McpSession {
   transport: StreamableHTTPServerTransport;
   agentId: string;
+  lastUsedAt: number;
+  /** Open GET /mcp SSE streams – a session with a live stream is never idle. */
+  openStreams: number;
 }
 const mcpSessions = new Map<string, McpSession>();
+
+// Every session holds its own McpServer (~2.6 MB heap). Most clients never send
+// DELETE /mcp, so idle sessions are evicted from memory. The DB record stays,
+// so the next request with that session ID is auto-recovered transparently.
+const MCP_SESSION_IDLE_MS = 30 * 60 * 1000;
+setInterval(() => {
+  const cutoff = Date.now() - MCP_SESSION_IDLE_MS;
+  let evicted = 0;
+  for (const [sid, session] of mcpSessions) {
+    if (session.openStreams > 0 || session.lastUsedAt >= cutoff) continue;
+    mcpSessions.delete(sid); // delete first: onclose then keeps the DB record
+    void session.transport.close().catch(() => undefined);
+    evicted++;
+  }
+  db.pruneOldMcpSessions(30);
+  if (evicted > 0) console.info(`[MCP] Evicted ${evicted} idle session(s), ${mcpSessions.size} active`);
+}, 60 * 1000).unref();
 
 /** Validate X-Api-Key header and return the agent, or send 401/403. */
 function authenticateMcpRequest(
@@ -217,14 +237,16 @@ async function createMcpTransport(
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: isNonEmpty(reuseSessionId) ? (): string => reuseSessionId : (): string => randomUUID(),
     onsessioninitialized: (sid: string): void => {
-      mcpSessions.set(sid, { transport, agentId });
+      mcpSessions.set(sid, { transport, agentId, lastUsedAt: Date.now(), openStreams: 0 });
       db.createMcpSession(sid, agentId);
     },
   });
 
   transport.onclose = (): void => {
     const sid = transport.sessionId;
-    if (isNonEmpty(sid)) {
+    // Only a real close (DELETE / client gone) drops the DB record; an idle
+    // eviction has already removed the map entry and keeps it for recovery.
+    if (isNonEmpty(sid) && mcpSessions.get(sid)?.transport === transport) {
       mcpSessions.delete(sid);
       db.deleteMcpSession(sid);
     }
@@ -339,6 +361,7 @@ app.post('/mcp', async (req, res) => {
         mcpError(res, 403, -32002, 'Session belongs to a different agent. Use the X-Api-Key that created this session, or send a new "initialize" request to start a fresh session.', { recovery: 'send_initialize', reason: 'wrong_agent' }, reqId);
         return;
       }
+      session.lastUsedAt = Date.now();
       db.touchMcpSession(sessionId);
       await session.transport.handleRequest(req, res, req.body);
       return;
@@ -398,6 +421,11 @@ app.get('/mcp', async (req, res) => {
     mcpError(res, 403, -32002, 'Session belongs to a different agent.', { recovery: 'send_initialize', reason: 'wrong_agent' });
     return;
   }
+  session.openStreams++;
+  res.on('close', () => {
+    session.openStreams--;
+    session.lastUsedAt = Date.now();
+  });
   await session.transport.handleRequest(req, res);
 });
 
