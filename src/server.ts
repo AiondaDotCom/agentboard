@@ -31,6 +31,7 @@ import { createHtmlDraftRoutes } from './api/routes/html-drafts.js';
 import { createProcessDiagramRoutes } from './api/routes/process-diagrams.js';
 import { createRuntimeRoutes } from './api/routes/runtime.js';
 import { createAuditMiddleware } from './api/middleware/audit.js';
+import { createApiGateMiddleware, hasValidCredential, parseCookies } from './api/middleware/auth.js';
 import { loadServerConfig, localBaseUrl, describeBinding } from './config.js';
 
 const SERVER_CONFIG = loadServerConfig();
@@ -43,17 +44,6 @@ const TEN_YEARS = 10 * 365 * 24 * 3600;
 /** True for a defined, non-empty string (the old truthiness check on `string | undefined`). */
 function isNonEmpty(value: string | undefined): value is string {
   return value !== undefined && value !== '';
-}
-
-function parseCookies(header: string | undefined): Record<string, string> {
-  if (!isNonEmpty(header)) return {};
-  return Object.fromEntries(
-    header.split(';').map((c): [string, string] => {
-      // split() always yields at least one element, so the default never applies
-      const [key = '', ...rest] = c.trim().split('=');
-      return [key, rest.join('=')];
-    }),
-  );
 }
 
 /** JSON-RPC request id from an (untyped) parsed request body, if any. */
@@ -123,6 +113,15 @@ app.use('/api/runtime', createRuntimeRoutes(service));
 
 // Audit middleware – logs every API call (infrastructure, stays at HTTP layer)
 app.use('/api', createAuditMiddleware(db));
+
+// Nothing below is public: every /api call needs a browser session, an agent
+// key or the admin key (logged by the audit middleware above, also when 401).
+const credentials = {
+  hasSession: (token: string): boolean => db.hasSession(token),
+  getAgentByApiKey: (key: string): { id: string } | undefined => service.getAgentByApiKey(key),
+  getOrCreateAdminKey: (): string => service.getOrCreateAdminKey(),
+};
+app.use('/api', createApiGateMiddleware(credentials));
 
 // REST routes – all go through the service layer
 app.use('/api/agents', createAgentRoutes(service));
@@ -509,6 +508,9 @@ const schema = makeExecutableSchema({
 const wsServer = new WebSocketServer({
   server: httpServer,
   path: '/graphql',
+  // The upgrade bypasses Express, so the WebSocket needs its own check.
+  verifyClient: (info: { req: { headers: Record<string, string | string[] | undefined> } }): boolean =>
+    hasValidCredential(credentials, info.req.headers as Parameters<typeof hasValidCredential>[1]),
 } as ConstructorParameters<typeof WebSocketServer>[0]);
 
 const serverCleanup = useServer({ schema }, wsServer as unknown as Parameters<typeof useServer>[1]);
