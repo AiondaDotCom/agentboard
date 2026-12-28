@@ -260,12 +260,16 @@ async function loadProjectOverview() {
     return `
       <td>
         <div class="overview-project-name">${escapeHtml(p.name)}</div>
-        <div class="overview-project-id" title="${t('Click to copy full ID')}" onclick="event.stopPropagation(); copyId('${p.id}', this)">${p.id}</div>
+        <div class="overview-project-id" title="${t('Click to copy full ID')}" data-action="copy-id">${p.id}</div>
         ${p.description ? `<div class="overview-project-desc">${escapeHtml(p.description)}</div>` : ''}
       </td>
       <td class="overview-cols">${chips}</td>
       <td class="overview-count col-total">${total}</td>
     `;
+  }
+
+  function bindOverviewRow(row, p) {
+    bindActions(row, { 'copy-id': (el) => copyId(p.id, el) });
   }
 
   // Check if we can do an in-place update (same projects, same order)
@@ -279,6 +283,7 @@ async function loadProjectOverview() {
       if (prevOverviewStats[p.id] === newStats[p.id]) return;
       const row = existingRows[i];
       row.innerHTML = buildRowHtml(p);
+      bindOverviewRow(row, p);
       row.classList.add('overview-flash');
       row.addEventListener('animationend', () => row.classList.remove('overview-flash'), { once: true });
     });
@@ -293,6 +298,7 @@ async function loadProjectOverview() {
         selectProject(p.id, p.name);
       };
       tr.innerHTML = buildRowHtml(p);
+      bindOverviewRow(tr, p);
 
       const isNew = !!prevOverviewStats[p.id] === false && Object.keys(prevOverviewStats).length > 0;
       if (isNew) {
@@ -748,11 +754,11 @@ function createTicketCard(ticket) {
   const depBadge = deps.length > 0
     ? `<span class="ticket-deps ${openDeps.length > 0 ? 'deps-open' : 'deps-done'}"
          title="${t('Depends on {count} tickets ({open} unfinished) – click to show arrows', { count: deps.length, open: openDeps.length })}"
-         onclick="event.stopPropagation(); toggleDependencyArrows('${ticket.id}')">&#x2B07;&#xFE0F; ${openDeps.length > 0 ? `${openDeps.length}/${deps.length}` : deps.length}</span>`
+         data-action="toggle-dependencies">&#x2B07;&#xFE0F; ${openDeps.length > 0 ? `${openDeps.length}/${deps.length}` : deps.length}</span>`
     : '';
 
   card.innerHTML = `
-    <div class="ticket-id" title="${t('Click to copy full ID')}" onclick="event.stopPropagation(); copyId('${ticket.id}', this)">${ticket.id}</div>
+    <div class="ticket-id" title="${t('Click to copy full ID')}" data-action="copy-id">${ticket.id}</div>
     <div class="ticket-title"><button type="button" class="ticket-open" title="${t('Open ticket')}">${escapeHtml(ticket.title)}</button></div>
     ${ticket.blockedReason ? `<div class="ticket-blocked" title="${t('Blocked reason')}">&#x26d4; ${escapeHtml(ticket.blockedReason)}</div>` : ''}
     ${ticket.description ? `<div class="ticket-desc">${escapeHtml(plainPreview(ticket.description))}</div>` : ''}
@@ -767,11 +773,18 @@ function createTicketCard(ticket) {
     </div>
     <div class="ticket-actions">
       ${isDone
-        ? `<button class="btn-small btn-open" onclick="event.stopPropagation(); openTicket('${ticket.projectId}', '${ticket.id}')">${t('Reopen')}</button>`
-        : `<button class="btn-small btn-close" onclick="event.stopPropagation(); closeTicket('${ticket.projectId}', '${ticket.id}')">${t('Close')}</button>`
+        ? `<button class="btn-small btn-open" data-action="reopen">${t('Reopen')}</button>`
+        : `<button class="btn-small btn-close" data-action="close">${t('Close')}</button>`
       }
     </div>
   `;
+
+  bindActions(card, {
+    'copy-id': (el) => copyId(ticket.id, el),
+    'toggle-dependencies': () => toggleDependencyArrows(ticket.id),
+    'reopen': () => openTicket(ticket.projectId, ticket.id),
+    'close': () => closeTicket(ticket.projectId, ticket.id),
+  });
 
   card.style.cursor = 'pointer';
   card.addEventListener('click', () => openModal(ticket.projectId, ticket.id));
@@ -853,7 +866,6 @@ document.addEventListener('click', (e) => {
 window.addEventListener('resize', clearDependencyArrows);
 window.addEventListener('scroll', clearDependencyArrows, true);
 
-window.toggleDependencyArrows = toggleDependencyArrows;
 
 function activityText(activity) {
   if (i18n.language === 'en') return activity.details;
@@ -986,8 +998,6 @@ async function moveTicketToProject(projectId, ticketId, targetProjectId) {
   return body;
 }
 
-window.closeTicket = closeTicket;
-window.openTicket = openTicket;
 
 // ---------------------------------------------------------------------------
 // Ticket Detail Modal
@@ -1393,9 +1403,6 @@ function refreshOpenModal() {
   });
 }
 
-window.openModal = openModal;
-window.closeModal = closeModal;
-window.switchTab = switchTab;
 
 // ---------------------------------------------------------------------------
 // Columns Editor Modal (per-project board columns)
@@ -1418,10 +1425,15 @@ function columnEditorRow(col) {
     <span class="columns-editor-drag">&#x2630;</span>
     <input type="text" class="columns-editor-title" aria-label="${t('Column name')}" value="${escapeHtml(col.title)}" placeholder="${t('Column name')}" maxlength="50">
     <span class="columns-editor-id">${col.id ? escapeHtml(col.id) : ''}</span>
-    <button class="btn-small" title="${t('Move up')}" onclick="moveColumnRow(this, -1)">&#x25B2;</button>
-    <button class="btn-small" title="${t('Move down')}" onclick="moveColumnRow(this, 1)">&#x25BC;</button>
-    <button class="btn-small btn-remove-column" title="${t('Remove column')}" onclick="this.closest('.columns-editor-row').remove()">&#x2715;</button>
+    <button class="btn-small" title="${t('Move up')}" data-action="move-up">&#x25B2;</button>
+    <button class="btn-small" title="${t('Move down')}" data-action="move-down">&#x25BC;</button>
+    <button class="btn-small btn-remove-column" title="${t('Remove column')}" data-action="remove">&#x2715;</button>
   `;
+  bindActions(row, {
+    'move-up': () => moveColumnRow(row, -1),
+    'move-down': () => moveColumnRow(row, 1),
+    'remove': () => row.remove(),
+  });
   return row;
 }
 
@@ -1444,8 +1456,7 @@ function addColumnRow() {
   document.getElementById('columns-editor-list').appendChild(columnEditorRow({ id: '', title: '' }));
 }
 
-function moveColumnRow(btn, direction) {
-  const row = btn.closest('.columns-editor-row');
+function moveColumnRow(row, direction) {
   const sibling = direction < 0 ? row.previousElementSibling : row.nextElementSibling;
   if (!sibling) return;
   if (direction < 0) row.parentNode.insertBefore(row, sibling);
@@ -1494,11 +1505,6 @@ async function saveColumns() {
   }
 }
 
-window.openColumnsModal = openColumnsModal;
-window.closeColumnsModal = closeColumnsModal;
-window.addColumnRow = addColumnRow;
-window.moveColumnRow = moveColumnRow;
-window.saveColumns = saveColumns;
 
 // ---------------------------------------------------------------------------
 // Agents Modal (show API keys)
@@ -1528,8 +1534,9 @@ async function openAgentsModal() {
           <div class="agent-row-key">${escapeHtml(a.apiKey)}</div>
           <div class="agent-row-meta">ID: ${a.id} &middot; ${t('Created')}: ${formatTime(a.createdAt)}</div>
         </div>
-        <button class="btn-copy" onclick="copyApiKey(this, '${escapeHtml(a.apiKey)}')">${t('Copy')}</button>
+        <button class="btn-copy" data-action="copy-key">${t('Copy')}</button>
       `;
+      bindActions(row, { 'copy-key': (el) => copyApiKey(el, a.apiKey) });
       list.appendChild(row);
     });
   } catch {
@@ -1565,10 +1572,6 @@ function copyId(fullId, el) {
   });
 }
 
-window.openAgentsModal = openAgentsModal;
-window.closeAgentsModal = closeAgentsModal;
-window.copyApiKey = copyApiKey;
-window.copyId = copyId;
 
 // ---------------------------------------------------------------------------
 // Agent access indicator (briefly shows who is reading or changing a ticket)
@@ -1879,12 +1882,52 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+// Tickets and comments are untrusted: agents and API clients write them, the
+// admin's browser renders them. Only formatting survives. No class, id, style
+// or data-* attributes, so content cannot imitate or restyle parts of the UI.
+const MARKDOWN_SANITIZER = {
+  ALLOWED_TAGS: [
+    'a', 'b', 'blockquote', 'br', 'code', 'del', 'details', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'hr', 'i', 'img', 'input', 'kbd', 'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'summary', 'sup',
+    'table', 'tbody', 'td', 'th', 'thead', 'tr', 'u', 'ul',
+  ],
+  ALLOWED_ATTR: ['align', 'alt', 'checked', 'colspan', 'disabled', 'height', 'href', 'rowspan', 'src', 'start', 'title', 'type', 'width'],
+  ALLOW_ARIA_ATTR: false,
+  ALLOW_DATA_ATTR: false,
+};
+
+// The only input Markdown produces is the disabled checkbox of a task list.
+function dropNonTaskInputs(node) {
+  if (node.nodeName === 'INPUT' && !(node.getAttribute('type') === 'checkbox' && node.hasAttribute('disabled'))) {
+    node.remove();
+  }
+}
+
 function renderMarkdown(text) {
   if (!text) return '';
-  if (typeof marked !== 'undefined' && marked.parse) {
-    return marked.parse(text, { breaks: true });
+  // Without the sanitizer show plain text, never raw HTML.
+  if (typeof marked === 'undefined' || typeof DOMPurify === 'undefined' || !DOMPurify.isSupported) {
+    return escapeHtml(text);
   }
-  return escapeHtml(text);
+  return DOMPurify.sanitize(marked.parse(text, { breaks: true }), MARKDOWN_SANITIZER);
+}
+
+if (typeof DOMPurify !== 'undefined' && DOMPurify.isSupported) {
+  DOMPurify.addHook('afterSanitizeAttributes', dropNonTaskInputs);
+}
+
+// Runs the handler named by data-action when an element inside root is clicked.
+// Inline onclick attributes are blocked by the Content-Security-Policy.
+function bindActions(root, handlers) {
+  root.querySelectorAll('[data-action]').forEach((el) => {
+    const handler = handlers[el.dataset.action];
+    if (!handler) return;
+    el.addEventListener('click', (event) => {
+      // Cards and rows are click targets themselves; page buttons are not.
+      if (root !== document) event.stopPropagation();
+      handler(el);
+    });
+  });
 }
 
 function formatTime(timestamp) {
@@ -1898,6 +1941,27 @@ function formatTime(timestamp) {
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+
+bindActions(document, {
+  'show-overview': () => showOverview(),
+  'edit-columns': () => openColumnsModal(),
+  'show-agents': () => openAgentsModal(),
+  'logout': () => logout(),
+  'close-ticket-modal': () => closeModal(),
+  'show-comments': () => switchTab('comments'),
+  'show-history': () => switchTab('history'),
+  'close-columns': () => closeColumnsModal(),
+  'add-column': () => addColumnRow(),
+  'save-columns': () => saveColumns(),
+  'close-agents': () => closeAgentsModal(),
+});
+document.querySelector('.logo-link').addEventListener('click', (event) => {
+  event.preventDefault();
+  showOverview();
+});
+// Clicking the backdrop (not the dialog itself) closes the dialog
+document.getElementById('columns-modal').addEventListener('click', closeColumnsModal);
+document.getElementById('agents-modal').addEventListener('click', closeAgentsModal);
 
 function hideLoading() {
   const loading = document.getElementById('loading-screen');
@@ -2005,7 +2069,6 @@ async function showOverview({ fromRoute = false, replace = false } = {}) {
   }, 5000);
 }
 
-window.showOverview = showOverview;
 
 async function init() {
   try {

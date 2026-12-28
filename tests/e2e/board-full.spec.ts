@@ -88,6 +88,8 @@ async function login(page: Page, adminKey: string): Promise<void> {
   await page.fill('#password', adminKey);
   await page.click('.btn-login');
   await page.waitForURL(/\/(?:index\.html)?$/);
+  // Leaving while the page still loads aborts its requests and logs an error
+  await expect(page.locator('.overview-project-name, .column').first()).toBeVisible();
 }
 
 // Navigate to a specific project on the board
@@ -376,7 +378,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('.notification-item').first()).toBeVisible();
     await page.locator('#notifications-close').click();
     await page.evaluate('ws.close()');
-    await page.waitForFunction('ws === null');
+    await expect.poll(() => page.evaluate('ws === null')).toBe(true);
     await apiCreateTicket(url, agent.apiKey, project.id, 'Created during disconnect');
     await expect(page.locator('#notification-count')).toHaveText('1');
     await page.locator('#notifications-toggle').click();
@@ -536,7 +538,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await page.locator(`[data-ticket-id="${ticket.id}"]`).click();
     await expect(page.locator('#modal-title')).toHaveText('Offline ticket');
     await page.evaluate(`ws.close();`);
-    await page.waitForFunction('ws === null');
+    await expect.poll(() => page.evaluate('ws === null')).toBe(true);
     await apiAddComment(url, agent.apiKey, project.id, ticket.id, 'Written during disconnect');
     const changed = await fetch(`${url}/api/projects/${project.id}/tickets/${ticket.id}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Api-Key': agent.apiKey },

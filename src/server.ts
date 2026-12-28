@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import express from 'express';
@@ -32,6 +33,7 @@ import { createProcessDiagramRoutes } from './api/routes/process-diagrams.js';
 import { createRuntimeRoutes } from './api/routes/runtime.js';
 import { createAuditMiddleware } from './api/middleware/audit.js';
 import { createApiGateMiddleware, hasValidCredential, parseCookies } from './api/middleware/auth.js';
+import { securityHeaders } from './api/middleware/security-headers.js';
 import { loadServerConfig, localBaseUrl, describeBinding } from './config.js';
 
 const SERVER_CONFIG = loadServerConfig();
@@ -76,6 +78,7 @@ if (isNonEmpty(envRuntimeKey)) db.setSetting('runtime_api_key', envRuntimeKey);
 // ---------------------------------------------------------------------------
 const app: express.Express = express();
 app.use(cors());
+app.use(securityHeaders);
 app.use(express.json({ limit: '12mb' }));
 
 // ---------------------------------------------------------------------------
@@ -458,7 +461,7 @@ const publicDir = path.resolve(currentDir, '..', 'public');
 
 app.use((req, res, next): void => {
   // Login page and its shared color palette are always accessible
-  if (req.path === '/login.html' || req.path === '/theme.css' || req.path === '/i18n.js') { next(); return; }
+  if (req.path === '/login.html' || req.path === '/login.js' || req.path === '/theme.css' || req.path === '/i18n.js') { next(); return; }
 
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies['agentboard_session'];
@@ -484,6 +487,15 @@ app.get('/api/notifications', (req, res): void => {
     return;
   }
   res.json(db.getBoardEvents(before));
+});
+
+// Browser libraries come from the pinned npm packages, never from a CDN
+const resolveModule = createRequire(import.meta.url).resolve;
+app.get('/vendor/marked.js', (_req, res) => {
+  res.sendFile(path.join(path.dirname(resolveModule('marked')), 'marked.umd.js'));
+});
+app.get('/vendor/dompurify.js', (_req, res) => {
+  res.sendFile(resolveModule('dompurify/dist/purify.min.js'));
 });
 
 app.use(express.static(publicDir));

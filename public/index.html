@@ -7,33 +7,34 @@
   <link rel="stylesheet" href="/theme.css">
   <script src="/i18n.js"></script>
   <link rel="stylesheet" href="/style.css">
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="/vendor/marked.js"></script>
+  <script src="/vendor/dompurify.js"></script>
   <link rel="stylesheet" href="/drafts.css">
   <link rel="stylesheet" href="/process.css">
 </head>
 <body>
   <header>
     <div class="header-left">
-      <a href="/" class="logo-link" onclick="event.preventDefault(); showOverview()" title="Back to project overview" data-i18n-title="Back to project overview">
+      <a href="/" class="logo-link" title="Back to project overview" data-i18n-title="Back to project overview">
         <img src="/aionda_logo.png" alt="Aionda" class="logo-img">
       </a>
-      <button type="button" class="logo-text" onclick="showOverview()">AI agentboard</button>
+      <button type="button" class="logo-text" data-action="show-overview">AI agentboard</button>
     </div>
     <div class="header-right">
       <div class="ticket-search" role="search">
         <input type="search" id="ticket-search-input" class="ticket-search-input" placeholder="Search ticket ID or title" data-i18n-placeholder="Search ticket ID or title" aria-label="Search tickets" data-i18n-aria-label="Search tickets" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="ticket-search-results" aria-autocomplete="list">
         <ul id="ticket-search-results" class="ticket-search-results" role="listbox" hidden></ul>
       </div>
-      <button type="button" id="current-project-name" class="current-project-name" style="display:none" onclick="showOverview()"></button>
-      <button id="edit-columns-btn" data-i18n="⚙ Columns" class="btn-small btn-edit-columns" style="display:none" onclick="openColumnsModal()" title="Configure the board columns of this project" data-i18n-title="Configure the board columns of this project">&#9881;&#65039; Columns</button>
+      <button type="button" id="current-project-name" class="current-project-name" style="display:none" data-action="show-overview"></button>
+      <button id="edit-columns-btn" data-i18n="⚙ Columns" class="btn-small btn-edit-columns" style="display:none" data-action="edit-columns" title="Configure the board columns of this project" data-i18n-title="Configure the board columns of this project">&#9881;&#65039; Columns</button>
       <span id="runtime-status" class="runtime-status runtime-offline" title="No current runtime heartbeat" data-i18n-title="No current runtime heartbeat"><span class="runtime-dot"></span><span id="runtime-status-text" data-i18n="0 AIs working">0 AIs working</span></span>
-      <button type="button" id="agent-count" class="badge" onclick="openAgentsModal()" title="Show registered agents &amp; API keys" data-i18n-title="Show registered agents &amp; API keys">0 agents</button>
+      <button type="button" id="agent-count" class="badge" data-action="show-agents" title="Show registered agents &amp; API keys" data-i18n-title="Show registered agents &amp; API keys">0 agents</button>
       <button id="settings-toggle" class="settings-toggle btn-small" aria-label="Settings" title="Settings" data-i18n-aria-label="Settings" data-i18n-title="Settings" aria-haspopup="dialog" aria-controls="settings-dialog" aria-expanded="false"><span aria-hidden="true">&#9881;</span></button>
       <button id="notifications-toggle" class="notification-bell btn-small" aria-label="Notifications" aria-controls="notifications-panel" aria-expanded="false" data-i18n-aria-label="Notifications">
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
         <span id="notification-count" class="notification-count" hidden></span>
       </button>
-      <button id="logout-btn" class="btn-logout" onclick="logout()" title="Sign out" data-i18n-title="Sign out" data-i18n="Sign out">Sign out</button>
+      <button id="logout-btn" class="btn-logout" data-action="logout" title="Sign out" data-i18n-title="Sign out" data-i18n="Sign out">Sign out</button>
     </div>
   </header>
 
@@ -51,7 +52,7 @@
     <select id="ui-language" data-language-select aria-label="Language" data-i18n-aria-label="Language"><option value="en">English</option><option value="de">Deutsch</option></select>
     <label for="ui-theme" data-i18n="Appearance">Appearance</label>
     <select id="ui-theme" aria-label="Appearance" data-i18n-aria-label="Appearance"><option value="system" data-i18n="System">System</option><option value="light" data-i18n="Light">Light</option><option value="dark" data-i18n="Dark">Dark</option></select>
-    <button type="button" class="btn-logout settings-logout" onclick="logout()" data-i18n="Sign out">Sign out</button>
+    <button type="button" class="btn-logout settings-logout" data-action="logout" data-i18n="Sign out">Sign out</button>
   </dialog>
   <dialog id="language-welcome" class="language-welcome"><h2>Language / Sprache</h2><p data-i18n="Choose your language">Choose your language</p><select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select><button id="language-continue" class="btn-small" data-i18n="Continue">Continue</button></dialog>
 
@@ -64,7 +65,7 @@
       <div class="modal-header">
         <span class="modal-header-ref"><span id="modal-ticket-id" class="modal-ticket-id"></span><span id="modal-header-title" class="modal-header-title"></span></span>
         <button id="ticket-fullpage" class="modal-fullpage" type="button" aria-pressed="false" aria-label="Open ticket as full page" title="Open ticket as full page"><span aria-hidden="true">&#x2922;</span></button>
-        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" onclick="closeModal()">&times;</button>
+        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" data-action="close-ticket-modal">&times;</button>
       </div>
 
       <div class="modal-body">
@@ -88,8 +89,8 @@
           <div id="modal-deps" class="modal-deps" style="display:none"></div>
 
           <div class="modal-tabs">
-            <button class="modal-tab active" data-tab="comments" onclick="switchTab('comments')" data-i18n="Comments">Comments</button>
-            <button class="modal-tab" data-tab="history" onclick="switchTab('history')" data-i18n="History">History</button>
+            <button class="modal-tab active" data-tab="comments" data-action="show-comments" data-i18n="Comments">Comments</button>
+            <button class="modal-tab" data-tab="history" data-action="show-history" data-i18n="History">History</button>
           </div>
 
           <div id="tab-comments" class="modal-tab-content">
@@ -203,31 +204,31 @@
   </div>
 
   <!-- Columns Editor Modal -->
-  <div id="columns-modal" class="modal-overlay hidden" onclick="closeColumnsModal(event)">
-    <div class="modal" onclick="event.stopPropagation()">
+  <div id="columns-modal" class="modal-overlay hidden">
+    <div class="modal">
       <div class="modal-header">
         <div><span class="modal-title" style="font-size:18px" data-i18n="Board Columns">Board Columns</span></div>
-        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" onclick="closeColumnsModal()">&times;</button>
+        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" data-action="close-columns">&times;</button>
       </div>
       <p style="color:var(--text-dim);font-size:13px;margin-bottom:16px" data-i18n="Configure the columns of this board. The first column is where new tickets land, the last column counts as finished. Columns that still contain tickets cannot be removed.">
         Configure the columns of this board. The first column is where new tickets land, the last column counts as finished. Columns that still contain tickets cannot be removed.
       </p>
       <div id="columns-editor-list" class="columns-editor-list"></div>
-      <button class="btn-small" onclick="addColumnRow()" data-i18n="+ Add column">+ Add column</button>
+      <button class="btn-small" data-action="add-column" data-i18n="+ Add column">+ Add column</button>
       <div id="columns-error" class="columns-error" style="display:none"></div>
       <div class="columns-editor-actions">
-        <button class="btn-small" onclick="closeColumnsModal()" data-i18n="Cancel">Cancel</button>
-        <button class="btn-small btn-save-columns" onclick="saveColumns()" data-i18n="Save">Save</button>
+        <button class="btn-small" data-action="close-columns" data-i18n="Cancel">Cancel</button>
+        <button class="btn-small btn-save-columns" data-action="save-columns" data-i18n="Save">Save</button>
       </div>
     </div>
   </div>
 
   <!-- Agents Modal (API keys) -->
-  <div id="agents-modal" class="modal-overlay hidden" onclick="closeAgentsModal(event)">
-    <div class="modal" onclick="event.stopPropagation()">
+  <div id="agents-modal" class="modal-overlay hidden">
+    <div class="modal">
       <div class="modal-header">
         <div><span class="modal-title" style="font-size:18px" data-i18n="Registered Agents">Registered Agents</span></div>
-        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" onclick="closeAgentsModal()">&times;</button>
+        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" data-action="close-agents">&times;</button>
       </div>
       <p style="color:var(--text-dim);font-size:13px;margin-bottom:16px" data-i18n="Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.">Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.</p>
       <div id="agents-list" class="agents-list"></div>
