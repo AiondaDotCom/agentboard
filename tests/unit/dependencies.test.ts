@@ -159,8 +159,8 @@ describe('Ticket dependencies – service layer', () => {
 
       // Setting other fields without a column change is fine
       expect(service.updateTicket(projectId, b.id, { title: 'B2' }).title).toBe('B2');
-      // Reopen (move to first column) is always allowed
-      expect(service.openTicket(projectId, b.id).column).toBe('concept_backlog');
+      // Reopening stays possible: rework is gated, so it waits in the backlog
+      expect(service.openTicket(projectId, b.id).column).toBe('backlog');
     });
 
     // Every column of a board, split into free and gated for a ticket with an

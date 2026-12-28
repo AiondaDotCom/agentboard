@@ -210,6 +210,30 @@ describe('Project columns – service layer', () => {
       expect(service.openTicket(projectId, t.id).column).toBe('todo');
     });
 
+    // Reopening resumes work, creating starts it: only the target differs.
+    it.each([
+      ['rework before backlog', ['concept_backlog', 'backlog', 'in_progress', 'rework', 'done'], 'rework'],
+      ['backlog without rework', ['concept_backlog', 'backlog', 'in_progress', 'done'], 'backlog'],
+      ['first column without both', ['idea', 'in_progress', 'done'], 'idea'],
+      ['never the finished column', ['idea', 'backlog', 'rework'], 'backlog'],
+    ])('reopen: %s', (_name, ids, target) => {
+      const board = service.createProject('b', '', null, ids.map((id) => ({ id, title: id }))).id;
+      const t = service.createTicket(board, 'a');
+      expect(t.column).toBe(ids[0]);
+      service.closeTicket(board, t.id);
+      expect(service.openTicket(board, t.id).column).toBe(target);
+    });
+
+    it('reopen: waits before in_progress while a dependency is unfinished', () => {
+      const board = service.createProject('b').id;
+      const dep = service.createTicket(board, 'dep', '', 'done');
+      const t = service.createTicket(board, 'a', '', 'done', null, null, null, [dep.id]);
+      expect(service.openTicket(board, t.id).column).toBe('rework');
+      service.closeTicket(board, t.id);
+      service.openTicket(board, dep.id);
+      expect(service.openTicket(board, t.id).column).toBe('backlog');
+    });
+
     it('group claim is released when tickets reach the custom last column', () => {
       const agentA = db.createAgent('a').id;
       const agentB = db.createAgent('b').id;

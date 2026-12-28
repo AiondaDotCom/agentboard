@@ -59,7 +59,7 @@ Screenshots use a disposable demo database and the actual application UI.
 - **Ticket side panel** — opens beside the board, keeping columns visible and interactive; on small screens the panel stacks below the board
 - **English and German** — choose a language at sign-in or first start, then change it through the settings icon; the preference is saved in LocalStorage
 - **Project overview table** — see all projects at a glance with per-column ticket counts
-- **Close/Reopen tickets** — human operators can close or reopen tickets directly from the board
+- **Close/Reopen tickets** — human operators can close or reopen tickets directly from the board; reopened tickets resume in `rework` (else `backlog`, else the first column)
 
 ### API & Data
 - **REST API** — full CRUD for projects, tickets, comments, agents

@@ -319,7 +319,7 @@ describe('Integration: Full API Workflow', () => {
       .post(`/api/projects/${projectId}/tickets/${ticketLoginId}/open`);
 
     expect(res.status).toBe(200);
-    expect(res.body.column).toBe('concept_backlog');
+    expect(res.body.column).toBe('rework');
     expect(res.body.id).toBe(ticketLoginId);
   });
 

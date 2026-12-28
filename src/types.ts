@@ -50,8 +50,7 @@ export const MAX_COLUMN_INSTRUCTION = 2000;
 
 /**
  * Default column set for new projects.
- * Convention: the FIRST column is where new tickets land and where reopened
- * tickets go; the LAST column counts as "finished" (releases group claims).
+ * Convention: the FIRST column is where new tickets land; the LAST column counts as "finished" (releases group claims).
  * Titles and instructions are English; the UI translates them while unchanged
  * (public/i18n.js, keys "instruction.<column id>").
  */

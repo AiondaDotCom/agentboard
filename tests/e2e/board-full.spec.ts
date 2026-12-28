@@ -599,10 +599,14 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('[data-column="backlog"] .ticket-card')).toHaveCount(0);
 
-    // Reopen → ticket moves back to backlog
+    // Reopen → ticket resumes in rework
     await page.click('[data-column="done"] .btn-open');
-    await expect(page.locator('[data-column="concept_backlog"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('[data-column="rework"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(0);
+
+    // The notification names the target column
+    await page.locator('#notifications-toggle').click();
+    await expect(page.locator('.notification-message').first()).toHaveText('Ticket “Toggle Task” was moved to Rework.');
   });
 
   // -------------------------------------------------------------------------
@@ -1171,7 +1175,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
 
     // Reopen the ticket
     await page.click('[data-column="done"] .btn-open');
-    await expect(page.locator('[data-column="concept_backlog"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('[data-column="rework"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
 
     // Open agents modal
     await page.click('#agent-count');

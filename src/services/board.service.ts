@@ -63,6 +63,17 @@ function waitingColumns(project: Project): Column[] {
   return project.columns.slice(0, Math.max(work, 1)).map((c) => c.id);
 }
 
+/**
+ * Where a reopened ticket goes: its concept was settled, the work was not. So it
+ * resumes in `rework`, else in `backlog`, else in the first column. The finished
+ * column is no target, and with unfinished dependencies only waiting columns are.
+ */
+function reopenColumn(project: Project, hasOpenDependencies: boolean): Column {
+  const { first, last } = columnBounds(project);
+  const allowed = hasOpenDependencies ? waitingColumns(project) : project.columns.map((c) => c.id);
+  return ['rework', 'backlog'].find((id) => id !== last && allowed.includes(id)) ?? first;
+}
+
 /** The column's instruction as a response field; empty when it has none. */
 function instructionOf(project: Project, column: Column): WithColumnInstruction {
   const instruction = project.columns.find((c) => c.id === column)?.instruction;
@@ -821,13 +832,13 @@ export class BoardService {
   openTicket(projectId: string, ticketId: string): Ticket {
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
-    const firstColumn = columnBounds(project).first;
+    const column = reopenColumn(project, this.unfinishedDependencies(project, resolved.dependsOn).length > 0);
 
-    const ticket = this.db.moveTicket(projectId, resolved.id, firstColumn, null);
+    const ticket = this.db.moveTicket(projectId, resolved.id, column, null);
     if (!ticket) throw new NotFoundError('Ticket not found');
 
     this.boardEvent('ticket_moved', null, ticket);
-    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human reopened \u2192 ${firstColumn}`);
+    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human reopened \u2192 ${column}`);
 
     pubsub.publish(EVENTS.TICKET_MOVED, {
       ticketMoved: ticket,
@@ -1304,6 +1315,13 @@ export class BoardService {
     }
   }
 
+  private unfinishedDependencies(project: Project, dependsOn: string[]): Ticket[] {
+    const doneColumn = columnBounds(project).last;
+    return dependsOn
+      .map((id) => this.db.getTicket(project.id, id))
+      .filter((t): t is Ticket => t !== undefined && t.column !== doneColumn);
+  }
+
   /**
    * Dependency gate: a ticket with unfinished dependencies may only live in the
    * waiting columns of its board (see waitingColumns). Any other move is refused
@@ -1320,10 +1338,7 @@ export class BoardService {
     const waiting = waitingColumns(project);
     if (waiting.includes(targetColumn)) return;
 
-    const open = dependsOn
-      .map((id) => this.db.getTicket(project.id, id))
-      .filter((t): t is Ticket => t !== undefined && t.column !== doneColumn);
-
+    const open = this.unfinishedDependencies(project, dependsOn);
     if (open.length === 0) return;
 
     const list = open

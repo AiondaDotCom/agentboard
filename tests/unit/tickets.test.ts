@@ -357,12 +357,12 @@ describe('Ticket Routes', () => {
       expect(res.body.column).toBe('done');
     });
 
-    it('should open a ticket (move to the first column)', async () => {
+    it('should reopen a ticket into rework', async () => {
       const ticket = db.createTicket(projectId, 'Done Task', '', 'done');
       const res = await request(app)
         .post(`/api/projects/${projectId}/tickets/${ticket.id}/open`);
       expect(res.status).toBe(200);
-      expect(res.body.column).toBe('concept_backlog');
+      expect(res.body.column).toBe('rework');
     });
 
     it('should return 404 for nonexistent ticket on close', async () => {
