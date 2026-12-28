@@ -4,13 +4,19 @@
 
 import type { AgentboardDB } from '../db/database.js';
 import type { Ticket } from '../types.js';
+import type { StoredEntry } from '../db/e2e-store.js';
 import { pubsub, EVENTS } from './pubsub.js';
 
 interface SubscriptionArgs {
   projectId: string;
 }
 
-// Define resolver return type to satisfy strict TypeScript
+/** What the connection may do. Asked again for every event. */
+export interface GraphqlContext {
+  readonly canReadEncrypted?: (projectId: string) => boolean;
+  readonly isPerson?: () => boolean;
+}
+
 export function createResolvers(db: AgentboardDB): Record<string, unknown> {
   return {
     Query: {
@@ -91,12 +97,26 @@ export function createResolvers(db: AgentboardDB): Record<string, unknown> {
           pubsub.asyncIterableIterator(EVENTS.TICKET_VIEWED, (payload) => (payload as { projectId: string }).projectId === args.projectId),
       },
       auditAdded: {
-        subscribe: (): AsyncIterableIterator<Record<string, unknown>> =>
-          pubsub.asyncIterableIterator(EVENTS.AUDIT_ADDED),
+        // Names ids and contents of everything, so it is for people only, like GET /api/audit
+        subscribe: (_: unknown, _args: unknown, context: GraphqlContext): AsyncIterableIterator<Record<string, unknown>> => {
+          const mayRead = (): boolean => context.isPerson?.() === true;
+          if (!mayRead()) throw new Error('Only a signed-in person can do this');
+          return pubsub.asyncIterableIterator(EVENTS.AUDIT_ADDED, mayRead);
+        },
       },
       runtimeStatusChanged: {
         subscribe: (): AsyncIterableIterator<Record<string, unknown>> =>
           pubsub.asyncIterableIterator(EVENTS.RUNTIME_STATUS_CHANGED),
+      },
+      encryptedEntryAdded: {
+        subscribe: (_: unknown, args: SubscriptionArgs, context: GraphqlContext): AsyncIterableIterator<Record<string, unknown>> => {
+          const mayRead = (): boolean => context.canReadEncrypted?.(args.projectId) === true;
+          if (!mayRead()) throw new Error('Project not found');
+          return pubsub.asyncIterableIterator(EVENTS.ENCRYPTED_ENTRY_ADDED, (payload) => payload['projectId'] === args.projectId && mayRead());
+        },
+        resolve: ({ projectId, stored }: { projectId: string; stored: StoredEntry }) => ({
+          projectId, seq: stored.entry.seq, entry: JSON.stringify(stored.entry), contents: JSON.stringify(stored.contents),
+        }),
       },
     },
   };

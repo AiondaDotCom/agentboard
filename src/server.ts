@@ -21,13 +21,15 @@ import { AgentboardDB } from './db/database.js';
 import { BoardService } from './services/board.service.js';
 import { registerMcpTools, MCP_INSTRUCTIONS } from './mcp-server.js';
 import { typeDefs } from './graphql/schema.js';
-import { createResolvers } from './graphql/resolvers.js';
+import { createResolvers, type GraphqlContext } from './graphql/resolvers.js';
 import { createAgentRoutes } from './api/routes/agents.js';
 import { createProjectRoutes } from './api/routes/projects.js';
 import { createTicketRoutes, createHumanTicketRoutes } from './api/routes/tickets.js';
 import { createAdminRoutes } from './api/routes/admin.js';
+import { createE2eRoutes } from './api/routes/e2e.js';
 import { createProjectTrashRoutes, createTicketTrashRoutes } from './api/routes/trash.js';
 import { LiveConnections } from './api/live-connections.js';
+import { TransportEndpoint } from './api/transport.js';
 import { readEnvironmentKeys } from './credentials.js';
 import { pubsub, EVENTS } from './graphql/pubsub.js';
 import { createAuditRoutes } from './api/routes/audit.js';
@@ -36,10 +38,13 @@ import { createSearchRoutes } from './api/routes/search.js';
 import { createHtmlDraftRoutes } from './api/routes/html-drafts.js';
 import { createProcessDiagramRoutes } from './api/routes/process-diagrams.js';
 import { createRuntimeRoutes } from './api/routes/runtime.js';
+import { jsonBodies } from './api/middleware/json-bodies.js';
 import { createAuditMiddleware } from './api/middleware/audit.js';
-import { createApiGateMiddleware, createPersonAuthMiddleware, hasValidCredential, mayOpenSocket, parseCookies } from './api/middleware/auth.js';
+import { createApiGateMiddleware, createPersonAuthMiddleware, hasValidCredential, mayOpenSocket, parseCookies, isPerson } from './api/middleware/auth.js';
 import { securityHeaders } from './api/middleware/security-headers.js';
-import { databasePath, loadServerConfig, localBaseUrl, describeBinding } from './config.js';
+import { protectDatabase } from './db/file-mode.js';
+import { warnAboutProxy } from './api/middleware/proxy-warning.js';
+import { databasePath, isEncryptedOnly, loadServerConfig, localBaseUrl, describeBinding, trustedProxies } from './config.js';
 
 const SERVER_CONFIG = loadServerConfig();
 
@@ -63,6 +68,7 @@ function jsonRpcId(body: unknown): unknown {
 // ---------------------------------------------------------------------------
 // Checked before the database is opened: a short key must not change anything.
 const environmentKeys = readEnvironmentKeys();
+protectDatabase(databasePath());
 const db = new AgentboardDB(databasePath(), (['admin', 'runtime'] as const).filter((kind) => environmentKeys[kind] !== undefined), environmentKeys.admin);
 const service = new BoardService(db);
 service.applyEnvironmentKeys(environmentKeys);
@@ -94,9 +100,22 @@ setInterval(() => { liveConnections.closeInvalid(); }, 5000).unref();
 // Express
 // ---------------------------------------------------------------------------
 const app: express.Express = express();
+const proxies = trustedProxies();
+if (proxies.length > 0) app.set('trust proxy', proxies);
+app.use(warnAboutProxy());
 app.use(cors());
 app.use(securityHeaders);
-app.use(express.json({ limit: '12mb' }));
+// The same requests, encrypted once more. Before the parsers and logs below, which
+// see each request when it comes out of the encryption.
+const httpServer = createServer(app);
+const transport = new TransportEndpoint(httpServer, service.e2e.serverKeys(), {
+  isKnown: (headers): boolean => hasValidCredential(service, headers),
+  signIn: (session, input): { version: number; token: string } => service.devices.signIn(session, input),
+  credentials: (): string[] => service.credentialHashes(),
+});
+app.use('/e', transport.routes());
+if (isEncryptedOnly()) app.use(transport.refuseReadable());
+app.use(jsonBodies(service, transport.strangers));
 
 // ---------------------------------------------------------------------------
 // Auth routes (public – no session required)
@@ -133,6 +152,11 @@ app.use('/api/runtime', createRuntimeRoutes(service));
 // Bodies hold a new admin key, so these routes also stay out of the audit log
 // (the service records the change itself).
 app.use('/api/admin', createAdminRoutes(service));
+
+// Same here: the service logs kinds and ids, never encrypted bodies. Pairing
+// must work without a credential, so this is mounted before the gate and every
+// other route in it checks its caller.
+app.use('/api/e2e', createE2eRoutes(service));
 
 // Audit middleware – logs every API call (infrastructure, stays at HTTP layer)
 app.use('/api', createAuditMiddleware(db));
@@ -197,6 +221,7 @@ setInterval(() => {
     evicted++;
   }
   db.pruneOldMcpSessions(30);
+  service.operations.removeExpired();
   wipeRemovedContent();
   if (evicted > 0) console.info(`[MCP] Evicted ${evicted} idle session(s), ${mcpSessions.size} active`);
 }, 60 * 1000).unref();
@@ -515,11 +540,6 @@ app.get(/^\/projects(\/|$)/, (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// HTTP + WebSocket server
-// ---------------------------------------------------------------------------
-const httpServer = createServer(app);
-
-// ---------------------------------------------------------------------------
 // GraphQL (Apollo + graphql-ws)
 // ---------------------------------------------------------------------------
 const schema = makeExecutableSchema({
@@ -528,11 +548,13 @@ const schema = makeExecutableSchema({
 });
 
 const wsServer = new WebSocketServer({
-  server: httpServer,
+  noServer: true,
   path: '/graphql',
   // The upgrade bypasses Express, so the WebSocket needs its own check.
   verifyClient: (info: { req: IncomingMessage }): boolean => mayOpenSocket(service, info.req.headers),
 } as ConstructorParameters<typeof WebSocketServer>[0]);
+
+transport.attach(wsServer);
 
 wsServer.on('connection', (socket, req) => {
   // 4403 tells the client that signing in again is needed, not a retry.
@@ -540,7 +562,21 @@ wsServer.on('connection', (socket, req) => {
   socket.on('close', forget);
 });
 
-const serverCleanup = useServer({ schema }, wsServer as unknown as Parameters<typeof useServer>[1]);
+const serverCleanup = useServer({
+  schema,
+  context: (ctx): GraphqlContext => {
+    const { headers } = (ctx.extra as { request: IncomingMessage }).request;
+    return {
+      isPerson: (): boolean => isPerson(service, headers),
+      canReadEncrypted: (projectId): boolean => {
+        const apiKey = headers['x-api-key'];
+        if (apiKey === undefined) return hasValidCredential(service, headers) && service.e2e.canRead(projectId, 'person');
+        const agent = service.getAgentByApiKey(String(apiKey));
+        return agent !== undefined && service.e2e.canRead(projectId, { agentId: agent.id });
+      },
+    };
+  },
+}, wsServer as unknown as Parameters<typeof useServer>[1]);
 
 const apollo = new ApolloServer({
   schema,

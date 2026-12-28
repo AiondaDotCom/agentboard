@@ -163,6 +163,11 @@ describe('key command', () => {
     expect(runKeysCommand(['first-start'], { ...env, ADMIN_API_KEY: NEW_KEY }, true)).toEqual([]);
     expect(runKeysCommand(['first-start'], env, true).join()).toMatch(/admin-/);
     expect(runKeysCommand(['first-start'], env, true)).toEqual([]);
+    // What clients recognise the server by stays the same
+    const shown = runKeysCommand(['fingerprint'], env, false);
+    expect(shown.join('\n')).toMatch(/^ {2}([0-9A-F]{4} ){9}[0-9A-F]{4}$/m);
+    expect(runKeysCommand(['fingerprint'], env, false)).toEqual(shown);
+    expect(runKeysCommand(['forget-owner'], env, false).join()).toMatch(/forgotten the owner/);
   });
 
   it('refuses keys set by a variable and unknown arguments', () => {

@@ -1,8 +1,13 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { ADMIN_KEY } from './admin-key.js';
 
 const admin = { 'X-Admin-Key': ADMIN_KEY };
 const uid = (): string => `${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+
+/** With a single project the start page is its board. Two of them make it the overview. */
+async function showOverview(request: APIRequestContext): Promise<void> {
+  for (const number of [1, 2]) expect((await request.post('/api/projects', { headers: admin, data: { name: `Overview ${String(number)} ${uid()}` } })).status()).toBe(201);
+}
 
 async function login(page: Page, key = ADMIN_KEY): Promise<void> {
   await page.goto('/login.html');
@@ -51,6 +56,7 @@ test('a person adds, removes and reactivates an agent; each key is shown once', 
 });
 
 test('deleted tickets and projects can be viewed, restored and removed for good', async ({ page, request }) => {
+  await showOverview(request);
   const name = `Trash ${uid()}`;
   const project = await (await request.post('/api/projects', { headers: admin, data: { name } })).json() as { id: string };
   const agent = await (await request.post('/api/agents', { headers: admin, data: { name: `trash-${uid()}` } })).json() as { apiKey: string };
@@ -96,7 +102,8 @@ test('deleted tickets and projects can be viewed, restored and removed for good'
   expect(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
 });
 
-test('signing out in one tab sends the other tab to the login page', async ({ page, context }) => {
+test('signing out in one tab sends the other tab to the login page', async ({ page, context, request }) => {
+  await showOverview(request);
   await login(page);
   const other = await context.newPage();
   await other.goto('/');

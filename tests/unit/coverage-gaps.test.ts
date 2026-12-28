@@ -590,7 +590,7 @@ describe('GraphQL resolvers – subscriptions and field resolvers', () => {
       ['auditAdded', EVENTS.AUDIT_ADDED],
       ['runtimeStatusChanged', EVENTS.RUNTIME_STATUS_CHANGED],
     ] as const) {
-      const it = resolvers.Subscription[field].subscribe();
+      const it = resolvers.Subscription[field].subscribe(null, {}, { isPerson: () => true });
       const pending = it.next();
       pubsub.publish(event, { anything: true });
       expect((await pending).value).toEqual({ anything: true });

@@ -65,7 +65,7 @@ export interface DraftPresentation extends Omit<DraftVersion, 'html'> {
   instructions: string;
 }
 
-function text(value: unknown, name: string, max: number): string {
+export function text(value: unknown, name: string, max: number): string {
   if (
     typeof value !== 'string' ||
     !value.trim() ||
@@ -178,6 +178,93 @@ export function staticHtml(html: string): string {
   });
 }
 
+/** The page of a preview: cleaned, without scripts. Always sent with `PREVIEW_CSP`. */
+export function previewPage(html: string, dark: boolean): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{color-scheme:${dark ? 'dark' : 'light'};min-height:100%;background:${dark ? '#1c1c1e' : '#ffffff'}}body{margin:0;background:${dark ? '#1c1c1e' : '#ffffff'};color:${dark ? '#f5f5f7' : '#1c1c1e'};font-family:system-ui}</style></head><body>${staticHtml(html)}</body></html>`;
+}
+
+export function checkViewport<T extends Omit<ScreenshotInput, 'png_base64'>>(input: T | null | undefined): T {
+  if (
+    !input ||
+    !Number.isInteger(input.width) ||
+    input.width < 320 ||
+    input.width > 3840 ||
+    !Number.isInteger(input.height) ||
+    input.height < 200 ||
+    input.height > 12000 ||
+    !['light', 'dark'].includes(input.theme)
+  )
+    throw new ValidationError('Invalid screenshot viewport or theme');
+  return input;
+}
+
+/** Returns the image if it is a PNG that fits the viewport. */
+export function checkScreenshot(given: ScreenshotInput | null | undefined): Omit<ScreenshotInput, 'png_base64'> & { png: Buffer } {
+  const input = checkViewport(given);
+  const encoded = text(input.png_base64, 'png_base64', 8 * 1024 * 1024);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))
+    throw new ValidationError('Expected raw PNG base64');
+  const png = Buffer.from(encoded, 'base64');
+  if (
+    png.length < 45 ||
+    png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
+    png.subarray(12, 16).toString() !== 'IHDR' ||
+    png.subarray(-8, -4).toString() !== 'IEND'
+  )
+    throw new ValidationError('Invalid PNG');
+  const width = png.readUInt32BE(16),
+    height = png.readUInt32BE(20);
+  if (
+    width < input.width ||
+    width > input.width * 4 ||
+    height < 1 ||
+    height > 48000 ||
+    width * height > 24_000_000
+  )
+    throw new ValidationError(
+      'PNG dimensions do not match viewport or exceed limits',
+    );
+  try {
+    PNG.sync.read(png, { checkCRC: true });
+  } catch {
+    throw new ValidationError('PNG image cannot be decoded');
+  }
+  return { png, width: input.width, height: input.height, theme: input.theme };
+}
+
+/** Returns the findings if the review is supported by screenshots of this version. */
+export function checkReview(status: string, findings: string, screenshotIds: string[], visuallyInspected: unknown, available: readonly Pick<DraftScreenshot, 'id' | 'width' | 'theme'>[]): string {
+  if (
+    !['passed', 'needs_changes'].includes(status) ||
+    visuallyInspected !== true
+  )
+    throw new ValidationError(
+      'Visual inspection must be explicitly confirmed',
+    );
+  const notes = text(findings, 'findings', 10000);
+  if (
+    !Array.isArray(screenshotIds) ||
+    !screenshotIds.length ||
+    new Set(screenshotIds).size !== screenshotIds.length
+  )
+    throw new ValidationError('Actual screenshot IDs are required');
+  const shots = available.filter((s) => screenshotIds.includes(s.id));
+  if (shots.length !== screenshotIds.length)
+    throw new ValidationError('Screenshot does not belong to this version');
+  if (
+    status === 'passed' &&
+    !['light', 'dark'].every(
+      (theme) =>
+        shots.some((s) => s.theme === theme && s.width <= 600) &&
+        shots.some((s) => s.theme === theme && s.width >= 1000),
+    )
+  )
+    throw new ValidationError(
+      'Passing requires mobile and desktop screenshots in BOTH light and dark mode',
+    );
+  return notes;
+}
+
 export class HtmlDraftService {
   constructor(
     private db: AgentboardDB,
@@ -187,6 +274,7 @@ export class HtmlDraftService {
       agentId: string | null,
       detail: string,
     ) => void,
+    private requireWritable: (projectId: string) => void,
   ) {}
   private ticket(projectId: string, ticketId: string): void {
     if (!this.db.getTicket(projectId, ticketId))
@@ -260,6 +348,7 @@ export class HtmlDraftService {
     id?: string,
     expectedVersion?: number,
   ): DraftPresentation {
+    this.requireWritable(projectId);
     this.ticket(projectId, ticketId);
     const name = text(title, 'title', 200);
     const source = text(html, 'html', 512 * 1024);
@@ -303,53 +392,16 @@ export class HtmlDraftService {
     input: ScreenshotInput | null | undefined,
     agentId: string,
   ): DraftScreenshot {
+    this.requireWritable(projectId);
     this.version(projectId, ticketId, id, version);
-    if (
-      !input ||
-      !Number.isInteger(input.width) ||
-      input.width < 320 ||
-      input.width > 3840 ||
-      !Number.isInteger(input.height) ||
-      input.height < 200 ||
-      input.height > 12000 ||
-      !['light', 'dark'].includes(input.theme)
-    )
-      throw new ValidationError('Invalid screenshot viewport or theme');
-    const encoded = text(input.png_base64, 'png_base64', 8 * 1024 * 1024);
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))
-      throw new ValidationError('Expected raw PNG base64');
-    const png = Buffer.from(encoded, 'base64');
-    if (
-      png.length < 45 ||
-      png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' ||
-      png.subarray(12, 16).toString() !== 'IHDR' ||
-      png.subarray(-8, -4).toString() !== 'IEND'
-    )
-      throw new ValidationError('Invalid PNG');
-    const width = png.readUInt32BE(16),
-      height = png.readUInt32BE(20);
-    if (
-      width < input.width ||
-      width > input.width * 4 ||
-      height < 1 ||
-      height > 48000 ||
-      width * height > 24_000_000
-    )
-      throw new ValidationError(
-        'PNG dimensions do not match viewport or exceed limits',
-      );
-    try {
-      PNG.sync.read(png, { checkCRC: true });
-    } catch {
-      throw new ValidationError('PNG image cannot be decoded');
-    }
+    const { png, width, height, theme } = checkScreenshot(input);
     if (this.db.getDraftScreenshots(id, version).length >= 16)
       throw new ValidationError('At most 16 screenshots per draft version');
     const shot: DraftScreenshot = {
       id: randomUUID(),
-      width: input.width,
-      height: input.height,
-      theme: input.theme,
+      width,
+      height,
+      theme,
       agentId,
       createdAt: new Date().toISOString(),
     };
@@ -373,41 +425,13 @@ export class HtmlDraftService {
     visuallyInspected: unknown,
     agentId: string,
   ): DraftPresentation {
+    this.requireWritable(projectId);
     const draft = this.version(projectId, ticketId, id, version);
     if (this.db.latestHtmlDraft(id)?.version !== version)
       throw new ConflictError(
         'Only the latest version can receive a new review',
       );
-    if (
-      !['passed', 'needs_changes'].includes(status) ||
-      visuallyInspected !== true
-    )
-      throw new ValidationError(
-        'Visual inspection must be explicitly confirmed',
-      );
-    const notes = text(findings, 'findings', 10000);
-    if (
-      !Array.isArray(screenshotIds) ||
-      !screenshotIds.length ||
-      new Set(screenshotIds).size !== screenshotIds.length
-    )
-      throw new ValidationError('Actual screenshot IDs are required');
-    const shots = this.db
-      .getDraftScreenshots(id, version)
-      .filter((s) => screenshotIds.includes(s.id));
-    if (shots.length !== screenshotIds.length)
-      throw new ValidationError('Screenshot does not belong to this version');
-    if (
-      status === 'passed' &&
-      !['light', 'dark'].every(
-        (theme) =>
-          shots.some((s) => s.theme === theme && s.width <= 600) &&
-          shots.some((s) => s.theme === theme && s.width >= 1000),
-      )
-    )
-      throw new ValidationError(
-        'Passing requires mobile and desktop screenshots in BOTH light and dark mode',
-      );
+    const notes = checkReview(status, findings, screenshotIds, visuallyInspected, this.db.getDraftScreenshots(id, version));
     const review: DraftReview = {
       status: status as DraftReview['status'],
       findings: notes,
@@ -430,6 +454,7 @@ export class HtmlDraftService {
     id: string,
     version: number,
   ): DraftPresentation {
+    this.requireWritable(projectId);
     this.version(projectId, ticketId, id, version);
     if (this.db.latestHtmlDraft(id)?.version !== version)
       throw new ConflictError('Only the latest version can be approved');

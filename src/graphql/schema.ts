@@ -127,6 +127,14 @@ export const typeDefs = gql`
     timestamp: String!
   }
 
+  """One signed change of an encrypted project. Both fields are JSON; only members can decrypt the contents."""
+  type EncryptedEntry {
+    projectId: ID!
+    seq: Int!
+    entry: String!
+    contents: String!
+  }
+
   type Query {
     projects: [Project!]!
     project(id: ID!): Project
@@ -147,5 +155,6 @@ export const typeDefs = gql`
     ticketViewed(projectId: ID!): TicketViewEvent!
     auditAdded: AuditEntry!
     runtimeStatusChanged: RuntimeStatus!
+    encryptedEntryAdded(projectId: ID!): EncryptedEntry!
   }
 `;

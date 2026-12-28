@@ -265,10 +265,11 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
 
     const sentinel = page.locator('[data-column="done"] .done-lazy-sentinel');
     await expect(sentinel).toHaveCount(1);
-    // Loading replaces the sentinel immediately; do not wait for it to stay stable.
-    await sentinel.evaluate(element => element.scrollIntoView({ block: 'end' }));
-
-    await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(21);
+    // Loading and every live update replace the sentinel, so a found one can be gone already
+    await expect(async () => {
+      if (await sentinel.count() > 0) await sentinel.evaluate(element => element.scrollIntoView({ block: 'end' }), undefined, { timeout: 500 });
+      await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(21, { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
     await expect(sentinel).toHaveCount(0);
   });
 

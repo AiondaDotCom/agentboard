@@ -271,3 +271,41 @@ describe('deleting for good', () => {
     ]);
   });
 });
+
+describe('events of a change that is undone', () => {
+  const heard = (work: () => void): string[] => {
+    const { emitter } = pubsub as unknown as { emitter: { emit: (event: string) => boolean } };
+    const events: string[] = [];
+    const emit = vi.spyOn(emitter, 'emit').mockImplementation((event) => { events.push(event); return true; });
+    try { work(); } finally { emit.mockRestore(); }
+    return events;
+  };
+
+  it('do not go out when an agent is removed or a project comes back', () => {
+    const [first, second] = ['One', 'Two'].map((title) => service.createTicket(project.id, title)) as [Ticket, Ticket];
+    for (const { id } of [first, second]) service.assignTicket(project.id, id, hermes.id);
+    // The second of two tickets cannot be released any more
+    const assign = db.assignTicket.bind(db);
+    const failSecond = (): void => {
+      let calls = 0;
+      vi.spyOn(db, 'assignTicket').mockImplementation((...given) => { if (++calls === 2) throw new Error('Disk full'); return assign(...given); });
+    };
+    failSecond();
+    let events: string[] = [];
+    const attempt = (work: () => void): void => { events = heard(() => { expect(work).toThrow('Disk full'); }); };
+    attempt(() => { service.deactivateAgent(hermes.id); });
+    expect(events).toEqual([]);
+    expect(service.getTicket(project.id, first.id).assigneeId).toBe(hermes.id);
+    vi.restoreAllMocks();
+
+    service.deleteProject(project.id);
+    vi.spyOn(db, 'getVoidAssignments').mockReturnValue([first, second]);
+    failSecond();
+    attempt(() => { service.restoreProject(project.id); });
+    expect(events).toEqual([]);
+    expect(db.getDeletedProject(project.id)).toBeDefined();
+    vi.restoreAllMocks();
+    service.restoreProject(project.id);
+    expect(heard(() => { service.deactivateAgent(hermes.id); }).filter((event) => event === EVENTS.TICKET_UPDATED)).toHaveLength(2);
+  });
+});

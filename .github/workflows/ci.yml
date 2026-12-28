@@ -34,3 +34,5 @@ jobs:
       - run: npm run build
       # 100% coverage thresholds live in vitest.config.ts
       - run: npx vitest run --coverage
+      - run: npm run build:client
+      - run: npm run test:client

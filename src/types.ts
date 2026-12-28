@@ -143,7 +143,16 @@ export const MAX_BATCH_OPS = 100;
 export interface BatchOperation {
   op: BatchOp;
   args: Record<string, unknown>;
+  /** Made by the client, so that a repetition after a lost answer runs once. Carries its time. */
+  operationId?: string;
+  /** Id of the new project, ticket or comment, also made by the client. */
+  objectId?: string;
+  /** Id of the data the operation began with. Changes when a backup is restored. */
+  dataSet?: string;
 }
+
+/** What became of an object. `unknown`: it was never created. */
+export type ObjectState = 'live' | 'deleted' | 'purged' | 'unknown';
 
 /**
  * Per-operation outcome of a batch call. Operations run sequentially in
@@ -156,6 +165,11 @@ export interface BatchOperationResult {
   result?: unknown;
   /** Error message (present when not ok). */
   error?: string;
+  /** The operation had been executed before. `result` is the current state. */
+  repeated?: true;
+  code?: 'operation_expired' | 'data_set_changed';
+  /** With `operation_expired`: what became of the object the operation was to create. */
+  object?: ObjectState;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +221,10 @@ export interface Project {
   /** Ordered board columns. First = inbox for new tickets, last = finished. */
   columns: ColumnDef[];
   createdAt: string;
+  /** Set while an encrypted project takes this one over, and afterwards. Then nothing here can be changed. */
+  takenOver?: { readonly projectId: string; readonly status: 'running' | 'released'; readonly sourceDeleted?: true;
+    /** After a restore, several projects were released for this one, and the owner has not chosen yet. */
+    readonly candidates?: readonly string[] };
 }
 
 export interface Ticket {

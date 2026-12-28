@@ -110,6 +110,11 @@ export function mayOpenSocket(provider: ApiGateProvider, headers: IncomingHttpHe
   return hasValidCredential(provider, isForeignOrigin(headers) ? { ...headers, cookie: undefined } : headers);
 }
 
+/** For a connection that stays open: a signed-in person or the admin key. Whoever sends an agent key counts as that agent. */
+export function isPerson(provider: ApiGateProvider, headers: IncomingHttpHeaders): boolean {
+  return headers['x-api-key'] === undefined && hasValidCredential(provider, headers);
+}
+
 function sessionOf(provider: ApiGateProvider, req: Request): boolean {
   const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   return token !== undefined && token !== '' && provider.hasSession(token);

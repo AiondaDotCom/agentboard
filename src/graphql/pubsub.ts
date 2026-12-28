@@ -18,12 +18,14 @@ export const EVENTS = {
   COMMENT_ADDED: 'COMMENT_ADDED',
   AUDIT_ADDED: 'AUDIT_ADDED',
   RUNTIME_STATUS_CHANGED: 'RUNTIME_STATUS_CHANGED',
+  ENCRYPTED_ENTRY_ADDED: 'ENCRYPTED_ENTRY_ADDED',
   /** Internal: a key or session ended, close its open connections. */
   CREDENTIALS_CHANGED: 'CREDENTIALS_CHANGED',
 } as const;
 
 export class PubSub {
   private emitter: EventEmitter;
+  private held: [string, Record<string, unknown>][] | undefined;
 
   constructor() {
     this.emitter = new EventEmitter();
@@ -31,7 +33,23 @@ export class PubSub {
   }
 
   publish(event: string, payload: Record<string, unknown>): void {
-    this.emitter.emit(event, payload);
+    if (this.held !== undefined) this.held.push([event, payload]);
+    else this.emitter.emit(event, payload);
+  }
+
+  /** Holds back what `work` publishes until it is done. If it fails, nothing of it happened. Inside another one, that one has to succeed as well. */
+  afterwards<T>(work: () => T): T {
+    const outer = this.held;
+    const held: [string, Record<string, unknown>][] = [];
+    this.held = held;
+    let result: T;
+    try {
+      result = work();
+    } finally {
+      this.held = outer;
+    }
+    for (const [event, payload] of held) this.publish(event, payload);
+    return result;
   }
 
   subscribe(event: string): AsyncIterableIterator<Record<string, unknown>> {

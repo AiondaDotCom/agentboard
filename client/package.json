@@ -1,0 +1,10 @@
+{
+  "name": "@aiondadotcom/agentboard-client",
+  "version": "0.1.0",
+  "description": "Client for end-to-end encrypted Agentboard projects",
+  "type": "module",
+  "bin": { "agentboard-client": "dist/cli.js" },
+  "files": ["dist"],
+  "engines": { "node": ">=22" },
+  "license": "MIT"
+}

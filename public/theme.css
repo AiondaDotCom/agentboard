@@ -11,7 +11,7 @@
   --border: rgba(255, 255, 255, 0.07);
   --border-light: rgba(255, 255, 255, 0.12);
   --text: #eaf0f6;
-  --text-dim: #7a839a;
+  --text-dim: #98a2b8;
   --accent: #35b8c9;
   --accent-hover: #42d0e3;
   --accent-glow: rgba(53, 184, 201, 0.2);
@@ -19,7 +19,7 @@
   --magenta: #c026d3;
   --green: #34d399;
   --orange: #f59e0b;
-  --red: #ef4444;
+  --red: #f26a6a;
   --purple: #a855f7;
   --navy: #1e2240;
   --column-backlog: #64748b;
@@ -59,7 +59,7 @@
   --on-accent: #0f1219;
   --group-lightness: 55%;
   --custom-column-lightness: 65%;
-  --text-secondary: #9aa5b5;
+  --text-secondary: #a6b0c0;
 }
 
 /* Follow the operating system, including changes while the page is open. */

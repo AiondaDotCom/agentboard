@@ -107,9 +107,10 @@ function columnTitle(colId, columns) {
 }
 
 // Translate built-in labels only; custom names are user content.
+const BUILT_IN_COLUMNS = { backlog: 'Backlog', ready: 'Ready', blocked: 'Blocked', in_progress: 'In Progress', rework: 'Rework', in_review: 'In Review', done: 'Done' };
+
 function localizedColumnTitle(col) {
-  const defaults = { backlog: 'Backlog', ready: 'Ready', blocked: 'Blocked', in_progress: 'In Progress', rework: 'Rework', in_review: 'In Review', done: 'Done' };
-  return col.title === defaults[col.id] ? t(col.title) : col.title;
+  return Object.values(BUILT_IN_COLUMNS).includes(col.title) ? t(col.title) : col.title;
 }
 
 // Well-known column ids keep their theme color; custom ones get a stable hue.
@@ -123,8 +124,10 @@ const KNOWN_COLUMN_COLORS = {
   rework: 'var(--column-rework)',
 };
 
-function columnColor(colId) {
-  return KNOWN_COLUMN_COLORS[colId] || `hsl(${groupHue(colId)}, 70%, var(--custom-column-lightness))`;
+// A project that was taken over has new ids, so the title counts as well.
+function columnColor({ id, title }) {
+  const builtIn = Object.keys(BUILT_IN_COLUMNS).find((key) => BUILT_IN_COLUMNS[key] === title);
+  return KNOWN_COLUMN_COLORS[id] || KNOWN_COLUMN_COLORS[builtIn] || `hsl(${groupHue(id)}, 70%, var(--custom-column-lightness))`;
 }
 
 // Ticket priorities: weight for sorting (higher = more urgent, shown on top)
@@ -212,18 +215,19 @@ async function graphqlQuery(query) {
 }
 
 let overviewPollTimer = null;
+let isOverviewWanted = false;
 let prevOverviewStats = {}; // projectId -> JSON string of per-column counts
 
 async function loadProjectOverview() {
-  const data = await graphqlQuery(`{
+  const [data, states] = await Promise.all([graphqlQuery(`{
     projects {
       id name description
       columns { id title }
       tickets { column }
     }
-  }`);
+  }`), fetchJSON('/api/projects').catch(() => [])]);
 
-  const projects = data?.projects || [];
+  const projects = (data?.projects || []).map(p => ({ ...states.find?.(({ id }) => id === p.id), ...p }));
   const tbody = document.getElementById('overview-tbody');
   const empty = document.getElementById('overview-empty');
   const table = document.querySelector('.overview-table');
@@ -245,14 +249,14 @@ async function loadProjectOverview() {
     cols.forEach(c => { counts[c.id] = 0; });
     p.tickets.forEach(t => { if (counts[t.column] !== undefined) counts[t.column]++; });
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    newStats[p.id] = JSON.stringify({ counts, total, cols: cols.map(c => c.id) });
+    newStats[p.id] = JSON.stringify({ counts, total, badge: takeoverBadge(p), cols: cols.map(c => c.id) });
   });
 
   function buildRowHtml(p) {
     const cols = (p.columns && p.columns.length) ? p.columns : FALLBACK_COLUMNS;
-    const { counts, total } = JSON.parse(newStats[p.id]);
+    const { counts, total, badge } = JSON.parse(newStats[p.id]);
     const chips = cols.map(c => `
-      <span class="stat-chip${counts[c.id] === 0 ? ' zero' : ''}" style="--chip-color:${columnColor(c.id)}">
+      <span class="stat-chip${counts[c.id] === 0 ? ' zero' : ''}" style="--chip-color:${columnColor(c)}">
         <span class="stat-chip-label">${escapeHtml(localizedColumnTitle(c))}</span>
         <span class="overview-count">${counts[c.id]}</span>
       </span>`).join('');
@@ -262,9 +266,10 @@ async function loadProjectOverview() {
         <div class="overview-project-name">${escapeHtml(p.name)}</div>
         <div class="overview-project-id" title="${t('Click to copy full ID')}" data-action="copy-id">${p.id}</div>
         ${p.description ? `<div class="overview-project-desc">${escapeHtml(p.description)}</div>` : ''}
+        ${badge}
       </td>
       <td class="overview-cols">${chips}</td>
-      <td class="overview-count col-total">${total}</td>
+      <td class="overview-count col-total" data-unit="${t(total === 1 ? 'ticket' : 'tickets')}">${total}</td>
     `;
   }
 
@@ -312,8 +317,8 @@ async function loadProjectOverview() {
 
   prevOverviewStats = newStats;
 
-  // Auto-select if exactly one project
-  if (projects.length === 1 && !currentProjectId) {
+  // Open the only project, unless the person wants to see the overview
+  if (projects.length === 1 && !isOverviewWanted && !currentProjectId) {
     await selectProject(projects[0].id, projects[0].name, { replace: true });
   }
 
@@ -504,7 +509,7 @@ function renderBoardColumns() {
     const div = document.createElement('div');
     div.className = 'column';
     div.dataset.column = col.id;
-    div.style.setProperty('--col-color', columnColor(col.id));
+    div.style.setProperty('--col-color', columnColor(col));
     div.innerHTML = `
       <div class="column-header">
         <span class="column-title">${escapeHtml(localizedColumnTitle(col).toUpperCase())}</span>
@@ -1111,7 +1116,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
   const badge = document.getElementById('modal-column-badge');
   badge.textContent = columnTitle(ticket.column);
   badge.className = 'modal-column-badge ' + ticket.column;
-  badge.style.setProperty('--col-color', columnColor(ticket.column));
+  badge.style.setProperty('--col-color', columnColor(currentProjectColumns.find(({ id }) => id === ticket.column) ?? { id: ticket.column }));
 
   // Priority badge next to the column badge
   const prioEl = document.getElementById('modal-priority');
@@ -1217,7 +1222,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
           <span class="modal-comment-agent">\u{1f916} ${escapeHtml(a.name)}</span>
           <span class="modal-comment-time">${formatTime(c.createdAt)}</span>
         </div>
-        <div class="modal-comment-body markdown-body">${renderMarkdown(c.body)}</div>
+        ${takenOverNote(c)}<div class="modal-comment-body markdown-body">${renderMarkdown(c.body)}</div>
       `;
       commentsEl.appendChild(div);
     });
@@ -1441,8 +1446,12 @@ function columnEditorRow(col) {
   return row;
 }
 
+/** What the person has seen before changing it. The local client refuses an outdated one. */
+let shownColumns = [];
+
 function openColumnsModal() {
   if (!currentProjectId) return;
+  shownColumns = currentProjectColumns;
   const list = document.getElementById('columns-editor-list');
   list.innerHTML = '';
   currentProjectColumns.forEach(col => list.appendChild(columnEditorRow(col)));
@@ -1487,11 +1496,15 @@ async function saveColumns() {
     const res = await fetch(`/api/projects/${currentProjectId}/columns`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ columns }),
+      body: JSON.stringify({ columns, shown: shownColumns }),
     });
     const body = await res.json();
     if (!res.ok) {
       errEl.textContent = body.error || `HTTP ${res.status}`;
+      if (body.present) {
+        shownColumns = body.present.columns;
+        errEl.textContent = t('Not saved: someone else has changed the columns. They are now: {columns}. Saving again replaces them with yours.', { columns: shownColumns.map(col => col.title).join(', ') });
+      }
       errEl.style.display = 'block';
       return;
     }
@@ -1772,6 +1785,7 @@ function handleSubscriptionEvent(subId, data) {
     if (!currentProjectId) {
       loadProjectOverview();
     } else if (changed && changed.id === currentProjectId) {
+      refreshTakeover().catch(() => undefined);
       const newCols = (changed.columns && changed.columns.length) ? changed.columns : FALLBACK_COLUMNS;
       if (JSON.stringify(newCols) !== JSON.stringify(currentProjectColumns)) {
         currentProjectColumns = newCols;
@@ -1959,6 +1973,7 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
   }
 
   currentProjectId = project.id;
+  showTakeover(project);
   currentProjectName = project.name || projectName || null;
   doneTicketRenderLimit = DONE_TICKET_BATCH_SIZE;
   if (!fromRoute) navigate(projectPath(currentProjectId), { replace });
@@ -1999,7 +2014,9 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
 }
 
 async function showOverview({ fromRoute = false, replace = false } = {}) {
+  isOverviewWanted = true;
   currentProjectId = null;
+  showTakeover(null);
   currentProjectName = null;
   if (currentModalTicket) hideModal();
   if (!fromRoute) navigate('/', { replace });

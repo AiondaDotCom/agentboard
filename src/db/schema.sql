@@ -172,3 +172,135 @@ CREATE TABLE IF NOT EXISTS purged_objects (
   deletion_id TEXT NOT NULL,
   purged_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- End-to-end encrypted projects. Everything about them is in these tables: the
+-- signed list of changes, and separately the content, so that content can be
+-- removed for good without breaking the list.
+CREATE TABLE IF NOT EXISTS e2e_projects (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS e2e_entries (
+  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  operation_id TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  PRIMARY KEY (project_id, seq),
+  UNIQUE (project_id, operation_id)
+);
+
+CREATE TABLE IF NOT EXISTS e2e_contents (
+  project_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  change_index INTEGER NOT NULL,
+  -- Ticket the content belongs to, also for its comments.
+  ticket_id TEXT,
+  -- Envelopes and readable values. NULL after removal for good.
+  content TEXT,
+  PRIMARY KEY (project_id, seq, change_index),
+  FOREIGN KEY (project_id, seq) REFERENCES e2e_entries(project_id, seq) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_e2e_contents_ticket ON e2e_contents(project_id, ticket_id);
+
+-- Large encrypted content (HTML of drafts, screenshots). Entries name it by its
+-- hash. Removed together with the content of its ticket.
+CREATE TABLE IF NOT EXISTS e2e_files (
+  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+  hash TEXT NOT NULL,
+  ticket_id TEXT NOT NULL,
+  envelope TEXT NOT NULL,
+  PRIMARY KEY (project_id, hash)
+);
+CREATE INDEX IF NOT EXISTS idx_e2e_files_ticket ON e2e_files(project_id, ticket_id);
+
+CREATE TABLE IF NOT EXISTS e2e_wrapped_keys (
+  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+  epoch INTEGER NOT NULL,
+  recipient TEXT NOT NULL,
+  wrapped TEXT NOT NULL,
+  PRIMARY KEY (project_id, epoch, recipient)
+);
+
+-- Setup of an agent with a pairing code. The code itself never gets here.
+CREATE TABLE IF NOT EXISTS e2e_pairings (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  request TEXT,
+  owner_nonce TEXT,
+  agent_nonce TEXT,
+  approval TEXT,
+  rejected INTEGER NOT NULL DEFAULT 0,
+  -- Signed time of the last claim that was accepted.
+  claimed_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Agents with agentboard-client. Their API key only counts together with a
+-- signature of these keys and an access value that changes with every sign-in.
+CREATE TABLE IF NOT EXISTS agent_devices (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  keys TEXT NOT NULL,
+  current_hash TEXT,
+  previous_hash TEXT,
+  version INTEGER NOT NULL DEFAULT 0,
+  session_id TEXT,
+  used INTEGER NOT NULL DEFAULT 0,
+  blocked_at TEXT
+);
+
+-- Operations of agents that were executed, so that a repetition after a lost
+-- answer adds nothing twice. Without content, and removed after seven days.
+CREATE TABLE IF NOT EXISTS operations (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
+  time INTEGER NOT NULL,
+  op TEXT NOT NULL,
+  object_id TEXT,
+  version INTEGER,
+  -- Where the change was made, and a hash of the whole request
+  project_id TEXT NOT NULL,
+  ticket_id TEXT,
+  request TEXT NOT NULL,
+  PRIMARY KEY (agent_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_operations_time ON operations(time);
+
+-- After a backup was restored: encrypted projects whose owner has not said yet
+-- which history goes on. They accept nothing but what was lost.
+CREATE TABLE IF NOT EXISTS e2e_restores (
+  project_id TEXT PRIMARY KEY REFERENCES e2e_projects(id) ON DELETE CASCADE,
+  -- Hash of the entry the owner went back to. Later ones are not added again
+  stop_at TEXT
+);
+
+-- Signed entries of other histories. Never deleted, only their content.
+CREATE TABLE IF NOT EXISTS e2e_aside (
+  project_id TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  entry TEXT NOT NULL,
+  contents TEXT NOT NULL,
+  -- Who has delivered it, if it was an agent, and whether nobody could check it
+  agent_id TEXT,
+  unchecked INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (project_id, hash)
+);
+CREATE TABLE IF NOT EXISTS e2e_aside_keys (
+  project_id TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  wrapped TEXT NOT NULL,
+  PRIMARY KEY (project_id, hash)
+);
+
+-- Agents that may compare and deliver entries of a project, but read no content.
+CREATE TABLE IF NOT EXISTS e2e_checks (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL,
+  PRIMARY KEY (agent_id, project_id)
+);
+
+-- Agents the restore has deactivated. They keep their tickets.
+CREATE TABLE IF NOT EXISTS suspended_agents (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE
+);

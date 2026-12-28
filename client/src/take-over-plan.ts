@@ -1,0 +1,289 @@
+import { createHmac } from 'node:crypto';
+import { boundsOf, ORIGIN, type BoardTicket } from '../../src/e2e/board.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { ColumnDef } from '../../src/types.js';
+import { ownValue } from './own-value.js';
+import { message, type Message } from './message.js';
+import type { Project } from './project.js';
+import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, parse, type Names, type PlannedItem } from './take-over-attachments.js';
+
+/** What a readable project becomes in the encrypted one. Only calculates. */
+
+/** Encrypted next to the content. The owner signs it, but nobody proves what it says about the past. */
+export interface ProjectOrigin {
+  readonly id: string;
+  /** Random. All new ids follow from it, so an interrupted run finds what it has already written. */
+  readonly seed: string;
+  /** Every ticket the owner saw before the start. None of them may be missing later. */
+  readonly tickets: readonly string[];
+  /** The same for drafts, screenshots and diagrams. */
+  readonly attachments?: readonly string[];
+  /** Who keeps a group in which several agents had open tickets. */
+  readonly groups: Readonly<Record<string, string>>;
+}
+/** A ticket that was taken over as well has its new id. Any other keeps the original ones. */
+type Reference = { readonly id: string } | { readonly project: string; readonly ticket: string };
+export interface TicketOrigin {
+  readonly id: string;
+  /** Null for a person. */
+  readonly author: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly assignee: { readonly id: string; readonly name: string; readonly kept: boolean } | null;
+  readonly deletion: { readonly time: string; readonly author: string | null; readonly column: string; readonly dependsOn: readonly Reference[]; readonly neededBy: readonly Reference[] } | null;
+}
+export interface CommentOrigin { readonly id: string; readonly author: string; readonly createdAt: string }
+
+const MAX_GROUP = 200;
+const MAX_DEPENDENCIES = 100;
+/** Bytes of one ticket or comment. More does not fit into one request once it is encrypted. */
+const MAX_TEXT = 45_000_000;
+const MAX_CHANGES = 10;
+const MAX_ENTRY = 1_000_000;
+
+/** Looks random to everyone without the seed. */
+export function newId(seed: string, kind: string, id: string): string {
+  const bytes = createHmac('sha256', Buffer.from(seed, 'hex')).update(`${kind}:${id}`).digest().subarray(0, 16);
+  bytes[6] = ((bytes[6] as number) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] as number) & 0x3f) | 0x80;
+  return bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+}
+
+const last = (source: TakeoverSource): string => source.project.columns.at(-1)?.id ?? '';
+const textsOf = ({ title, description, blockedReason }: SourceTicket): Record<string, string> =>
+  ({ title, ...(description === '' ? {} : { description }), ...(blockedReason === null ? {} : { blockedReason }) });
+
+/** Dependencies first, otherwise in the order of the board. */
+function inOrder(tickets: readonly SourceTicket[]): SourceTicket[] {
+  const byId = new Map(tickets.map((ticket) => [ticket.id, ticket]));
+  const ordered = new Set<SourceTicket>();
+  const visited = new Set<string>();
+  const visit = (ticket: SourceTicket): void => {
+    if (visited.has(ticket.id)) return;
+    visited.add(ticket.id);
+    for (const id of ticket.dependsOn) {
+      const other = byId.get(id);
+      if (other !== undefined) visit(other);
+    }
+    ordered.add(ticket);
+  };
+  for (const ticket of tickets) visit(ticket);
+  return [...ordered];
+}
+
+/** Reasons why this project cannot be taken over. Known before anything is changed. */
+export function blockers(source: TakeoverSource): Message[] {
+  const found = source.tickets.flatMap(attachmentBlockers);
+  const done = new Set<string>();
+  for (const ticket of inOrder(source.tickets)) {
+    const add = (text: string, values: Message['values'] = {}): void => { found.push(message(text, { id: ticket.id, title: ticket.title, ...values })); };
+    const texts = [Object.values(textsOf(ticket)).join(''), ...ticket.comments.map((comment) => comment.body)];
+    if (texts.some((text) => Buffer.byteLength(text) > MAX_TEXT)) add('Ticket {id} "{title}" or one of its comments is larger than 45 MB');
+    if (!texts.every((text) => text.isWellFormed())) add('Ticket {id} "{title}" contains text that is not valid Unicode');
+    if ((ticket.group?.length ?? 0) > MAX_GROUP) add('The group name of ticket {id} "{title}" is longer than {most} characters', { most: MAX_GROUP });
+    if (ticket.dependsOn.length > MAX_DEPENDENCIES) add('Ticket {id} "{title}" depends on more than {most} tickets', { most: MAX_DEPENDENCIES });
+    if (!ticket.dependsOn.every((id) => done.has(id))) add('Ticket {id} "{title}" depends on itself or on a ticket outside of this project');
+    done.add(ticket.id);
+  }
+  return found;
+}
+
+/** Groups in which several members have open tickets. Reopening made that possible, encrypted projects refuse it. */
+export function contestedGroups(source: TakeoverSource, members: ReadonlySet<string>): Map<string, string[]> {
+  const claims = new Map<string, Set<string>>();
+  for (const { group, assigneeId, column, deletion } of source.tickets) {
+    if (group === null || assigneeId === null || deletion !== null || column === last(source) || !members.has(assigneeId)) continue;
+    claims.set(group, (claims.get(group) ?? new Set()).add(assigneeId));
+  }
+  return new Map([...claims].filter(([, agents]) => agents.size > 1).map(([group, agents]) => [group, [...agents]]));
+}
+
+/**
+ * Entries of a sensible size. The parts of a ticket can end up in different ones.
+ * Files travel alone: they are large, and a screenshot names the entry of its draft.
+ */
+export function inParts(items: readonly PlannedItem[]): PlannedItem[][] {
+  const parts: PlannedItem[][] = [];
+  let size = 0;
+  for (const item of items) {
+    const length = Object.values(item.texts ?? {}).reduce((sum, text) => sum + text.length, 0);
+    const part = parts.at(-1);
+    if (part === undefined || part.length === MAX_CHANGES || item.source !== undefined || part[0]?.source !== undefined || size + length > MAX_ENTRY) {
+      parts.push([item]);
+      size = length;
+    } else {
+      part.push(item);
+      size += length;
+    }
+  }
+  return parts;
+}
+
+export class TakeoverPlan implements Names {
+  private readonly names: ReadonlyMap<string, string>;
+  private readonly known: ReadonlySet<string>;
+
+  constructor(readonly source: TakeoverSource, readonly origin: ProjectOrigin, private readonly members: ReadonlySet<string>) {
+    this.names = new Map(source.agents.map(({ id, name }) => [id, name]));
+    this.known = new Set(source.tickets.map((ticket) => ticket.id));
+  }
+
+  /** New ids as well: the old ones were made from the titles. */
+  columns(): ColumnDef[] {
+    return this.source.project.columns.map(({ id, title }) => ({ id: this.columnId(id), title }));
+  }
+
+  items(): PlannedItem[] {
+    const live = this.source.tickets.filter((ticket) => ticket.deletion === null);
+    const deleted = this.source.tickets.filter((ticket) => ticket.deletion !== null);
+    return [...inOrder(live), ...deleted].flatMap((ticket) => this.itemsOf(ticket));
+  }
+
+  /** Tickets that lose their assignee, for the owner to see. */
+  released(): SourceTicket[] {
+    return this.source.tickets.filter((ticket) => ticket.deletion === null && ticket.assigneeId !== null && this.assigneeOf(ticket) === null);
+  }
+
+  nameOf(agentId: string): string {
+    return this.names.get(agentId) ?? agentId;
+  }
+
+  newId(kind: string, id: string): string {
+    return newId(this.origin.seed, kind, id);
+  }
+
+  private columnId(id: string): string {
+    return `c${newId(this.origin.seed, 'column', id).replaceAll('-', '').slice(0, 24)}`;
+  }
+
+  private ticketId(id: string): string {
+    return newId(this.origin.seed, 'ticket', id);
+  }
+
+  private assigneeOf({ assigneeId, group, column, deletion }: SourceTicket): string | null {
+    if (assigneeId === null || deletion !== null || !this.members.has(assigneeId)) return null;
+    const keeper = group === null || column === last(this.source) ? undefined : ownValue(this.origin.groups, group);
+    return keeper === undefined || keeper === assigneeId ? assigneeId : null;
+  }
+
+  private originOf(ticket: SourceTicket): TicketOrigin {
+    const { id, agentId, createdAt, updatedAt, assigneeId, deletion, column } = ticket;
+    const author = (agent: string | null): string | null => (agent === null ? null : this.nameOf(agent));
+    const reference = (other: string): Reference => (this.known.has(other) ? { id: this.ticketId(other) } : { project: this.source.project.id, ticket: other });
+    return {
+      id, author: author(agentId), createdAt, updatedAt,
+      assignee: assigneeId === null ? null : { id: assigneeId, name: this.nameOf(assigneeId), kept: this.assigneeOf(ticket) !== null },
+      deletion: deletion === null ? null : {
+        time: deletion.time, author: author(deletion.agentId), column,
+        dependsOn: deletion.dependsOn.map(reference), neededBy: deletion.neededBy.map(reference),
+      },
+    };
+  }
+
+  itemsOf(ticket: SourceTicket): PlannedItem[] {
+    const objectId = this.ticketId(ticket.id);
+    const { columns } = this.source.project;
+    // The column of a deleted ticket can be gone. It would come back into the first one anyway
+    const column = columns.some(({ id }) => id === ticket.column) ? ticket.column : columns[0]?.id ?? '';
+    return [
+      {
+        kind: 'ticket.create', objectId, texts: { ...textsOf(ticket), [ORIGIN]: JSON.stringify(this.originOf(ticket)) },
+        values: {
+          column: this.columnId(column), priority: ticket.priority, workType: ticket.workType, group: ticket.group,
+          assignee: this.assigneeOf(ticket), dependsOn: ticket.dependsOn.map((id) => this.ticketId(id)),
+        },
+      },
+      ...ticket.comments.map(({ id, agentId, body, createdAt }): PlannedItem => ({
+        kind: 'comment.create', objectId: newId(this.origin.seed, 'comment', id), parentId: objectId,
+        texts: { body, [ORIGIN]: JSON.stringify({ id, author: this.nameOf(agentId), createdAt } satisfies CommentOrigin) },
+      })),
+      ...attachmentItems(objectId, ticket, this),
+      ...(ticket.deletion === null ? [] : [{ kind: 'ticket.delete', objectId } as const]),
+    ];
+  }
+
+  // ---- Comparison ----
+
+  /** Everything in which the new project differs from what it should be, except the content of files. */
+  differences(project: Project): Message[] {
+    const { state } = project;
+    const { name, description, columns } = this.source.project;
+    const text = (field: string): string => project.text(state.sealed[field], 'project', project.id, field);
+    const missing = this.origin.tickets.filter((id) => !this.known.has(id));
+    const attachments = new Set(this.source.tickets.flatMap(attachmentIds));
+    const expected = new Set([...this.known].map((id) => this.ticketId(id)));
+    return [
+      ...missing.map((id) => message('The server no longer shows ticket {id}, which was there before the start', { id })),
+      ...(this.origin.attachments ?? []).filter((id) => !attachments.has(id)).map((id) => message('The server no longer shows the draft, screenshot or process diagram {id}, which was there before the start', { id })),
+      ...(text('name') === name && text('description') === description ? [] : [message('Name or description of the project differs')]),
+      ...(JSON.stringify(state.columns.map((id) => [id, text(`column:${id}`)])) === JSON.stringify(columns.map(({ id, title }) => [this.columnId(id), title])) ? [] : [message('The columns differ')]),
+      ...[...state.tickets.keys()].filter((id) => !expected.has(id)).map((id) => message('The new project contains the additional ticket {id}', { id })),
+      ...this.source.tickets.flatMap((ticket) => this.ticketDifferences(project, ticket)),
+    ];
+  }
+
+  private ticketDifferences(project: Project, ticket: SourceTicket): Message[] {
+    const { id, title } = ticket;
+    const [created, ...rest] = this.itemsOf(ticket);
+    const taken = project.state.tickets.get(created?.objectId ?? '');
+    if (created === undefined || taken === undefined) return [message('Ticket {id} "{title}" is missing', { id, title })];
+    const wrong: string[] = [];
+    const compare = (what: string, isEqual: boolean): void => { if (!isEqual) wrong.push(what); };
+    const { [ORIGIN]: origin = '', ...texts } = created.texts ?? {};
+    for (const field of ['title', 'description', 'blockedReason']) compare(field, project.text(taken.sealed[field], 'ticket', taken.id, field) === (texts[field] ?? ''));
+    const sorted = (value: unknown): string => JSON.stringify(Array.isArray(value) ? [...value as string[]].sort() : value);
+    for (const [field, value] of Object.entries(created.values ?? {})) {
+      if (field !== 'assignee') compare(field, sorted(taken[field as keyof BoardTicket]) === sorted(value));
+    }
+
+    const given = originOfTicket(project, taken);
+    // Whether the assignment was kept was decided when the ticket was written; the members can be others since
+    const withoutKept = (each: TicketOrigin | null): string => JSON.stringify(each, (key, value: unknown) => (key === 'kept' ? undefined : value));
+    compare('original author and times', withoutKept(given) === withoutKept(JSON.parse(origin) as TicketOrigin));
+    const wasReleased = taken.revisions.some(({ field, after }) => field === 'assignee' && after === null);
+    compare('assignee', given?.assignee?.kept === true ? taken.assignee === ticket.assigneeId || (taken.assignee === null && wasReleased) : taken.assignee === null);
+
+    compare('deletion', (taken.deleted !== null) === (ticket.deletion !== null));
+    const comments = rest.filter(({ kind }) => kind === 'comment.create').map(({ objectId, texts: written }) => [objectId, written?.['body'], written?.[ORIGIN]]);
+    compare('comments', JSON.stringify(comments) === JSON.stringify(taken.comments.map((each) => [each.id, project.text(each.body, 'comment', each.id, 'body'), project.text(each.origin, 'comment', each.id, ORIGIN)])));
+    wrong.push(...attachmentDifferences(project, taken, rest));
+    return wrong.length === 0 ? [] : [message('Ticket {id} "{title}" differs in: {fields}', { id, title, fields: wrong })];
+  }
+}
+
+/** Agent whose open tickets already hold a group in the new project. */
+export function holderOf({ state }: Project, group: string): string | undefined {
+  const { last: finished } = boundsOf(state);
+  return [...state.tickets.values()].find((ticket) => ticket.group === group && ticket.assignee !== null && ticket.deleted === null && ticket.column !== finished)?.assignee ?? undefined;
+}
+
+// ---- Reading what is written next to taken over content ----
+
+export function originOfProject(project: Project): ProjectOrigin {
+  const origin = parse(project.text(project.state.sealed[ORIGIN], 'project', project.id, ORIGIN)) as ProjectOrigin | null;
+  if (origin === null) throw new Error('The start of this takeover cannot be read. Reject it and start again');
+  return origin;
+}
+
+export function originOfTicket(project: Project, ticket: BoardTicket): TicketOrigin | null {
+  return parse(project.text(ticket.sealed[ORIGIN], 'ticket', ticket.id, ORIGIN)) as TicketOrigin | null;
+}
+
+export function originOfComment(project: Project, comment: BoardTicket['comments'][number]): CommentOrigin | null {
+  return parse(project.text(comment.origin, 'comment', comment.id, ORIGIN)) as CommentOrigin | null;
+}
+
+/** For the history of a ticket. */
+export function describeOrigin({ author, createdAt, updatedAt, assignee, deletion }: TicketOrigin): string {
+  const by = (name: string | null): string => name ?? 'a person';
+  const list = (references: readonly Reference[]): string => references.map((each) => ('id' in each ? each.id : `${each.ticket} (project ${each.project})`)).join(', ');
+  return [
+    `Taken over from a project without encryption, not signed by the original authors. Created by ${by(author)} on ${createdAt} UTC, last changed on ${updatedAt} UTC.`,
+    ...(assignee?.kept === false ? [`Was assigned to ${assignee.name}.`] : []),
+    ...(deletion === null ? [] : [
+      `Deleted by ${by(deletion.author)} on ${deletion.time} UTC.`,
+      ...(deletion.dependsOn.length > 0 ? [`Depended on ${list(deletion.dependsOn)}.`] : []),
+      ...(deletion.neededBy.length > 0 ? [`Needed by ${list(deletion.neededBy)}.`] : []),
+    ]),
+  ].join(' ');
+}

@@ -1,14 +1,19 @@
 // ---------------------------------------------------------------------------
 // Command on the server: creates the admin or runtime key and shows it once.
 //   npm run keys -- reset admin | reset runtime | first-start
+// Or shows by what clients recognise this server: npm run keys -- fingerprint
+// Or removes owner keys that somebody else has stored: npm run keys -- forget-owner
+// Or ends all accesses after a backup was restored, before the start: npm run keys -- after-restore
 // ---------------------------------------------------------------------------
 
+import { existsSync } from 'node:fs';
 import { AgentboardDB } from './db/database.js';
 import { databasePath } from './config.js';
+import { fingerprint } from './e2e/keys.js';
 import { BoardService } from './services/board.service.js';
-import { KEY_VARIABLES, readEnvironmentKeys, type ManagedKey } from './credentials.js';
+import { KEY_VARIABLES, readEnvironmentKeys, type EnvironmentKeys, type ManagedKey } from './credentials.js';
 
-const USAGE = 'Usage: npm run keys -- reset admin | reset runtime | reset admin runtime';
+const USAGE = 'Usage: npm run keys -- reset admin | reset runtime | reset admin runtime | fingerprint | forget-owner | after-restore';
 
 function isManagedKey(value: string): value is ManagedKey {
   return value === 'admin' || value === 'runtime';
@@ -26,12 +31,44 @@ export function runKeysCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
     return withService(dbPath, [], (service) => service.hasKey('admin') ? [] : show('admin', service.resetKey('admin')));
   }
 
+  if (command === 'fingerprint') {
+    return withService(dbPath, [], (service) => ['', 'Clients recognise this server by:', '', `  ${fingerprint(service.e2e.serverKeys().publicKeys)}`, '']);
+  }
+
+  if (command === 'forget-owner') {
+    return withService(dbPath, [], (service) => {
+      service.ownerKeys.forget();
+      return ['', 'The server has forgotten the owner and the protected keys. On a computer the owner has used before, run "init" again and unlock: it stores both again. Projects and members stay as they are.', ''];
+    });
+  }
+
+  if (command === 'after-restore') return afterRestore(dbPath, fromEnvironment);
+
   if (command !== 'reset' || kinds.length === 0 || !kinds.every(isManagedKey)) throw new Error(USAGE);
   for (const kind of kinds) {
     if (fromEnvironment[kind] === undefined) continue;
     throw new Error(`This key is set by ${KEY_VARIABLES[kind]}. Change ${KEY_VARIABLES[kind]} and restart the server.`);
   }
   return withService(dbPath, kinds, (service) => kinds.flatMap((kind) => show(kind, service.resetKey(kind))));
+}
+
+function afterRestore(dbPath: string, fromEnvironment: EnvironmentKeys): string[] {
+  // Opening it would create an empty one
+  if (!existsSync(dbPath)) throw new Error(`There is no database at ${dbPath}. Restore the backup first`);
+  const old = AgentboardDB.plainKeys(dbPath);
+  for (const kind of ['admin', 'runtime'] as const) {
+    if (fromEnvironment[kind] === undefined || old[kind] !== fromEnvironment[kind]) continue;
+    throw new Error(`Nothing was changed. This backup holds the key of ${KEY_VARIABLES[kind]} as plain text, so whoever has the backup has the key. Change ${KEY_VARIABLES[kind]} first, then run this command again.`);
+  }
+  return withService(dbPath, ['admin', 'runtime'], (service) => {
+    const keys = service.beginAfterRestore(fromEnvironment);
+    const shown = (['admin', 'runtime'] as const).flatMap((kind) => (keys[kind] === undefined ? ['', `The ${kind} key of ${KEY_VARIABLES[kind]} stays valid.`] : show(kind, keys[kind])));
+    return [
+      ...shown, 'No access from the backup is valid any more. Agents keep their names and tickets, but need a new access.', '',
+      'Now start the server, sign in with the admin key and set up the agents again.',
+      ...(service.e2e.getOwner() === null ? [] : ['Encrypted projects are read-only. On the computer you used last, open the local board of agentboard-client and choose "After a restore".']), '',
+    ];
+  });
 }
 
 function withService(dbPath: string, replaced: readonly ManagedKey[], work: (service: BoardService) => string[]): string[] {

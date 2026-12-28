@@ -2,6 +2,11 @@
 // Dialogs for people: agents and their keys, trash, admin key
 // ---------------------------------------------------------------------------
 
+/** Words in a list are translated as well, everything else is a name. */
+function translated({ text, values = {} }) {
+  return t(text, Object.fromEntries(Object.entries(values).map(([name, value]) => [name, Array.isArray(value) ? value.map((word) => t(word)).join(', ') : value])));
+}
+
 async function sendJSON(method, url, body, headers = {}) {
   const res = await fetch(url, {
     method,
@@ -9,16 +14,23 @@ async function sendJSON(method, url, body, headers = {}) {
     body: JSON.stringify(body ?? {}),
   });
   const data = res.status === 204 ? null : await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  // `present`: what the local client has instead of the outdated state this was based on
+  if (!res.ok) throw Object.assign(new Error(data?.messages?.map(translated).join('\n') || data?.error || `HTTP ${res.status}`), { present: data?.present, onlyHere: data?.only_here });
   return data;
 }
 
+let dialogOpener = null;
+
 function openDialog(id) {
-  document.getElementById(id).classList.remove('hidden');
+  dialogOpener = document.activeElement;
+  const dialog = document.getElementById(id);
+  dialog.classList.remove('hidden');
+  dialog.querySelector('.modal-close').focus();
 }
 
 function closeDialog(id) {
   document.getElementById(id).classList.add('hidden');
+  dialogOpener?.focus();
 }
 
 /** Runs an action of a dialog: one at a time, with its error shown in place. */
@@ -162,7 +174,7 @@ async function renderTrash() {
           else await loadProjectOverview();
         });
       },
-      'purge': () => { askForPurge(entry, `${base}/${entry.id}`); },
+      'purge': (el) => { void runInDialog('trash-error', el, () => askForPurge(entry, `${base}/${entry.id}`)); },
     });
     list.appendChild(row);
   });
@@ -180,9 +192,9 @@ async function toggleTrashContent(row, button, url) {
       ${comments.map(c => `
         <div class="modal-comment">
           <div class="modal-comment-header"><span class="modal-comment-agent">${escapeHtml(agents[c.agentId]?.name ?? '???')}</span><span class="modal-comment-time">${formatTime(c.createdAt)}</span></div>
-          <div class="modal-comment-body markdown-body">${renderMarkdown(c.body)}</div>
+          ${takenOverNote(c)}<div class="modal-comment-body markdown-body">${renderMarkdown(c.body)}</div>
         </div>`).join('')}
-      <p class="agent-row-meta">${t('{count} changes in the history', { count: revisions.length })}</p>`;
+      <p class="agent-row-meta">${t(revisions.length === 1 ? '{count} change in the history' : '{count} changes in the history', { count: revisions.length })}</p>`;
     content.dataset.loaded = '1';
   }
   content.hidden = !content.hidden;
@@ -190,23 +202,45 @@ async function toggleTrashContent(row, button, url) {
   button.setAttribute('aria-expanded', String(!content.hidden));
 }
 
-function askForPurge(entry, url) {
+async function askForPurge(entry, url) {
+  await showPurgeLimits(entry);
   const dialog = document.getElementById('purge-dialog');
   const form = document.getElementById('purge-form');
   const key = document.getElementById('purge-admin-key');
   document.getElementById('purge-error').hidden = true;
   document.getElementById('purge-name').textContent = entry.title ?? entry.name;
+  document.getElementById('purge-only-here')?.remove();
   key.value = '';
+  // What exists nowhere else. The local client names it first, and it counts only for exactly that
+  let onlyHere;
   form.onsubmit = (event) => {
     event.preventDefault();
     void runInDialog('purge-error', event.submitter, async () => {
-      await sendJSON('DELETE', url, { deletion_id: entry.deletionId }, { 'X-Admin-Key': key.value.trim() });
+      try {
+        await sendJSON('DELETE', url, { deletion_id: entry.deletionId, ...(onlyHere === undefined ? {} : { accept_only_here: onlyHere }) }, { 'X-Admin-Key': key.value.trim() });
+      } catch (error) {
+        if (error.onlyHere !== undefined) {
+          onlyHere = error.onlyHere;
+          askAboutOnlyHere(entry.id);
+        }
+        throw error;
+      }
       key.value = '';
       dialog.close();
       await renderTrash();
     });
   };
   dialog.showModal();
+}
+
+function askAboutOnlyHere(id) {
+  document.getElementById('purge-only-here')?.remove();
+  const place = Object.assign(document.createElement('div'), { id: 'purge-only-here' });
+  const link = Object.assign(document.createElement('a'), { href: `/restore.html?rescue=${encodeURIComponent(id)}`, textContent: t('Bring it into a new project') });
+  const label = document.createElement('label');
+  label.append(Object.assign(document.createElement('input'), { type: 'checkbox', required: true }), ` ${t('I have saved this or give it up for good.')}`);
+  place.append(link, label);
+  document.getElementById('purge-error').after(place);
 }
 
 document.getElementById('purge-dialog').addEventListener('close', () => { document.getElementById('purge-admin-key').value = ''; });
@@ -260,5 +294,9 @@ document.getElementById('show-trash').addEventListener('click', () => { void ope
 document.getElementById('change-admin-key').addEventListener('click', openAdminKeyDialog);
 document.getElementById('agent-count').addEventListener('click', () => { void openAgentsModal(); });
 for (const [id, close] of [['agents-modal', closeAgentsModal], ['trash-modal', () => closeDialog('trash-modal')]]) {
+  document.addEventListener('keydown', (event) => {
+    const isOnTop = !document.getElementById(id).classList.contains('hidden') && !document.querySelector('dialog[open]');
+    if (event.key === 'Escape' && isOnTop) close();
+  });
   document.getElementById(id).addEventListener('click', (event) => { if (event.target === event.currentTarget) close(); });
 }
