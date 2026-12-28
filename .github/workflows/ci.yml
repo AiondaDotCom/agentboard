@@ -18,8 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 22 = maintenance LTS, 24 = active LTS, 26 = current (gating); "latest" = newest build, non-gating.
-        node: ['22', '24', '26', 'latest']
+        # 24 = LTS, 26 = current (gating); "latest" = newest build, non-gating.
+        node: ['24', '26', 'latest']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

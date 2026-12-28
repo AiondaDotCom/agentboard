@@ -5,6 +5,6 @@
   "type": "module",
   "bin": { "agentboard-client": "dist/cli.js" },
   "files": ["dist"],
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=24" },
   "license": "MIT"
 }
