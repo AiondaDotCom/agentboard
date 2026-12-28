@@ -74,10 +74,35 @@ function reopenColumn(project: Project, hasOpenDependencies: boolean): Column {
   return ['rework', 'backlog'].find((id) => id !== last && allowed.includes(id)) ?? first;
 }
 
+/**
+ * Old and new text of every instruction that differs, including those lost with
+ * a removed column, so that the audit log can restore an overwritten one.
+ */
+function changedInstructions(before: ColumnDef[], after: ColumnDef[]): { column: Column; oldValue: string; newValue: string }[] {
+  const textIn = (columns: ColumnDef[], id: Column): string => columns.find((c) => c.id === id)?.instruction ?? '';
+  return [...new Set([...before, ...after].map((c) => c.id))]
+    .map((column) => ({ column, oldValue: textIn(before, column), newValue: textIn(after, column) }))
+    .filter(({ oldValue, newValue }) => oldValue !== newValue);
+}
+
 /** The column's instruction as a response field; empty when it has none. */
 function instructionOf(project: Project, column: Column): WithColumnInstruction {
   const instruction = project.columns.find((c) => c.id === column)?.instruction;
   return isNonEmpty(instruction) ? { columnInstruction: instruction } : {};
+}
+
+/**
+ * Leaves out a columnInstruction that this batch response already carries for the
+ * same project and column. A text changed within the batch is shown again.
+ */
+function withoutShownInstruction(result: unknown, args: Record<string, unknown>, shown: Set<string>): unknown {
+  const { columnInstruction, ...rest } = result as WithColumnInstruction & Partial<Ticket>;
+  if (columnInstruction === undefined) return result;
+  // A ticket names its place itself; a filtered list is described by its arguments.
+  const key = JSON.stringify([rest.projectId ?? args['project_id'], rest.column ?? args['column'], columnInstruction]);
+  if (shown.has(key)) return rest;
+  shown.add(key);
+  return result;
 }
 
 const RUNTIME_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -343,9 +368,7 @@ export class BoardService {
     this.audit(actorId ?? null, 'UPDATE', `project '${project.name}'`, JSON.stringify({
       ...cleanUpdates,
       columns: cleanUpdates.columns?.map((c) => c.id),
-      changedInstructions: cleanUpdates.columns
-        ?.filter((c) => c.instruction !== existing.columns.find((old) => old.id === c.id)?.instruction)
-        .map((c) => c.id),
+      changedInstructions: cleanUpdates.columns && changedInstructions(existing.columns, cleanUpdates.columns),
     }));
     return project;
   }
@@ -806,7 +829,7 @@ export class BoardService {
     return ticket;
   }
 
-  closeTicket(projectId: string, ticketId: string): Ticket {
+  closeTicket(projectId: string, ticketId: string, actorId: string | null = null): Ticket {
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
     const doneColumn = columnBounds(project).last;
@@ -815,11 +838,11 @@ export class BoardService {
       this.assertDependenciesAllowColumn(project, resolved.dependsOn, doneColumn, resolved.title);
     }
 
-    const ticket = this.db.moveTicket(projectId, resolved.id, doneColumn, null);
+    const ticket = this.db.moveTicket(projectId, resolved.id, doneColumn, actorId);
     if (!ticket) throw new NotFoundError('Ticket not found');
 
-    this.boardEvent('ticket_moved', null, ticket);
-    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human closed \u2192 ${doneColumn}`);
+    this.boardEvent('ticket_moved', actorId, ticket);
+    this.db.logActivity(actorId, ticket.id, 'ticket_moved', actorId === null ? `Human closed \u2192 ${doneColumn}` : `Moved to ${doneColumn}`);
 
     pubsub.publish(EVENTS.TICKET_MOVED, {
       ticketMoved: ticket,
@@ -829,16 +852,16 @@ export class BoardService {
     return ticket;
   }
 
-  openTicket(projectId: string, ticketId: string): Ticket {
+  openTicket(projectId: string, ticketId: string, actorId: string | null = null): Ticket {
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
     const column = reopenColumn(project, this.unfinishedDependencies(project, resolved.dependsOn).length > 0);
 
-    const ticket = this.db.moveTicket(projectId, resolved.id, column, null);
+    const ticket = this.db.moveTicket(projectId, resolved.id, column, actorId);
     if (!ticket) throw new NotFoundError('Ticket not found');
 
-    this.boardEvent('ticket_moved', null, ticket);
-    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human reopened \u2192 ${column}`);
+    this.boardEvent('ticket_moved', actorId, ticket);
+    this.db.logActivity(actorId, ticket.id, 'ticket_moved', actorId === null ? `Human reopened \u2192 ${column}` : `Moved to ${column}`);
 
     pubsub.publish(EVENTS.TICKET_MOVED, {
       ticketMoved: ticket,
@@ -946,9 +969,11 @@ export class BoardService {
   executeBatch(operations: unknown, actorId?: string | null): BatchOperationResult[] {
     const ops = this.validateBatchInput(operations);
 
+    const shownInstructions = new Set<string>();
     const results: BatchOperationResult[] = ops.map(({ op, args }) => {
       try {
-        return { op, ok: true, result: this.dispatchBatchOp(op, args, actorId ?? null) };
+        const result = this.dispatchBatchOp(op, args, actorId ?? null);
+        return { op, ok: true, result: withoutShownInstruction(result, args, shownInstructions) };
       } catch (e) {
         return { op, ok: false, error: e instanceof Error ? e.message : 'Failed' };
       }

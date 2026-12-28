@@ -70,7 +70,7 @@ describe('Column instructions – storing', () => {
     ]);
   });
 
-  it('deletes with an empty text, replaces with a new one, and records which columns changed', () => {
+  it('deletes with an empty text, replaces with a new one, and logs old and new text', () => {
     const actor = db.createAgent('editor').id;
     const p = service.createProject('p', '', null, COLUMNS);
     const updated = service.updateProject(p.id, {
@@ -80,7 +80,22 @@ describe('Column instructions – storing', () => {
       { id: 'todo', title: 'To do' }, COLUMNS[1], { id: 'finished', title: 'Finished', instruction: 'Rest.' },
     ]);
     const entry = db.getAllAuditEntries().find((e) => e.method === 'UPDATE')!;
-    expect(JSON.parse(entry.requestBody)).toMatchObject({ changedInstructions: ['todo', 'finished'] });
+    expect(JSON.parse(entry.requestBody)).toMatchObject({ changedInstructions: [
+      { column: 'todo', oldValue: COLUMNS[0]!.instruction, newValue: '' },
+      { column: 'finished', oldValue: '', newValue: 'Rest.' },
+    ] });
+  });
+
+  it('logs the text lost with a removed column, and nothing for an unchanged or renamed one', () => {
+    const logged = (name: string, updates: { name?: string; columns?: unknown }): unknown => {
+      service.updateProject(service.createProject(name, '', null, COLUMNS).id, updates);
+      const entry = db.getAllAuditEntries().find((e) => e.method === 'UPDATE' && e.path.includes(name))!;
+      return (JSON.parse(entry.requestBody) as Record<string, unknown>)['changedInstructions'];
+    };
+    expect(logged('name only', { name: 'name only 2' })).toBeUndefined();
+    expect(logged('retitled', { columns: WITHOUT_INSTRUCTIONS.map((c) => ({ ...c, title: `${c.title}!` })) })).toEqual([]);
+    expect(logged('removed', { columns: WITHOUT_INSTRUCTIONS.slice(1) }))
+      .toEqual([{ column: 'todo', oldValue: COLUMNS[0]!.instruction, newValue: '' }]);
   });
 
   it('REST keeps, deletes and validates like the service', async () => {
@@ -149,12 +164,19 @@ describe('Column instructions – what an MCP client sees', () => {
     expect(client.getInstructions()).toContain('Create new tickets that need a process in the first column');
   });
 
-  it('create_project and update_project store it, get_project and list_projects return it', async () => {
+  it('create_project and update_project store it, get_project returns it', async () => {
     expect((await call('get_project', { project_id: projectId }))['columns']).toEqual(COLUMNS);
     const changed = [{ ...COLUMNS[0], instruction: 'New text' }, ...WITHOUT_INSTRUCTIONS.slice(1)];
     await call('update_project', { project_id: projectId, columns: changed });
+    expect((await call('get_project', { project_id: projectId }))['columns']).toEqual([changed[0], COLUMNS[1], COLUMNS[2]]);
+  });
+
+  it('list_projects names the columns but leaves their instructions out, in batch too', async () => {
     const list = await call('list_projects', {}) as unknown as { columns: unknown }[];
-    expect(list[0]!.columns).toEqual([changed[0], COLUMNS[1], COLUMNS[2]]);
+    expect(list[0]!.columns).toEqual(WITHOUT_INSTRUCTIONS);
+    const [batched] = await call('batch', { operations: [{ op: 'list_projects' }] }) as unknown as { result: unknown }[];
+    expect(batched!.result).toEqual(list);
+    expect(service.getProject(projectId).columns).toEqual(COLUMNS);
   });
 
   it('get_ticket returns the instruction of the current column', async () => {
@@ -199,9 +221,32 @@ describe('Column instructions – what an MCP client sees', () => {
     ] }) as unknown as { ok: boolean; result: Record<string, unknown> }[];
     expect(results.every((r) => r.ok)).toBe(true);
     expect(results[0]!.result['columns']).toEqual(COLUMNS);
+    // Each text once: at the first ticket seen in that column
     expect(results.slice(1).map((r) => r.result['columnInstruction'])).toEqual([
-      COLUMNS[0]!.instruction, COLUMNS[1]!.instruction, COLUMNS[0]!.instruction, COLUMNS[0]!.instruction,
+      COLUMNS[0]!.instruction, COLUMNS[1]!.instruction, undefined, undefined,
     ]);
+    expect(results[3]!.result).toMatchObject({ id: ticketId, column: 'todo' });
+    expect(results[4]!.result).toMatchObject({ total: 1 });
+  });
+
+  it('batch repeats a text for another project, another column and after a change', async () => {
+    const same = [{ id: 'todo', title: 'To do', instruction: 'Same.' }, { id: 'doing', title: 'Doing', instruction: 'Same.' }];
+    const [a, b] = ['a', 'b'].map((name) => service.createProject(name, '', null, same).id) as [string, string];
+    const inA = { project_id: a, ticket_id: service.createTicket(a, 'T').id };
+    const inB = { project_id: b, ticket_id: service.createTicket(b, 'T').id };
+    const results = await call('batch', { operations: [
+      { op: 'get_ticket', args: inA },
+      { op: 'get_ticket', args: inB },
+      { op: 'move_ticket', args: { ...inA, column: 'doing' } },
+      { op: 'get_ticket', args: inA },
+      { op: 'update_project', args: { project_id: a, columns: [same[0], { ...same[1], instruction: 'Changed.' }] } },
+      { op: 'get_ticket', args: inA },
+      { op: 'list_tickets', args: { project_id: b, column: 'doing' } },
+    ] }) as unknown as { result: Record<string, unknown> }[];
+    expect(results.map((r) => r.result['columnInstruction'])).toEqual(['Same.', 'Same.', 'Same.', undefined, undefined, 'Changed.', 'Same.']);
+    // The next call starts afresh
+    const next = await call('batch', { operations: [{ op: 'get_ticket', args: inB }] }) as unknown as { result: Record<string, unknown> }[];
+    expect(next[0]!.result['columnInstruction']).toBe('Same.');
   });
 });
 

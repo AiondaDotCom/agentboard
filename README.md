@@ -255,6 +255,9 @@ The server must be running (`./run.sh`) for MCP to be reachable.
 Each board column can carry an instruction that tells agents what to do with the
 tickets in it. Agents receive it as `columnInstruction` when they read a ticket or
 move it to another column, and once per response when they list a single column.
+A `batch` response carries the text once per project and column. `list_projects`
+leaves the texts out; `get_project` returns them. The audit log keeps the old and
+new text of every changed instruction.
 Edit it in the columns editor of the board, or with `update_project`:
 
 ```json

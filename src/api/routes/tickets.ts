@@ -185,7 +185,7 @@ export function createTicketRoutes(service: BoardService): Router {
     try {
       const projectId = routeParam(req, 'id');
       const ticketId = routeParam(req, 'ticketId');
-      service.deleteTicket(projectId, ticketId);
+      service.deleteTicket(projectId, ticketId, agentIdOf(req as AuthenticatedRequest));
       res.status(204).end();
     } catch (err) {
       handleServiceError(res, err);
@@ -234,7 +234,7 @@ export function createTicketRoutes(service: BoardService): Router {
 }
 
 // ---------------------------------------------------------------------------
-// Human action routes (no auth required)
+// Human action routes (no agent key required; one that is sent is logged)
 // ---------------------------------------------------------------------------
 
 export function createHumanTicketRoutes(service: BoardService): Router {
@@ -245,7 +245,7 @@ export function createHumanTicketRoutes(service: BoardService): Router {
     try {
       const projectId = routeParam(req, 'id');
       const ticketId = routeParam(req, 'ticketId');
-      res.json(service.openTicket(projectId, ticketId));
+      res.json(service.openTicket(projectId, ticketId, agentIdOf(req as AuthenticatedRequest)));
     } catch (err) {
       handleServiceError(res, err);
     }
@@ -256,7 +256,7 @@ export function createHumanTicketRoutes(service: BoardService): Router {
     try {
       const projectId = routeParam(req, 'id');
       const ticketId = routeParam(req, 'ticketId');
-      res.json(service.closeTicket(projectId, ticketId));
+      res.json(service.closeTicket(projectId, ticketId, agentIdOf(req as AuthenticatedRequest)));
     } catch (err) {
       handleServiceError(res, err);
     }
@@ -273,6 +273,7 @@ export function createHumanTicketRoutes(service: BoardService): Router {
         ticketId,
         target_project_id,
         typeof column === 'string' ? column : undefined,
+        agentIdOf(req as AuthenticatedRequest),
       ));
     } catch (err) {
       handleServiceError(res, err);
@@ -287,9 +288,9 @@ export function createHumanTicketRoutes(service: BoardService): Router {
       const { assignee_id } = req.body as { assignee_id?: unknown };
 
       if (typeof assignee_id === 'string' && assignee_id !== '') {
-        res.json(service.assignTicket(projectId, ticketId, assignee_id));
+        res.json(service.assignTicket(projectId, ticketId, assignee_id, agentIdOf(req as AuthenticatedRequest)));
       } else {
-        res.json(service.unassignTicket(projectId, ticketId));
+        res.json(service.unassignTicket(projectId, ticketId, agentIdOf(req as AuthenticatedRequest)));
       }
     } catch (err) {
       handleServiceError(res, err);

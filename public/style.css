@@ -988,7 +988,7 @@ select:focus {
 
 .audit-agent { color: var(--accent); font-weight: 600; font-size: 11px; }
 .audit-status { color: var(--text-dim); }
-.audit-path { color: var(--text); word-break: break-all; font-size: 11px; opacity: 0.8; }
+.audit-path { color: var(--text); word-break: break-all; font-size: 11px; opacity: 0.8; max-height: 9em; overflow-y: auto; }
 .audit-time { color: var(--text-dim); text-align: right; font-size: 11px; opacity: 0.6; }
 
 .audit-item-new {

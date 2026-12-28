@@ -99,10 +99,15 @@ export function hasValidCredential(
 /**
  * Gate for the whole REST API: nothing under /api is public. Individual routes
  * may still demand a specific credential (agent key, admin key, session).
+ * An agent key identifies its agent (req.agentId) on every route, so that a change
+ * through a route shared with humans is not logged as a human's.
  */
 export function createApiGateMiddleware(provider: ApiGateProvider): (req: Request, res: Response, next: NextFunction) => void {
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
     if (hasValidCredential(provider, req.headers)) {
+      const apiKey = req.headers['x-api-key'];
+      const agent = typeof apiKey === 'string' ? provider.getAgentByApiKey(apiKey) : undefined;
+      if (agent) req.agentId = agent.id;
       next();
       return;
     }

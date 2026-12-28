@@ -11,7 +11,7 @@ import { VISUAL_REVIEW_INSTRUCTIONS } from './services/html-drafts.js';
 import { PROCESS_DIAGRAM_INSTRUCTIONS, NODE_TYPES, LIMITS } from './services/process-diagrams.js';
 import type { BoardService } from './services/board.service.js';
 import { BATCH_OPS, DEFAULT_COLUMNS, MAX_BATCH_OPS, MAX_COLUMN_INSTRUCTION } from './types.js';
-import type { Ticket } from './types.js';
+import type { Project, Ticket } from './types.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 // ---------------------------------------------------------------------------
@@ -35,6 +35,11 @@ export const MCP_INSTRUCTIONS =
 // Tool registration (shared between embedded + standalone)
 // ---------------------------------------------------------------------------
 
+/** Projects as listed: instructions of every column of every project would only cost tokens. */
+function withoutInstructions(projects: Project[]): Project[] {
+  return projects.map((p) => ({ ...p, columns: p.columns.map(({ id, title }) => ({ id, title })) }));
+}
+
 export function registerMcpTools(
   mcp: McpServer,
   service: BoardService,
@@ -54,15 +59,16 @@ export function registerMcpTools(
   }
 
   // --- Batch (registered first so clients see it prominently) ---
-  mcp.registerTool('batch', { description: `PREFERRED whenever you have more than one operation to perform: executes up to ${MAX_BATCH_OPS} board operations in ONE call (one round-trip instead of N – much faster and saves tokens). Each entry is {"op": <tool name>, "args": {...}} with exactly the same semantics and argument names as the tool of the same name (supported: ${BATCH_OPS.join(', ')}). Operations run sequentially in array order and are reported individually as {op, ok, result|error} – a failed operation does NOT stop or roll back the others, so always check each result. Note: ids of tickets created earlier in the same batch are not referenceable by later operations.`, inputSchema: {
+  mcp.registerTool('batch', { description: `PREFERRED whenever you have more than one operation to perform: executes up to ${MAX_BATCH_OPS} board operations in ONE call (one round-trip instead of N – much faster and saves tokens). Each entry is {"op": <tool name>, "args": {...}} with exactly the same semantics and argument names as the tool of the same name (supported: ${BATCH_OPS.join(', ')}). Operations run sequentially in array order and are reported individually as {op, ok, result|error} – a failed operation does NOT stop or roll back the others, so always check each result. The same columnInstruction is returned only once per batch, at the first ticket of that project and column. Note: ids of tickets created earlier in the same batch are not referenceable by later operations.`, inputSchema: {
     operations: z.array(z.object({
       op: z.enum(BATCH_OPS).describe('Operation to execute – same name, semantics and args as the corresponding individual tool'),
       args: z.record(z.string(), z.unknown()).optional().describe('Arguments for the operation, exactly as for the tool of the same name (e.g. project_id, ticket_id, title, column, ...)'),
     })).min(1).max(MAX_BATCH_OPS).describe('Operations to execute sequentially in array order'),
   } }, ({ operations }) => wrap(() => {
     const results = service.executeBatch(operations, agentId);
-    // Same token-saving trim as the standalone list_tickets tool
+    // Same token-saving trims as the standalone list tools
     return results.map((r) => {
+      if (r.op === 'list_projects' && r.ok) return { ...r, result: withoutInstructions(r.result as Project[]) };
       if (r.op !== 'list_tickets' || !r.ok) return r;
       const page = r.result as { data: Ticket[] };
       return { ...r, result: { ...page, data: page.data.map(({ description, ...rest }) => rest) } };
@@ -103,8 +109,8 @@ export function registerMcpTools(
     a => wrap(() => service.processDiagrams.get(a.project_id, a.ticket_id, a.diagram_id, a.version)));
 
   // --- Projects ---
-  mcp.registerTool('list_projects', { description: 'List all projects on the board', inputSchema: {} },
-    () => ok(service.getAllProjects(agentId)));
+  mcp.registerTool('list_projects', { description: 'List all projects on the board with their columns (without the column instructions – use get_project for those)', inputSchema: {} },
+    () => ok(withoutInstructions(service.getAllProjects(agentId))));
 
   mcp.registerTool('get_project', { description: 'Get details of a specific project, including its board column configuration (columns array with the instruction for agents per column; first column = where new tickets land, last column = finished/done)', inputSchema:
     { project_id: z.string().describe('Project ID') } },
