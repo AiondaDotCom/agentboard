@@ -197,7 +197,16 @@ for starting it at macOS login and keeping it alive. On the monitored Mac, run:
   'http://agentboard-host:3000' 'runtime-your-secret'
 ```
 
-The admin API key is printed on startup and persisted in SQLite.
+### Admin key
+
+The admin API key is generated on first start and stored in SQLite. It is never
+written to the log. Read it on the server to log in to the web UI:
+
+```bash
+sqlite3 agentboard.db "SELECT value FROM settings WHERE key = 'admin_api_key'"
+```
+
+Alternatively set your own key with the `ADMIN_API_KEY` environment variable.
 
 ## MCP Server
 

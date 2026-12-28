@@ -67,7 +67,7 @@ const envKey = process.env['ADMIN_API_KEY'];
 if (isNonEmpty(envKey)) {
   db.setSetting('admin_api_key', envKey);
 }
-const ADMIN_API_KEY = service.getOrCreateAdminKey();
+service.getOrCreateAdminKey();
 const envRuntimeKey = process.env['RUNTIME_API_KEY'];
 if (isNonEmpty(envRuntimeKey)) db.setSetting('runtime_api_key', envRuntimeKey);
 
@@ -83,7 +83,8 @@ app.use(express.json({ limit: '12mb' }));
 // ---------------------------------------------------------------------------
 app.post('/api/auth/login', (req, res): void => {
   const key = (req.body as { key?: unknown } | null | undefined)?.key;
-  if (typeof key === 'string' && key === ADMIN_API_KEY) {
+  // Read on every login so a rotated key takes effect without a restart.
+  if (typeof key === 'string' && key === service.getOrCreateAdminKey()) {
     const token = randomUUID();
     db.createSession(token);
     res.setHeader('Set-Cookie', `agentboard_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${TEN_YEARS}`);
@@ -551,7 +552,7 @@ async function start(): Promise<void> {
 ║  WebSocket: ${wsBase}/graphql
 ║  MCP:       ${base}/mcp
 ╠═══════════════════════════════════════════════════════════╣
-║  Admin Key: ${ADMIN_API_KEY}
+║  Admin key: stored in the database, see README "Admin key"
 ╚═══════════════════════════════════════════════════════════╝
     `);
   });
@@ -562,4 +563,4 @@ start().catch((err: unknown) => {
   process.exit(1);
 });
 
-export { app, db, service, httpServer, ADMIN_API_KEY };
+export { app, db, service, httpServer };
