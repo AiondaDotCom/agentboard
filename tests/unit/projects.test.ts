@@ -14,7 +14,7 @@ describe('Project Routes', () => {
   beforeEach(() => {
     db = new AgentboardDB(':memory:');
     service = new BoardService(db);
-    ADMIN_KEY = service.getOrCreateAdminKey();
+    ADMIN_KEY = service.resetKey('admin');
     app = express();
     app.use(express.json());
     app.use('/api/projects', createProjectRoutes(service));

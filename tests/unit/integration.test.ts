@@ -28,7 +28,7 @@ describe('Integration: Full API Workflow', () => {
   beforeAll(() => {
     db = new AgentboardDB(':memory:');
     service = new BoardService(db);
-    ADMIN_KEY = service.getOrCreateAdminKey();
+    ADMIN_KEY = service.resetKey('admin');
     app = express();
     app.use(express.json());
     app.use('/api', createAuditMiddleware(db));
@@ -406,12 +406,12 @@ describe('Integration: Full API Workflow', () => {
     expect(res.status).toBe(204);
   });
 
-  it('should now list 1 agent after deletion', async () => {
+  it('should still name the removed agent, marked as removed', async () => {
     const res = await request(app).get('/api/agents');
 
     expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(1);
-    expect(res.body[0].name).toBe('clawbot');
+    expect(res.body.map((a: { name: string; deactivatedAt: string | null }) => [a.name, a.deactivatedAt !== null]))
+      .toEqual([['clawbot', false], ['code-writer', true]]);
   });
 
   // -------------------------------------------------------------------------

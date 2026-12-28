@@ -65,7 +65,7 @@ export interface ProcessDiagramVersion extends ProcessDiagramInput {
 export const LIMITS = { lanes: 8, nodes: 80, flows: 160, label: 120, title: 200 };
 const ID = /^[A-Za-z0-9_-]{1,40}$/;
 
-function label(value: unknown, name: string, max: number): string {
+export function label(value: unknown, name: string, max: number): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max)
     throw new ValidationError(`${name} must be nonempty text of at most ${String(max)} characters`);
   return value.trim();
@@ -162,6 +162,7 @@ export class ProcessDiagramService {
   constructor(
     private db: AgentboardDB,
     private changed: (projectId: string, ticketId: string, agentId: string | null, detail: string) => void,
+    private requireWritable: (projectId: string) => void,
   ) {}
   private ticket(projectId: string, ticketId: string): void {
     if (!this.db.getTicket(projectId, ticketId)) throw new NotFoundError('Ticket not found');
@@ -178,10 +179,12 @@ export class ProcessDiagramService {
     return diagram;
   }
   /** Removes a diagram with all its versions (agents via MCP, humans via the board). */
-  remove(projectId: string, ticketId: string, id: string, actorId: string | null): { deleted: true; id: string; versions: number } {
+  remove(projectId: string, ticketId: string, id: string, actorId: string | null, expectedVersion?: number): { deleted: true; id: string; versions: number } {
+    this.requireWritable(projectId);
     this.ticket(projectId, ticketId);
     const latest = this.db.latestProcessDiagram(id);
     if (latest?.ticketId !== ticketId) throw new NotFoundError('Diagram not found');
+    if (expectedVersion !== undefined && expectedVersion !== latest.version) throw new ConflictError('Diagram changed; read latest version before deleting');
     const versions = this.db.deleteProcessDiagram(id);
     this.changed(projectId, ticketId, actorId, `Process diagram removed: ${latest.title}`);
     return { deleted: true, id, versions };
@@ -195,6 +198,7 @@ export class ProcessDiagramService {
     id?: string,
     expectedVersion?: number,
   ): ProcessDiagramVersion {
+    this.requireWritable(projectId);
     this.ticket(projectId, ticketId);
     const name = label(title, 'title', LIMITS.title);
     let diagram = validateDiagram(input);

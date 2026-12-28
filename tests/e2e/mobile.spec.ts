@@ -1,6 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import Database from 'better-sqlite3';
-import path from 'node:path';
+import { ADMIN_KEY } from './admin-key.js';
 
 async function expectFits(page: Page, selector: string): Promise<void> {
   const element = page.locator(selector);
@@ -14,9 +13,7 @@ for (const viewport of [{ width: 320, height: 700 }, { width: 390, height: 844 }
     test.use({ viewport, isMobile: true, hasTouch: true });
 
     test('overview, scrolling board, ticket details and editable columns stay usable', async ({ page, request }) => {
-      const db = new Database(path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'), { readonly: true });
-      const { value: key } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-      db.close();
+      const key = ADMIN_KEY;
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
       const headers = { 'X-Admin-Key': key };

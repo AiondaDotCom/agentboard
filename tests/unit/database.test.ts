@@ -185,12 +185,12 @@ describe('AgentboardDB', () => {
 
     it('should delete a ticket', () => {
       const ticket = db.createTicket(projectId, 'Task');
-      expect(db.deleteTicket(projectId, ticket.id)).toBe(true);
+      expect(db.deleteTicket(ticket.id, null)).toBe(true);
       expect(db.getTicket(projectId, ticket.id)).toBeUndefined();
     });
 
     it('should return false when deleting nonexistent ticket', () => {
-      expect(db.deleteTicket(projectId, 'nonexistent')).toBe(false);
+      expect(db.deleteTicket('nonexistent', null)).toBe(false);
     });
   });
 

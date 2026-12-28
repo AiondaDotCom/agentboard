@@ -28,7 +28,8 @@
       <button type="button" id="current-project-name" class="current-project-name" style="display:none" data-action="show-overview"></button>
       <button id="edit-columns-btn" data-i18n="⚙ Columns" class="btn-small btn-edit-columns" style="display:none" data-action="edit-columns" title="Configure the board columns of this project" data-i18n-title="Configure the board columns of this project">&#9881;&#65039; Columns</button>
       <span id="runtime-status" class="runtime-status runtime-offline" title="No current runtime heartbeat" data-i18n-title="No current runtime heartbeat"><span class="runtime-dot"></span><span id="runtime-status-text" data-i18n="0 AIs working">0 AIs working</span></span>
-      <button type="button" id="agent-count" class="badge" data-action="show-agents" title="Show registered agents &amp; API keys" data-i18n-title="Show registered agents &amp; API keys">0 agents</button>
+      <button type="button" id="agent-count" class="badge" title="Manage agents and their keys" data-i18n-title="Manage agents and their keys">0 agents</button>
+      <button type="button" id="show-trash" class="btn-small" title="Show deleted items" data-i18n-title="Show deleted items" data-i18n="Trash">Trash</button>
       <button id="settings-toggle" class="settings-toggle btn-small" aria-label="Settings" title="Settings" data-i18n-aria-label="Settings" data-i18n-title="Settings" aria-haspopup="dialog" aria-controls="settings-dialog" aria-expanded="false"><span aria-hidden="true">&#9881;</span></button>
       <button id="notifications-toggle" class="notification-bell btn-small" aria-label="Notifications" aria-controls="notifications-panel" aria-expanded="false" data-i18n-aria-label="Notifications">
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
@@ -52,11 +53,13 @@
     <select id="ui-language" data-language-select aria-label="Language" data-i18n-aria-label="Language"><option value="en">English</option><option value="de">Deutsch</option></select>
     <label for="ui-theme" data-i18n="Appearance">Appearance</label>
     <select id="ui-theme" aria-label="Appearance" data-i18n-aria-label="Appearance"><option value="system" data-i18n="System">System</option><option value="light" data-i18n="Light">Light</option><option value="dark" data-i18n="Dark">Dark</option></select>
+    <button type="button" id="change-admin-key" class="btn-logout settings-logout" data-i18n="Change admin key">Change admin key</button>
     <button type="button" class="btn-logout settings-logout" data-action="logout" data-i18n="Sign out">Sign out</button>
   </dialog>
   <dialog id="language-welcome" class="language-welcome"><h2>Language / Sprache</h2><p data-i18n="Choose your language">Choose your language</p><select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select><button id="language-continue" class="btn-small" data-i18n="Continue">Continue</button></dialog>
 
   <!-- Columns are rendered dynamically from the project's column config -->
+  <div id="takeover-notice" class="takeover-notice" role="status" hidden></div>
   <div class="board-workspace">
   <main id="board" class="board hidden"></main>
   <!-- Ticket details in the board layout -->
@@ -223,21 +226,84 @@
     </div>
   </div>
 
-  <!-- Agents Modal (API keys) -->
+  <!-- Agents and their keys -->
   <div id="agents-modal" class="modal-overlay hidden">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="agents-title">
       <div class="modal-header">
-        <div><span class="modal-title" style="font-size:18px" data-i18n="Registered Agents">Registered Agents</span></div>
+        <h2 id="agents-title" class="modal-title dialog-title" data-i18n="Agents">Agents</h2>
         <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" data-action="close-agents">&times;</button>
       </div>
-      <p style="color:var(--text-dim);font-size:13px;margin-bottom:16px" data-i18n="Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.">Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.</p>
+      <form id="new-agent-form" class="new-agent-form">
+        <input id="new-agent-name" class="dialog-input" required maxlength="100" autocomplete="off" placeholder="Name of the new agent" data-i18n-placeholder="Name of the new agent" aria-label="Name of the new agent" data-i18n-aria-label="Name of the new agent">
+        <button type="submit" class="btn-small btn-primary" data-i18n="Add agent">Add agent</button>
+      </form>
+      <div id="new-agent-key" class="new-key" role="status" hidden>
+        <div id="new-agent-key-label"></div>
+        <code id="new-agent-key-value" class="agent-row-key"></code>
+        <button type="button" class="btn-copy" data-action="copy-new-key" data-i18n="Copy">Copy</button>
+      </div>
+      <p id="agents-error" class="dialog-error" role="alert" hidden></p>
       <div id="agents-list" class="agents-list"></div>
     </div>
   </div>
 
+  <!-- Deleted tickets of the open project, or deleted projects -->
+  <div id="trash-modal" class="modal-overlay hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="trash-title">
+      <div class="modal-header">
+        <h2 id="trash-title" class="modal-title dialog-title"></h2>
+        <button class="modal-close" aria-label="Close dialog" data-i18n-aria-label="Close dialog" data-action="close-trash">&times;</button>
+      </div>
+      <p id="trash-error" class="dialog-error" role="alert" hidden></p>
+      <div id="trash-list" class="agents-list"></div>
+    </div>
+  </div>
+
+  <dialog id="purge-dialog" class="language-welcome key-dialog" aria-labelledby="purge-title">
+    <form id="purge-form">
+      <h2 id="purge-title" data-i18n="Delete for good?">Delete for good?</h2>
+      <p id="purge-name" class="purge-name"></p>
+      <p data-i18n="All content is removed, including comments and history. This cannot be undone. Older backups still contain it.">All content is removed, including comments and history. This cannot be undone. Older backups still contain it.</p>
+      <p id="purge-takeover" hidden></p>
+      <label for="purge-admin-key" data-i18n="Admin key">Admin key</label>
+      <input id="purge-admin-key" class="dialog-input" type="password" required autocomplete="off">
+      <p id="purge-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-small" data-action="cancel-purge" data-i18n="Cancel">Cancel</button>
+        <button type="submit" class="btn-small btn-danger" data-i18n="Delete for good">Delete for good</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="admin-key-dialog" class="language-welcome key-dialog" aria-labelledby="admin-key-title">
+    <h2 id="admin-key-title" data-i18n="Change admin key">Change admin key</h2>
+    <form id="admin-key-form">
+      <p data-i18n="Your new key. Save it now, it is not shown again.">Your new key. Save it now, it is not shown again.</p>
+      <div class="new-key">
+        <code id="admin-key-new" class="agent-row-key"></code>
+        <button type="button" class="btn-copy" data-action="copy-admin-key" data-i18n="Copy">Copy</button>
+      </div>
+      <label for="admin-key-current" data-i18n="Current admin key">Current admin key</label>
+      <input id="admin-key-current" class="dialog-input" type="password" required autocomplete="off">
+      <label class="dialog-check"><input id="admin-key-everywhere" type="checkbox"> <span data-i18n="A computer was lost: block the old key at once and sign out everywhere">A computer was lost: block the old key at once and sign out everywhere</span></label>
+      <label class="dialog-check"><input type="checkbox" required> <span data-i18n="I have saved the new key">I have saved the new key</span></label>
+      <p id="admin-key-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-small" data-action="close-admin-key" data-i18n="Cancel">Cancel</button>
+        <button type="submit" class="btn-small btn-primary" data-i18n="Change key">Change key</button>
+      </div>
+    </form>
+    <div id="admin-key-done" role="status" hidden>
+      <p data-i18n="Done. The old key works until you sign in with the new one for the first time.">Done. The old key works until you sign in with the new one for the first time.</p>
+      <div class="dialog-actions"><button type="button" class="btn-small btn-primary" data-action="close-admin-key" data-i18n="Close">Close</button></div>
+    </div>
+  </dialog>
+
   <script src="/drafts.js"></script>
   <script src="/process.js"></script>
   <script src="/app.js"></script>
+  <script src="/takeover.js"></script>
+  <script src="/manage.js"></script>
   <script src="/notifications.js"></script>
 </body>
 </html>

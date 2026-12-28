@@ -35,13 +35,6 @@ describe('BoardService – remaining paths', () => {
     db.close();
   });
 
-  it('rotateAdminKey persists a fresh key', () => {
-    const before = service.getOrCreateAdminKey();
-    const rotated = service.rotateAdminKey();
-    expect(rotated).not.toBe(before);
-    expect(service.getOrCreateAdminKey()).toBe(rotated);
-  });
-
   it('createAgent rethrows non-UNIQUE errors unchanged', () => {
     const original = db.createAgent.bind(db);
     (db as unknown as { createAgent: () => never }).createAgent = (): never => { throw new Error('disk full'); };
@@ -49,15 +42,10 @@ describe('BoardService – remaining paths', () => {
     (db as unknown as { createAgent: typeof original }).createAgent = original;
   });
 
-  it('getAllAgents audits when an actor is given', () => {
+  it('getActiveAgents audits when an actor is given', () => {
     const actor = db.createAgent('actor').id;
-    service.getAllAgents(actor);
+    service.getActiveAgents(actor);
     expect(db.getAllAuditEntries().some((e) => e.method === 'LIST' && e.path === 'agents')).toBe(true);
-  });
-
-  it('getAllAgentsWithKeys returns secrets', () => {
-    db.createAgent('a');
-    expect(service.getAllAgentsWithKeys()[0]!.apiKey).toMatch(/^ab-/);
   });
 
   it('getAgentById returns the agent or throws NotFoundError', () => {
@@ -72,10 +60,13 @@ describe('BoardService – remaining paths', () => {
     expect(service.getAgentByApiKey('nope')).toBeUndefined();
   });
 
-  it('deleteAgent deletes or throws NotFoundError', () => {
+  it('deactivateAgent can be repeated and throws NotFoundError for unknown ids', () => {
     const a = db.createAgent('a');
-    service.deleteAgent(a.id);
-    expect(() => service.deleteAgent(a.id)).toThrow(NotFoundError);
+    service.deactivateAgent(a.id);
+    const removed = service.getAgentById(a.id);
+    service.deactivateAgent(a.id);
+    expect(service.getAgentById(a.id)).toEqual(removed);
+    expect(() => { service.deactivateAgent('nope'); }).toThrow(NotFoundError);
   });
 
   it('getProject with actor logs audit + activity', () => {
@@ -170,7 +161,7 @@ describe('BoardService – remaining paths', () => {
 
   it('getAllAuditEntries / getAuditEntriesByAgent pass through', () => {
     const actor = db.createAgent('actor').id;
-    service.getAllAgents(actor);
+    service.getActiveAgents(actor);
     expect(service.getAllAuditEntries(5).length).toBeGreaterThan(0);
     expect(service.getAuditEntriesByAgent(actor, 5).length).toBeGreaterThan(0);
   });
@@ -327,12 +318,6 @@ describe('AgentboardDB – remaining paths', () => {
     db.close();
   });
 
-  it('getOrCreateAdminKey creates once and then returns the stored key', () => {
-    const key = db.getOrCreateAdminKey();
-    expect(key).toMatch(/^admin-/);
-    expect(db.getOrCreateAdminKey()).toBe(key);
-  });
-
   it('falls back to default columns when the stored JSON is corrupt', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentboard-test-'));
     const dbPath = path.join(dir, 'corrupt.db');
@@ -408,10 +393,9 @@ describe('AgentboardDB – remaining paths', () => {
     }
   });
 
-  it('deleteTicket / deleteAgent / deleteProject return false for unknown ids', () => {
-    expect(db.deleteTicket('p', 't')).toBe(false);
-    expect(db.deleteAgent('a')).toBe(false);
-    expect(db.deleteProject('p')).toBe(false);
+  it('deleteTicket / deleteProject return false for unknown ids', () => {
+    expect(db.deleteTicket('t', null)).toBe(false);
+    expect(db.deleteProject('p', null)).toBe(false);
   });
 
   it('updateTicket and assignTicket return undefined for unknown tickets', () => {
@@ -606,7 +590,7 @@ describe('GraphQL resolvers – subscriptions and field resolvers', () => {
       ['auditAdded', EVENTS.AUDIT_ADDED],
       ['runtimeStatusChanged', EVENTS.RUNTIME_STATUS_CHANGED],
     ] as const) {
-      const it = resolvers.Subscription[field].subscribe();
+      const it = resolvers.Subscription[field].subscribe(null, {}, { isPerson: () => true });
       const pending = it.next();
       pubsub.publish(event, { anything: true });
       expect((await pending).value).toEqual({ anything: true });
@@ -634,14 +618,18 @@ describe('Middleware – remaining branches', () => {
     db.close();
   });
 
-  it('admin auth accepts a static key string', async () => {
+  it('admin auth requires the admin key', async () => {
     const app = express();
-    app.use(createAdminAuthMiddleware('static-secret'));
+    const db = new AgentboardDB(':memory:');
+    const service = new BoardService(db);
+    const key = service.resetKey('admin');
+    app.use(createAdminAuthMiddleware(service));
     app.get('/x', (_req, res) => { res.json({ ok: true }); });
 
     expect((await request(app).get('/x')).status).toBe(401);
     expect((await request(app).get('/x').set('X-Admin-Key', 'wrong')).status).toBe(403);
-    expect((await request(app).get('/x').set('X-Admin-Key', 'static-secret')).status).toBe(200);
+    expect((await request(app).get('/x').set('X-Admin-Key', key)).status).toBe(200);
+    db.close();
   });
 });
 
@@ -660,7 +648,7 @@ describe('Routes – error branches', () => {
   beforeEach(() => {
     db = new AgentboardDB(':memory:');
     service = new BoardService(db);
-    adminKey = service.getOrCreateAdminKey();
+    adminKey = service.resetKey('admin');
     apiKey = db.createAgent('bot').apiKey;
     projectId = service.createProject('p').id;
 
@@ -679,12 +667,6 @@ describe('Routes – error branches', () => {
   it('DELETE /api/agents/:id → 404 for unknown agent', async () => {
     const res = await request(app).delete('/api/agents/nope').set('X-Admin-Key', adminKey);
     expect(res.status).toBe(404);
-  });
-
-  it('POST /api/agents/admin-key/rotate returns a new key', async () => {
-    const res = await request(app).post('/api/agents/admin-key/rotate').set('X-Admin-Key', adminKey);
-    expect(res.status).toBe(200);
-    expect(res.body.adminKey).toMatch(/^admin-/);
   });
 
   it('GET /api/projects/:id → 404 for unknown project', async () => {

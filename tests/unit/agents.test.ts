@@ -14,7 +14,7 @@ describe('Agent Routes', () => {
   beforeEach(() => {
     db = new AgentboardDB(':memory:');
     service = new BoardService(db);
-    ADMIN_KEY = service.getOrCreateAdminKey();
+    ADMIN_KEY = service.resetKey('admin');
     app = express();
     app.use(express.json());
     app.use('/api/agents', createAgentRoutes(service));
@@ -90,7 +90,7 @@ describe('Agent Routes', () => {
       const res = await request(app).delete(`/api/agents/${create.body.id}`).set('X-Admin-Key', ADMIN_KEY);
       expect(res.status).toBe(204);
       const list = await request(app).get('/api/agents');
-      expect(list.body).toHaveLength(0);
+      expect(list.body).toEqual([expect.objectContaining({ name: 'bot1', deactivatedAt: expect.any(String) })]);
     });
 
     it('should return 404 for nonexistent agent', async () => {

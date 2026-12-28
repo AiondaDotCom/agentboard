@@ -16,7 +16,7 @@ const namingConvention = [
 
 export default tseslint.config(
   {
-    ignores: ['dist/', 'public/', 'node_modules/', '*.config.*'],
+    ignores: ['**/dist/', 'public/', 'node_modules/', '**/*.config.*'],
   },
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,
@@ -66,7 +66,7 @@ export default tseslint.config(
   {
     // Tests are not part of the build tsconfig (rootDir ./src), so there is no
     // type information for them: lint them with the syntactic rules only.
-    files: ['tests/**/*.ts'],
+    files: ['tests/**/*.ts', 'client/tests/**/*.ts'],
     ...tseslint.configs.disableTypeChecked,
     rules: {
       ...tseslint.configs.disableTypeChecked.rules,

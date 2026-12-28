@@ -27,7 +27,7 @@ describe('Global notifications', () => {
     service.deleteTicket(other.id, ticket.id, agent.id);
     service.updateProject(project.id, { name: 'New name' }, agent.id);
     service.deleteProject(project.id, agent.id);
-    service.deleteAgent(agent.id);
+    service.deactivateAgent(agent.id);
     const events = db.getBoardEvents();
     expect(events).toHaveLength(16);
     expect(events.map(event => event.kind).reverse()).toEqual([

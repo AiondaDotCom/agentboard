@@ -293,10 +293,15 @@
       if (!confirm(`${tr('Remove this process diagram with all versions?')}\n„${current.title}“`)) return;
       remove.disabled = true;
       try {
-        const response = await fetch(`${endpoint(target)}/${encodeURIComponent(current.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        if (!response.ok) throw new Error(`${tr('Remove failed')} (${response.status})`);
+        const response = await fetch(`${endpoint(target)}/${encodeURIComponent(current.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_version: versions[0].version_id ?? versions[0].version }) });
+        // Somebody has saved a newer version: show it instead of deleting it unseen
+        const isOutdated = response.status === 409;
+        if (!response.ok && !isOutdated) throw new Error(`${tr('Remove failed')} (${response.status})`);
         if (dialog.open) dialog.close();
-        await render(card.closest('.pd-root') ?? card.parentElement, target);
+        if (isOutdated) alert(tr('Not removed: this process diagram was changed in the meantime. The current state is shown now.'));
+        // Without one, a live update has already replaced this card
+        const root = card.closest('.pd-root') ?? card.parentElement;
+        if (root) await render(root, target);
       } catch (e) {
         remove.disabled = false;
         alert(e.message);
@@ -330,8 +335,15 @@
     function show() {
       idCode.textContent = `${current.id} · v${current.version}`;
       idCode.title = reference();
+      if (current.error) {
+        stage.replaceChildren(el('p', current.error, 'draft-error'));
+        detail.replaceChildren();
+        steps.replaceChildren();
+        return;
+      }
       const { root, items } = draw(current, (entry) => select(entry, items));
       stage.replaceChildren(root);
+      if (current.takenOver) stage.append(el('p', takenOverWords(current.takenOver), 'taken-over-note'));
       detail.classList.remove('pd-detail-active');
       detail.replaceChildren(el('span', tr('Click a step or arrow to copy its sub-ID.'), 'draft-caption'));
       // Text list: readable on small screens and for screen readers

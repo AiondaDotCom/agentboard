@@ -95,6 +95,8 @@ describe('Ticket groups – DB layer', () => {
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+      INSERT INTO projects (id, name) VALUES ('p1', 'legacy project');
       INSERT INTO tickets (id, project_id, title) VALUES ('t1', 'p1', 'legacy');
     `);
     raw.close();

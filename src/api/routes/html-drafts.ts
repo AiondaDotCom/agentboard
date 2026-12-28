@@ -7,7 +7,7 @@ import {
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
 import { handleServiceError, routeParam } from './helpers.js';
-import { PREVIEW_CSP, staticHtml } from '../../services/html-drafts.js';
+import { PREVIEW_CSP, previewPage } from '../../services/html-drafts.js';
 
 function actor(req: AuthenticatedRequest): string {
   if (req.agentId === undefined || req.agentId === '')
@@ -129,7 +129,7 @@ export function createHtmlDraftRoutes(
       res
         .type('html')
         .send(
-          `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{color-scheme:${dark ? 'dark' : 'light'};min-height:100%;background:${dark ? '#1c1c1e' : '#ffffff'}}body{margin:0;background:${dark ? '#1c1c1e' : '#ffffff'};color:${dark ? '#f5f5f7' : '#1c1c1e'};font-family:system-ui}</style></head><body>${staticHtml(draft.html ?? '')}</body></html>`,
+          previewPage(draft.html ?? '', dark),
         );
     } catch (e) {
       handleServiceError(res, e);

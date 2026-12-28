@@ -42,6 +42,7 @@ export function createTicketRoutes(service: BoardService): Router {
         priority,
         work_type,
       );
+      res.locals['ticketId'] = ticket.id;
       res.status(201).json(ticket);
     } catch (err) {
       handleServiceError(res, err);
@@ -185,7 +186,7 @@ export function createTicketRoutes(service: BoardService): Router {
     try {
       const projectId = routeParam(req, 'id');
       const ticketId = routeParam(req, 'ticketId');
-      service.deleteTicket(projectId, ticketId);
+      service.deleteTicket(projectId, ticketId, agentIdOf(req as AuthenticatedRequest));
       res.status(204).end();
     } catch (err) {
       handleServiceError(res, err);

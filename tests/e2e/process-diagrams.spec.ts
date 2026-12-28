@@ -1,13 +1,10 @@
 import { test, expect } from '@playwright/test';
-import Database from 'better-sqlite3';
-import path from 'node:path';
+import { ADMIN_KEY } from './admin-key.js';
 
 // Simplified BPMN at a ticket: section appears, steps and flows carry copyable sub-IDs (#be30299e)
 test('process diagram with copyable sub-IDs and large view', async ({ page, request, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  const db = new Database(path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'), { readonly: true });
-  const { value: key } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
+  const key = ADMIN_KEY;
   const admin = { 'X-Admin-Key': key };
   const project = (await (await request.post('/api/projects', { headers: admin, data: { name: 'BPMN QA ' + Date.now() } })).json()) as { id: string };
   const agent = (await (await request.post('/api/agents', { headers: admin, data: { name: 'BPMN QA ' + Date.now() } })).json()) as { apiKey: string };
@@ -87,9 +84,7 @@ test('process diagram with copyable sub-IDs and large view', async ({ page, requ
 const IMPROVE = {"title": "Feld „Verbessern“ mit KI", "lanes": [{"id": "user", "name": "Nutzer"}, {"id": "app", "name": "App"}, {"id": "ki", "name": "KI-Dienst"}], "nodes": [{"id": "start", "type": "start", "label": "Tippt „Verbessern“ an einem Feld", "lane": "user"}, {"id": "available", "type": "decision", "label": "KI verfügbar?", "lane": "app"}, {"id": "manual", "type": "task", "label": "Hinweis: manuell weiter", "lane": "app"}, {"id": "snapshot", "type": "task", "label": "Formularkontext und Feldstände festhalten", "lane": "app"}, {"id": "request", "type": "task", "label": "Name, Elternordner, drei Texte senden", "lane": "app"}, {"id": "clear", "type": "decision", "label": "Zweck klar?", "lane": "ki"}, {"id": "ask", "type": "task", "label": "Kurze Rückfrage zeigen", "lane": "app"}, {"id": "answer", "type": "task", "label": "Beantwortet Rückfrage", "lane": "user"}, {"id": "generate", "type": "task", "label": "Vorschlag nur für dieses Feld erzeugen", "lane": "ki"}, {"id": "usable", "type": "decision", "label": "Antwort brauchbar?", "lane": "app"}, {"id": "noSuggestion", "type": "task", "label": "Hinweis: kein Vorschlag", "lane": "app"}, {"id": "stale", "type": "decision", "label": "Kontext seit Anfrage geändert?", "lane": "app"}, {"id": "outdated", "type": "task", "label": "Vorschlag verwerfen, neu anfragen anbieten", "lane": "app"}, {"id": "contradiction", "type": "decision", "label": "Widerspruch zu anderem Feld?", "lane": "app"}, {"id": "warn", "type": "task", "label": "Widerspruch melden, Nachbarfeld bleibt", "lane": "app"}, {"id": "preview", "type": "task", "label": "Vorschau „Bisher / KI-Vorschlag“", "lane": "app"}, {"id": "accept", "type": "decision", "label": "Übernehmen?", "lane": "user"}, {"id": "replace", "type": "task", "label": "Nur dieses Feld ersetzen", "lane": "app"}, {"id": "improved", "type": "end", "label": "Feld verbessert, noch nicht gespeichert", "lane": "user"}, {"id": "unchanged", "type": "end", "label": "Text unverändert", "lane": "user"}], "flows": [{"from": "start", "to": "available"}, {"from": "available", "to": "snapshot", "label": "ja"}, {"from": "available", "to": "manual", "label": "nein"}, {"from": "manual", "to": "unchanged"}, {"from": "snapshot", "to": "request"}, {"from": "request", "to": "clear"}, {"from": "clear", "to": "generate", "label": "ja"}, {"from": "clear", "to": "ask", "label": "nein"}, {"from": "ask", "to": "answer"}, {"from": "answer", "to": "request"}, {"from": "generate", "to": "usable"}, {"from": "usable", "to": "stale", "label": "ja"}, {"from": "usable", "to": "noSuggestion", "label": "nein / Zeitlimit"}, {"from": "noSuggestion", "to": "unchanged"}, {"from": "stale", "to": "outdated", "label": "ja"}, {"from": "stale", "to": "contradiction", "label": "nein"}, {"from": "outdated", "to": "unchanged"}, {"from": "contradiction", "to": "warn", "label": "ja"}, {"from": "contradiction", "to": "preview", "label": "nein"}, {"from": "warn", "to": "preview"}, {"from": "preview", "to": "accept"}, {"from": "accept", "to": "replace", "label": "Übernehmen"}, {"from": "accept", "to": "unchanged", "label": "Verwerfen"}, {"from": "replace", "to": "improved"}]};
 
 test('no flow line crosses a shape it does not belong to', async ({ page, request }) => {
-  const db = new Database(path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'), { readonly: true });
-  const { value: key } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
+  const key = ADMIN_KEY;
   const admin = { 'X-Admin-Key': key };
   const project = (await (await request.post('/api/projects', { headers: admin, data: { name: 'BPMN Routing ' + Date.now() } })).json()) as { id: string };
   const agent = (await (await request.post('/api/agents', { headers: admin, data: { name: 'BPMN Routing ' + Date.now() } })).json()) as { apiKey: string };
@@ -133,9 +128,7 @@ test('no flow line crosses a shape it does not belong to', async ({ page, reques
 
 // Ticket as full page (like Jira); stays full page after a reload (⌘R)
 test('ticket opens as full page and stays so after reload', async ({ page, request }) => {
-  const db = new Database(path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'), { readonly: true });
-  const { value: key } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
+  const key = ADMIN_KEY;
   const admin = { 'X-Admin-Key': key };
   const project = (await (await request.post('/api/projects', { headers: admin, data: { name: 'Full page ' + Date.now() } })).json()) as { id: string };
   const agent = (await (await request.post('/api/agents', { headers: admin, data: { name: 'Full page ' + Date.now() } })).json()) as { apiKey: string };
@@ -183,9 +176,7 @@ const LINKS = {
 };
 
 test('several start events: one per trigger, late trigger sits before its first step', async ({ page, request }) => {
-  const db = new Database(path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'), { readonly: true });
-  const { value: key } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
+  const key = ADMIN_KEY;
   const admin = { 'X-Admin-Key': key };
   const project = (await (await request.post('/api/projects', { headers: admin, data: { name: 'BPMN Starts ' + Date.now() } })).json()) as { id: string };
   const agent = (await (await request.post('/api/agents', { headers: admin, data: { name: 'BPMN Starts ' + Date.now() } })).json()) as { apiKey: string };
