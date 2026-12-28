@@ -9,7 +9,9 @@ export default defineConfig({
     environment: 'node',
     server: { deps: { inline: [/graphql/] } },
     include: ['client/tests/**/*.test.ts'],
-    testTimeout: 15_000,
+    // Several clients with real keys, and the machines of the CI are slow
+    testTimeout: 60_000,
+    hookTimeout: 30_000,
     coverage: {
       provider: 'v8',
       include: ['client/src/**/*.ts'],
