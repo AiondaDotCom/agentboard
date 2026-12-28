@@ -32,7 +32,7 @@ describe('Project columns – DB layer', () => {
     db.close();
   });
 
-  it('new projects get the 6-column default set', () => {
+  it('new projects get the default set', () => {
     const p = db.createProject('p');
     expect(p.columns).toEqual(DEFAULT_COLUMNS);
   });
@@ -174,10 +174,11 @@ describe('Project columns – service layer', () => {
       const t = service.createTicket(p.id, 'in review', '', 'in_review');
       service.moveTicket(p.id, t.id, 'backlog');
       const cols = [
-        { id: 'backlog', title: 'Backlog' },
+        { id: 'todo', title: 'To do' },
         { id: 'done', title: 'Done' },
       ];
-      expect(service.updateProject(p.id, { columns: cols }).columns).toEqual(cols);
+      service.moveTicket(p.id, t.id, 'done');
+      expect(service.updateProject(p.id, { columns: cols }).columns.map((c) => c.id)).toEqual(['todo', 'done']);
     });
   });
 

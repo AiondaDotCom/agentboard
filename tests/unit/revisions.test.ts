@@ -310,7 +310,7 @@ describe('Ticket Revision Routes', () => {
     expect(res.body).toHaveLength(1);
     expect(res.body[0].field).toBe('column');
     expect(res.body[0].oldValue).toBe('done');
-    expect(res.body[0].newValue).toBe('backlog');
+    expect(res.body[0].newValue).toBe('concept_backlog');
     expect(res.body[0].agentId).toBeNull();
   });
 

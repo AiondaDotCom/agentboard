@@ -36,7 +36,7 @@ describe('Ticket Routes', () => {
         .send({ title: 'Fix bug' });
       expect(res.status).toBe(201);
       expect(res.body.title).toBe('Fix bug');
-      expect(res.body.column).toBe('backlog');
+      expect(res.body.column).toBe('concept_backlog');
     });
 
     it('should create a ticket in specified column', async () => {
@@ -357,12 +357,12 @@ describe('Ticket Routes', () => {
       expect(res.body.column).toBe('done');
     });
 
-    it('should open a ticket (move to backlog)', async () => {
+    it('should open a ticket (move to the first column)', async () => {
       const ticket = db.createTicket(projectId, 'Done Task', '', 'done');
       const res = await request(app)
         .post(`/api/projects/${projectId}/tickets/${ticket.id}/open`);
       expect(res.status).toBe(200);
-      expect(res.body.column).toBe('backlog');
+      expect(res.body.column).toBe('concept_backlog');
     });
 
     it('should return 404 for nonexistent ticket on close', async () => {

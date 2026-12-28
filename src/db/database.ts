@@ -29,7 +29,7 @@ import type {
   WorkType,
   RuntimeReport,
 } from '../types.js';
-import { DEFAULT_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
+import { DEFAULT_COLUMNS, FALLBACK_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
 
 // ---------------------------------------------------------------------------
 // Row interfaces – mirror the exact snake_case column names returned by SQLite
@@ -291,13 +291,13 @@ export class AgentboardDB {
   }
 
   private mapProjectRow(row: ProjectRow): Project {
-    let columns: ColumnDef[] = DEFAULT_COLUMNS;
+    let columns: ColumnDef[] = FALLBACK_COLUMNS;
     if (row.columns !== null && row.columns !== '') {
       try {
         const parsed = JSON.parse(row.columns) as ColumnDef[];
         if (Array.isArray(parsed) && parsed.length > 0) columns = parsed;
       } catch {
-        // fall through to default
+        // keep the fallback
       }
     }
     return {

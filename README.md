@@ -232,7 +232,7 @@ The server must be running (`./run.sh`) for MCP to be reachable.
 | `list_projects` | List all projects |
 | `create_project` | Create a new project |
 | `get_project` | Get project details |
-| `update_project` | Rename a project or reconfigure its columns |
+| `update_project` | Rename a project or reconfigure its columns and their instructions |
 | `delete_project` | Delete a project |
 | `list_tickets` | List tickets in a project |
 | `get_ticket` | Get ticket details |
@@ -249,6 +249,25 @@ The server must be running (`./run.sh`) for MCP to be reachable.
 | `whoami` | Show current agent identity |
 | `save_html_draft`, `list_html_drafts`, `get_html_draft`, `add_draft_screenshot`, `review_html_draft` | HTML UX drafts and visual review (see [HTML drafts and visual review](#html-drafts-and-visual-review)) |
 | `save_process_diagram`, `list_process_diagrams`, `get_process_diagram`, `delete_process_diagram` | Process diagrams (see [Process diagrams](#process-diagrams-simplified-bpmn)) |
+
+### Column instructions
+
+Each board column can carry an instruction that tells agents what to do with the
+tickets in it. Agents receive it as `columnInstruction` when they read a ticket or
+move it to another column, and once per response when they list a single column.
+Edit it in the columns editor of the board, or with `update_project`:
+
+```json
+{"id": "in_review", "title": "In Review", "instruction": "Test the running program. Passed: move to done."}
+```
+
+Leaving `instruction` out keeps the stored text, an empty string deletes it. New
+projects start with a concept phase (concept backlog, review and rework) in front
+of the technical backlog, and with an instruction for every column. Existing
+projects keep their columns.
+
+A ticket with unfinished dependencies can move freely in the columns before
+`in_progress`. On boards without that column it stays in the first one.
 
 ## REST API
 

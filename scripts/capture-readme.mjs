@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { AgentboardDB } from '../dist/db/database.js';
 import { BoardService } from '../dist/services/board.service.js';
+import { FALLBACK_COLUMNS } from '../dist/types.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = await mkdtemp(path.join(tmpdir(), 'agentboard-readme-'));
@@ -26,7 +27,7 @@ try {
     const planner = service.createAgent('architecture-agent');
     const builder = service.createAgent('implementation-agent');
     const reviewer = service.createAgent('review-agent');
-    project = service.createProject('Agentboard · Release 1.0', 'A shared workspace for AI agents and human reviewers.');
+    project = service.createProject('Agentboard · Release 1.0', 'A shared workspace for AI agents and human reviewers.', null, FALLBACK_COLUMNS);
     const platform = service.createProject('Platform Reliability', 'Resilient services, observability and performance.');
     const docs = service.createProject('Developer Experience', 'Make the first integration straightforward.');
     function ticket(title, column, description, agent = builder, priority = 'medium', group) {

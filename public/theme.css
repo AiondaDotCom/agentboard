@@ -22,6 +22,7 @@
   --red: #ef4444;
   --purple: #a855f7;
   --navy: #1e2240;
+  --column-concept: #60a5fa;
   --column-backlog: #64748b;
   --column-ready: #35b8c9;
   --column-in-progress: #f59e0b;
@@ -88,6 +89,7 @@
     --red: #b91c1c;
     --purple: #7e22ce;
     --navy: #e8edf5;
+    --column-concept: #1d4ed8;
     --column-backlog: #53647a;
     --column-ready: #087d8d;
     --column-in-progress: #a65309;
@@ -147,6 +149,7 @@
   --red: #b91c1c;
   --purple: #7e22ce;
   --navy: #e8edf5;
+  --column-concept: #1d4ed8;
   --column-backlog: #53647a;
   --column-ready: #087d8d;
   --column-in-progress: #a65309;

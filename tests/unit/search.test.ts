@@ -33,7 +33,7 @@ describe('Ticket search', () => {
     expect(hits).toHaveLength(1);
     expect(hits[0].id).toBe(t.id);
     expect(hits[0].projectName).toBe('Beta');
-    expect(hits[0].columnTitle).toBe('Backlog');
+    expect(hits[0].columnTitle).toBe('Concept Backlog');
   });
 
   it('accepts uppercase IDs, a leading # and surrounding whitespace', () => {

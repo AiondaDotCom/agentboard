@@ -14,6 +14,7 @@ export const typeDefs = gql`
   type BoardColumn {
     id: String!
     title: String!
+    instruction: String
   }
 
   type Ticket {

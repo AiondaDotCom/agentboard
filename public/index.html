@@ -54,6 +54,13 @@
     <select id="ui-theme" aria-label="Appearance" data-i18n-aria-label="Appearance"><option value="system" data-i18n="System">System</option><option value="light" data-i18n="Light">Light</option><option value="dark" data-i18n="Dark">Dark</option></select>
     <button type="button" class="btn-logout settings-logout" data-action="logout" data-i18n="Sign out">Sign out</button>
   </dialog>
+  <!-- The dialog has no padding, so a click on its backdrop is the only one that targets it -->
+  <dialog id="instruction-dialog" class="language-welcome instruction-dialog" aria-labelledby="instruction-title instruction-column" aria-describedby="instruction-text">
+    <div class="instruction-content">
+      <div class="settings-heading"><div><p id="instruction-title" data-i18n="Instruction for AI agents">Instruction for AI agents</p><h2 id="instruction-column"></h2></div><button type="button" class="btn-small" data-action="close-instruction" aria-label="Close dialog" data-i18n-aria-label="Close dialog">×</button></div>
+      <p id="instruction-text" class="instruction-text"></p>
+    </div>
+  </dialog>
   <dialog id="language-welcome" class="language-welcome"><h2>Language / Sprache</h2><p data-i18n="Choose your language">Choose your language</p><select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select><button id="language-continue" class="btn-small" data-i18n="Continue">Continue</button></dialog>
 
   <!-- Columns are rendered dynamically from the project's column config -->

@@ -160,7 +160,33 @@ describe('Ticket dependencies – service layer', () => {
       // Setting other fields without a column change is fine
       expect(service.updateTicket(projectId, b.id, { title: 'B2' }).title).toBe('B2');
       // Reopen (move to first column) is always allowed
-      expect(service.openTicket(projectId, b.id).column).toBe('backlog');
+      expect(service.openTicket(projectId, b.id).column).toBe('concept_backlog');
+    });
+
+    // Every column of a board, split into free and gated for a ticket with an
+    // open dependency. Both sides are checked through move, update and create.
+    const boards: [string, string[], string[]][] = [
+      ['default board', ['concept_backlog', 'concept_review', 'concept_rework', 'backlog', 'blocked'], ['in_progress', 'rework', 'in_review', 'done']],
+      ['board with ready', ['concept_backlog', 'backlog', 'ready', 'blocked'], ['in_progress', 'done']],
+      ['custom columns before in_progress', ['idea', 'sketch'], ['in_progress', 'finished']],
+      ['position counts, not the name', ['backlog'], ['in_progress', 'blocked', 'done']],
+      ['without in_progress only the first is free', ['todo'], ['backlog', 'doing', 'finished']],
+      ['in_progress first', ['in_progress'], ['done']],
+    ];
+    it.each(boards)('%s: waits before in_progress, not from there on', (_name, free, gated) => {
+      const board = service.createProject('b', '', null, [...free, ...gated].map((id) => ({ id, title: id }))).id;
+      const open = service.createTicket(board, 'open');
+      const ticket = service.createTicket(board, 'dependent', '', undefined, null, null, null, [open.id]);
+      for (const column of free) {
+        expect(service.moveTicket(board, ticket.id, column).column).toBe(column);
+        expect(service.updateTicket(board, ticket.id, { column }).column).toBe(column);
+        expect(service.createTicket(board, 'new', '', column, null, null, null, [open.id]).column).toBe(column);
+      }
+      for (const column of gated) {
+        expect(() => service.moveTicket(board, ticket.id, column)).toThrow(ConflictError);
+        expect(() => service.updateTicket(board, ticket.id, { column })).toThrow(ConflictError);
+        expect(() => service.createTicket(board, 'new', '', column, null, null, null, [open.id])).toThrow(ConflictError);
+      }
     });
 
     it('gates again when a finished dependency is reopened', () => {

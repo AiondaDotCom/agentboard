@@ -76,7 +76,7 @@ window.addEventListener('popstate', () => {
   applyRoute().catch(e => console.error('[agentboard] Routing failed:', e));
 });
 
-// Column config of the currently opened project: [{id, title}, ...]
+// Column config of the currently opened project: [{id, title, instruction?}, ...]
 // First column = inbox for new tickets, last column = finished/done.
 const FALLBACK_COLUMNS = [
   { id: 'backlog', title: 'Backlog' },
@@ -108,12 +108,31 @@ function columnTitle(colId, columns) {
 
 // Translate built-in labels only; custom names are user content.
 function localizedColumnTitle(col) {
-  const defaults = { backlog: 'Backlog', ready: 'Ready', blocked: 'Blocked', in_progress: 'In Progress', rework: 'Rework', in_review: 'In Review', done: 'Done' };
-  return col.title === defaults[col.id] ? t(col.title) : col.title;
+  const defaults = {
+    concept_backlog: ['Concept Backlog'], concept_review: ['Concept Review'], concept_rework: ['Concept Rework'],
+    backlog: ['Technical Backlog', 'Backlog'], ready: ['Ready'], blocked: ['Blocked'], in_progress: ['In Progress'],
+    rework: ['Rework'], in_review: ['In Review'], done: ['Done'],
+  };
+  return defaults[col.id]?.includes(col.title) ? t(col.title) : col.title;
+}
+
+// Same rule for instructions: an unchanged default is translated, own text is not.
+function localizedInstruction(col) {
+  const key = `instruction.${col.id}`;
+  return col.instruction && col.instruction === i18n.english(key) ? t(key) : (col.instruction || '');
+}
+
+// GraphQL sends null and REST omits an unset instruction; compare them alike.
+function columnsSignature(columns) {
+  return JSON.stringify(columns.map(c => [c.id, c.title, c.instruction || '']));
 }
 
 // Well-known column ids keep their theme color; custom ones get a stable hue.
 const KNOWN_COLUMN_COLORS = {
+  // One color for the whole concept phase, apart from the build columns
+  concept_backlog: 'var(--column-concept)',
+  concept_review: 'var(--column-concept)',
+  concept_rework: 'var(--column-concept)',
   backlog: 'var(--column-backlog)',
   ready: 'var(--column-ready)',
   in_progress: 'var(--column-in-progress)',
@@ -507,12 +526,21 @@ function renderBoardColumns() {
     div.innerHTML = `
       <div class="column-header">
         <span class="column-title">${escapeHtml(localizedColumnTitle(col).toUpperCase())}</span>
+        ${col.instruction ? `<button type="button" class="column-info" aria-haspopup="dialog" data-action="show-instruction"
+          title="${t('Instruction for AI agents')}" aria-label="${escapeHtml(t('Instruction for AI agents: {column}', { column: localizedColumnTitle(col) }))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg></button>` : ''}
         <span class="column-count">0</span>
       </div>
       <div class="ticket-list"></div>
     `;
+    bindActions(div, { 'show-instruction': () => showColumnInstruction(col) });
     board.appendChild(div);
   });
+}
+
+function showColumnInstruction(col) {
+  document.getElementById('instruction-column').textContent = localizedColumnTitle(col);
+  document.getElementById('instruction-text').textContent = localizedInstruction(col);
+  document.getElementById('instruction-dialog').showModal();
 }
 
 function renderBoard(tickets, { preserveScroll = false } = {}) {
@@ -1421,14 +1449,25 @@ function columnEditorRow(col) {
   const row = document.createElement('div');
   row.className = 'columns-editor-row';
   row.dataset.colId = col.id || '';
+  row.dataset.storedTitle = col.title;
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', localizedColumnTitle(col) || t('Column name'));
   row.innerHTML = `
     <span class="columns-editor-drag">&#x2630;</span>
-    <input type="text" class="columns-editor-title" aria-label="${t('Column name')}" value="${escapeHtml(col.title)}" placeholder="${t('Column name')}" maxlength="50">
+    <input type="text" class="columns-editor-title" aria-label="${t('Column name')}" value="${escapeHtml(localizedColumnTitle(col))}" placeholder="${t('Column name')}" maxlength="50">
     <span class="columns-editor-id">${col.id ? escapeHtml(col.id) : ''}</span>
     <button class="btn-small" title="${t('Move up')}" data-action="move-up">&#x25B2;</button>
     <button class="btn-small" title="${t('Move down')}" data-action="move-down">&#x25BC;</button>
     <button class="btn-small btn-remove-column" title="${t('Remove column')}" data-action="remove">&#x2715;</button>
+    <label class="columns-editor-instruction">
+      <span>${t('Instruction for AI agents')}</span>
+      <textarea rows="3" maxlength="2000" placeholder="${t('What should AI agents do with tickets in this column?')}"></textarea>
+    </label>
   `;
+  const instruction = row.querySelector('textarea');
+  instruction.value = localizedInstruction(col);
+  // defaultValue is what was shown on opening; saveColumns() only sends changes.
+  instruction.defaultValue = instruction.value;
   bindActions(row, {
     'move-up': () => moveColumnRow(row, -1),
     'move-down': () => moveColumnRow(row, 1),
@@ -1470,13 +1509,19 @@ async function saveColumns() {
 
   const columns = [];
   for (const row of rows) {
-    const title = row.querySelector('.columns-editor-title').value.trim();
+    const titleInput = row.querySelector('.columns-editor-title');
+    // A translated default title that was not edited is saved as it was stored.
+    const title = titleInput.value === titleInput.defaultValue ? row.dataset.storedTitle : titleInput.value.trim();
     if (!title) continue; // ignore empty rows
     // Existing columns keep their id (tickets reference it); new ones get a slug
     let id = row.dataset.colId || slugifyColumnId(title);
     while (usedIds.has(id)) id = `${id}_2`.slice(0, 32);
     usedIds.add(id);
-    columns.push({ id, title });
+    const instruction = row.querySelector('textarea');
+    // An untouched instruction is left out, so the server keeps the stored one
+    // even if an agent changed it meanwhile. New columns always send theirs.
+    const unchanged = row.dataset.colId && instruction.value === instruction.defaultValue;
+    columns.push(unchanged ? { id, title } : { id, title, instruction: instruction.value });
   }
 
   try {
@@ -1692,7 +1737,7 @@ function connectWebSocket(projectId) {
       // Always subscribe to global events
       subscribeGlobal(socket, '12', 'boardEventAdded', 'id kind projectId projectName ticketId ticketTitle actorName detail timestamp');
       subscribeGlobal(socket, '6', 'agentChanged', 'id name createdAt');
-      subscribeGlobal(socket, '7', 'projectChanged', 'id name description columns { id title } createdAt');
+      subscribeGlobal(socket, '7', 'projectChanged', 'id name description columns { id title instruction } createdAt');
       subscribeGlobal(socket, '9', 'auditAdded', 'id agentId method path statusCode requestBody timestamp');
       subscribeGlobal(socket, '11', 'runtimeStatusChanged', 'working idle codexWorking claudeWorking openCodeWorking cursorWorking workingSince workingForSeconds hosts { host workingCodex workingClaude workingOpenCode workingCursor idleCodex idleClaude idleOpenCode idleCursor reportedAt }');
       // Project-specific subscriptions only when viewing a project
@@ -1807,7 +1852,7 @@ function handleSubscriptionEvent(subId, data) {
       loadProjectOverview();
     } else if (changed && changed.id === currentProjectId) {
       const newCols = (changed.columns && changed.columns.length) ? changed.columns : FALLBACK_COLUMNS;
-      if (JSON.stringify(newCols) !== JSON.stringify(currentProjectColumns)) {
+      if (columnsSignature(newCols) !== columnsSignature(currentProjectColumns)) {
         currentProjectColumns = newCols;
         renderBoardColumns();
         prevTicketState = new Map();
@@ -1954,6 +1999,7 @@ bindActions(document, {
   'add-column': () => addColumnRow(),
   'save-columns': () => saveColumns(),
   'close-agents': () => closeAgentsModal(),
+  'close-instruction': () => document.getElementById('instruction-dialog').close(),
 });
 document.querySelector('.logo-link').addEventListener('click', (event) => {
   event.preventDefault();
@@ -1962,6 +2008,9 @@ document.querySelector('.logo-link').addEventListener('click', (event) => {
 // Clicking the backdrop (not the dialog itself) closes the dialog
 document.getElementById('columns-modal').addEventListener('click', closeColumnsModal);
 document.getElementById('agents-modal').addEventListener('click', closeAgentsModal);
+document.getElementById('instruction-dialog').addEventListener('click', (event) => {
+  if (event.target === event.currentTarget) event.currentTarget.close();
+});
 
 function hideLoading() {
   const loading = document.getElementById('loading-screen');

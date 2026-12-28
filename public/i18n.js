@@ -2,6 +2,15 @@
 (() => {
   const messages = {
   "en": {
+    "instruction.concept_backlog": "Clarify the process before any code is written. Create a process diagram with save_process_diagram, including error paths: cancel, no connection, lost response, duplicate execution, second device. Add every path as an acceptance criterion to the description (update_ticket). Then move_ticket to concept_review. Clear bugs and purely visual changes need no diagram: add acceptance criteria and move them straight to backlog. Forbidden: writing code.",
+    "instruction.concept_review": "Check the diagram and acceptance criteria (get_process_diagram, get_ticket): are paths, error paths or criteria missing? Record findings with add_comment and quote the steps (S1, F2). Passed: move_ticket to backlog. Otherwise: to concept_rework. Name open product decisions to the project owner in the comment instead of deciding them yourself. Forbidden: reviewing your own diagram, writing code.",
+    "instruction.concept_rework": "Fix the findings from the comments (get_comments). Save the diagram as a new version with save_process_diagram (pass diagram_id and expected_version) and adjust the acceptance criteria (update_ticket). Comment briefly on what changed for each finding. Then move_ticket back to concept_review. Forbidden: moving straight to backlog, writing code.",
+    "instruction.backlog": "The concept is finished and ready to build. Highest priority first: read the ticket with its comments and diagram, assign it to yourself with assign_ticket and move_ticket to in_progress. If the process is missing or unclear: comment and move it back to concept_backlog. Clear bugs and purely visual changes only need acceptance criteria. Forbidden: starting without assignment or taking over tickets of other agents.",
+    "instruction.blocked": "Waiting for something outside the ticket. State the reason in blocked_reason (update_ticket): what it is waiting for and who can resolve it. Check regularly whether the reason still applies and comment on the result. Once it is gone: clear blocked_reason with an empty string and move_ticket to in_progress or backlog. Forbidden: parking tickets here without a reason.",
+    "instruction.in_progress": "Build it according to the diagram and acceptance criteria. Record progress and deviations with add_comment. Write a test for every path, including error paths. As soon as only the review is missing, move_ticket to in_review. If something external stops you: set blocked_reason and move to blocked. If you stop, release the ticket with assign_ticket without assignee_id. Forbidden: moving it to done yourself.",
+    "instruction.rework": "The review did not pass. Read the findings in the comments (get_comments) and fix all of them, each with a test. Record what changed and how it was checked with add_comment. Then move_ticket to in_review. Forbidden: silently skipping findings or moving it to done yourself.",
+    "instruction.in_review": "Independent review of the running program: try every path of the diagram and every acceptance criterion yourself, including error paths. Record the findings with evidence (add_comment). Passed and merged: move_ticket to done. Passed but not merged: leave it here. Not passed: to rework. Forbidden: reviewing your own work or only reading the code.",
+    "instruction.done": "Finished. Only move tickets here after a passed independent review and a proven merge; both must be in the ticket comments (findings, merge commit). If evidence is missing: back to in_review. Create a new ticket for new bugs or wishes (create_ticket) and refer to this one. Forbidden: continuing work here.",
     "event.ticket_created": "Ticket “{ticket}” was created.",
     "event.ticket_updated": "Ticket “{ticket}” was updated.",
     "event.ticket_moved": "Ticket “{ticket}” was moved to {detail}.",
@@ -118,6 +127,22 @@
     "Invalid key": "Ungültiger Schlüssel",
     "Invalid admin key": "Ungültiger Admin-Schlüssel",
     "Connection failed": "Verbindung fehlgeschlagen",
+    "instruction.concept_backlog": "Ablauf klären, bevor Code entsteht. Mit save_process_diagram ein Prozessdiagramm anlegen, samt Fehlerwegen: Abbruch, keine Verbindung, verlorene Antwort, doppelte Ausführung, zweites Gerät. Jeden Pfad als Abnahmekriterium in die Beschreibung schreiben (update_ticket). Dann mit move_ticket nach concept_review. Klare Fehler und reine Optik brauchen kein Diagramm: Abnahmekriterien ergänzen und direkt nach backlog. Verboten: Code schreiben.",
+    "instruction.concept_review": "Diagramm und Abnahmekriterien prüfen (get_process_diagram, get_ticket): Fehlen Pfade, Fehlerwege oder Kriterien? Befund mit add_comment festhalten und dabei die Schritte nennen (S1, F2). Bestanden: move_ticket nach backlog. Sonst: nach concept_rework. Offene Produktentscheidungen im Kommentar dem Auftraggeber nennen und nicht selbst treffen. Verboten: das eigene Diagramm prüfen, Code schreiben.",
+    "instruction.concept_rework": "Befunde aus den Kommentaren beheben (get_comments). Diagramm mit save_process_diagram als neue Version speichern (diagram_id und expected_version angeben) und die Abnahmekriterien anpassen (update_ticket). Je Befund kurz kommentieren, was geändert wurde. Dann mit move_ticket zurück nach concept_review. Verboten: direkt nach backlog verschieben, Code schreiben.",
+    "instruction.backlog": "Fachlich fertig und bereit zur Umsetzung. Höchste Priorität zuerst: Ticket mit Kommentaren und Diagramm lesen, sich mit assign_ticket zuweisen und mit move_ticket nach in_progress verschieben. Fehlt der Ablauf oder ist er unklar: kommentieren und zurück nach concept_backlog. Klare Fehler und reine Optik brauchen nur Abnahmekriterien. Verboten: ohne Zuweisung beginnen oder Tickets anderer Agenten übernehmen.",
+    "instruction.blocked": "Wartet auf etwas außerhalb des Tickets. Den Grund in blocked_reason angeben (update_ticket): worauf gewartet wird und wer es lösen kann. Regelmäßig prüfen, ob der Grund noch gilt, und das Ergebnis kommentieren. Ist er weggefallen: blocked_reason mit leerem Text löschen und mit move_ticket nach in_progress oder backlog verschieben. Verboten: ohne Grund hier ablegen.",
+    "instruction.in_progress": "Nach Diagramm und Abnahmekriterien umsetzen. Fortschritt und Abweichungen mit add_comment festhalten. Für jeden Pfad einen Test schreiben, auch für die Fehlerwege. Fehlt nur noch das Review, sofort mit move_ticket nach in_review. Bei äußerem Hindernis: blocked_reason setzen und nach blocked. Wer aufhört, gibt die Zuweisung mit assign_ticket ohne assignee_id frei. Verboten: selbst nach done verschieben.",
+    "instruction.rework": "Die Abnahme ist nicht bestanden. Befunde aus den Kommentaren lesen (get_comments) und alle beheben, je Befund mit einem Test. Mit add_comment festhalten, was geändert und wie es geprüft wurde. Dann mit move_ticket nach in_review. Verboten: Befunde stillschweigend auslassen oder selbst nach done verschieben.",
+    "instruction.in_review": "Unabhängige Abnahme am laufenden Programm: jeden Pfad des Diagramms und jedes Abnahmekriterium selbst ausprobieren, auch die Fehlerwege. Befund mit Nachweis als Kommentar (add_comment). Bestanden und gemergt: move_ticket nach done. Bestanden, aber nicht gemergt: hier lassen. Nicht bestanden: nach rework. Verboten: die eigene Arbeit abnehmen oder nur den Code lesen.",
+    "instruction.done": "Abgeschlossen. Hierher nur nach bestandener unabhängiger Abnahme und nachgewiesenem Merge; beides muss als Kommentar im Ticket stehen (Befund, Merge-Commit). Fehlt ein Nachweis: zurück nach in_review. Neue Fehler oder Wünsche als eigenes Ticket anlegen (create_ticket) und auf dieses verweisen. Verboten: hier weiterarbeiten.",
+    "Instruction for AI agents": "Anweisung für KI-Agenten",
+    "Instruction for AI agents: {column}": "Anweisung für KI-Agenten: {column}",
+    "What should AI agents do with tickets in this column?": "Was sollen KI-Agenten mit Tickets in dieser Spalte tun?",
+    "Concept Backlog": "Fachliches Backlog",
+    "Concept Review": "Fachliche Prüfung",
+    "Concept Rework": "Fachliche Nacharbeit",
+    "Technical Backlog": "Technisches Backlog",
     "Backlog": "Backlog",
     "Ready": "Bereit",
     "Blocked": "Blockiert",
@@ -273,7 +298,9 @@
     apply();
     window.dispatchEvent(new Event('app-languagechange'));
   }
-  window.i18n = { t, apply, setLanguage, get language() { return language; } };
+  // Built-in English text of a key, to recognize unchanged defaults.
+  const english = key => messages.en[key];
+  window.i18n = { t, english, apply, setLanguage, get language() { return language; } };
   document.addEventListener('DOMContentLoaded', () => {
     apply();
     document.querySelectorAll('[data-language-select]').forEach(el => el.addEventListener('change', () => setLanguage(el.value)));

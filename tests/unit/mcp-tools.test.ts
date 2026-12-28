@@ -61,7 +61,7 @@ describe('MCP tools', () => {
 
   it('list_projects / get_project / create_project / update_project / delete_project', async () => {
     const created = parse(await tools.get('create_project')!({ name: 'via-mcp', description: 'd' }));
-    expect(created.columns).toHaveLength(6);
+    expect(created.columns).toHaveLength(9);
 
     const custom = parse(await tools.get('create_project')!({
       name: 'custom', columns: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }],
@@ -72,7 +72,7 @@ describe('MCP tools', () => {
     expect(list.map((p) => p.name)).toContain('via-mcp');
 
     const got = parse(await tools.get('get_project')!({ project_id: created.id }));
-    expect(got.columns).toHaveLength(6);
+    expect(got.columns).toHaveLength(9);
 
     const updated = parse(await tools.get('update_project')!({
       project_id: created.id,
@@ -89,7 +89,7 @@ describe('MCP tools', () => {
 
   it('create/get/update/move/list/delete ticket incl. blocked_reason and depends_on', async () => {
     const a = parse(await tools.get('create_ticket')!({ project_id: projectId, title: 'A' }));
-    expect(a.column).toBe('backlog');
+    expect(a.column).toBe('concept_backlog');
 
     const b = parse(await tools.get('create_ticket')!({
       project_id: projectId, title: 'B', description: 'desc', column: 'backlog',

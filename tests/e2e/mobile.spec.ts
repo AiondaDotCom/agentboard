@@ -46,7 +46,7 @@ for (const viewport of [{ width: 320, height: 700 }, { width: 390, height: 844 }
         await expect(page.locator('#project-overview')).toBeVisible();
         await expectFits(page, '.overview-table-wrap');
         await page.getByText(name, { exact: true }).click();
-        await expect(page.locator('.column')).toHaveCount(6);
+        await expect(page.locator('.column')).toHaveCount(9);
         await expectFits(page, 'header');
         const board = page.locator('#board');
         expect(await page.locator('.column').first().evaluate(el => el.clientWidth)).toBeGreaterThan(250);
@@ -65,7 +65,7 @@ for (const viewport of [{ width: 320, height: 700 }, { width: 390, height: 844 }
         await page.getByRole('textbox', { name: 'Column name' }).last().fill('Mobile QA');
         await page.getByRole('button', { name: 'Save', exact: true }).click();
         await expect(page.locator('#columns-modal')).toBeHidden();
-        await expect(page.locator('.column')).toHaveCount(7);
+        await expect(page.locator('.column')).toHaveCount(10);
         await board.evaluate(el => { el.scrollLeft = el.scrollWidth; });
         await expect(page.locator('.column').last()).toBeInViewport();
         await expect(page.locator('.column-title').last()).toHaveText('MOBILE QA');
