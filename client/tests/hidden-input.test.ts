@@ -1,6 +1,6 @@
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { askHidden } from '../src/hidden-input.js';
+import { askHidden, readLine } from '../src/hidden-input.js';
 
 const terminal = (): { input: PassThrough & { isTTY: boolean }; output: PassThrough; seen: () => string } => {
   const output = new PassThrough();
@@ -28,5 +28,26 @@ describe('a secret typed in the terminal', () => {
     const pipe = new PassThrough();
     pipe.end('from-a-file\n');
     expect(await askHidden('Admin key: ', pipe, output)).toBe('from-a-file');
+    await expect(askHidden('Admin key: ', pipe, output)).rejects.toThrow('Cancelled');
+  });
+
+  it('leaves the lines after it to the next question', async () => {
+    const { output } = terminal();
+    const pipe = new PassThrough();
+    pipe.write('finger');
+    const first = readLine(pipe);
+    pipe.write('print ü\r\nadmin-key\nlast');
+    expect(await first).toBe('fingerprint ü');
+    expect(await askHidden('Admin key: ', pipe, output)).toBe('admin-key');
+    pipe.end();
+    expect(await readLine(pipe)).toBe('last');
+    expect(await readLine(pipe)).toBeUndefined();
+    const empty = new PassThrough();
+    empty.end();
+    expect(await readLine(empty)).toBeUndefined();
+    const broken = new PassThrough();
+    const failed = readLine(broken);
+    broken.destroy(new Error('gone'));
+    await expect(failed).rejects.toThrow('gone');
   });
 });

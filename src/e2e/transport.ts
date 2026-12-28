@@ -22,6 +22,8 @@ export interface Hello {
   readonly random: string;
   /** Shows that the client has a credential, without saying which. Only for the limits, see `provenBy`. */
   readonly proof?: string;
+  /** Belongs to the proof, so that nobody can use it again later. */
+  readonly time?: number;
 }
 
 export interface HelloAnswer {
@@ -52,16 +54,15 @@ function transcriptOf(hello: Hello, { sessionId, server, sent, random }: Omit<He
   });
 }
 
-const helloHash = ({ keys, random }: Pick<Hello, 'keys' | 'random'>): string => hash('handshake-proof', { keys: { ...keys }, random });
+const helloHash = ({ keys, random, time }: Pick<Hello, 'keys' | 'random'> & { time: number }): string => hash('handshake-proof', { keys: { ...keys }, random, time });
 const proofOf = (credentialHash: string, hello: string): string => createHmac('sha256', Buffer.from(credentialHash, 'hex')).update(hello, 'hex').digest('hex');
 
 /**
  * Which of the hashed credentials the client has, if any. It is no sign-in: whoever ends
- * TLS on the way could send the same again.
+ * TLS on the way could send the same again. `ShownCredentials` notices that.
  */
 export function provenBy(input: object, credentialHashes: () => readonly string[]): string | undefined {
-  const { proof, ...hello } = input as Hello;
-  if (typeof proof !== 'string') return undefined;
+  const { proof, ...hello } = input as Required<Hello>;
   let hashed: string;
   try {
     hashed = helloHash(hello);
@@ -77,10 +78,10 @@ export function provenBy(input: object, credentialHashes: () => readonly string[
  * through this connection. With a `credential` the server takes the client also when
  * strangers have used up the limits.
  */
-export function startHandshake(credential?: string): { hello: Hello; finish: (answer: unknown, expected: string) => Session } {
+export function startHandshake(credential?: string, time = Date.now()): { hello: Hello; finish: (answer: unknown, expected: string) => Session } {
   let pair: KemPair | undefined = generateKemPair();
   const fresh = { keys: pair.publicKeys, random: toBase64(randomBytes(RANDOM_LENGTH)) };
-  const hello: Hello = { v: VERSION, ...fresh, ...(credential === undefined ? {} : { proof: proofOf(hashSecret(credential), helloHash(fresh)) }) };
+  const hello: Hello = { v: VERSION, ...fresh, ...(credential === undefined ? {} : { time, proof: proofOf(hashSecret(credential), helloHash({ ...fresh, time })) }) };
   return {
     hello,
     finish: (answer, expected): Session => {

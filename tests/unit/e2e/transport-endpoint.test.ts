@@ -79,7 +79,7 @@ async function announce(headers: string, start = ''): Promise<{ socket: Socket; 
   return { socket, answer };
 }
 async function connect(address = '10.0.0.1', credential?: string): Promise<Session> {
-  const { hello, finish } = startHandshake(credential);
+  const { hello, finish } = startHandshake(credential, now);
   return finish((await post('/e/handshake', hello, { 'X-Forwarded-For': address })).body as HelloAnswer, keyId(keys.publicKeys));
 }
 async function send(session: Session, request: unknown): Promise<{ status: number; headers: Record<string, unknown>; body: any }> { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -255,10 +255,10 @@ describe('/e', () => {
     expect(await times(5, '10.0.0.2')).toEqual([200, 200, 200, 200, 429]);
     expect(await times(3, '10.0.0.3')).toEqual([200, 200, 429]);
     // Whoever shows valid credentials has a limit of their own, also at an address that is refused
-    expect(await times(1, '10.0.0.2', startHandshake('wrong').hello)).toEqual([429]);
-    expect(await times(1, '10.0.0.2', { ...startHandshake('k').hello, random: startHandshake().hello.random })).toEqual([429]);
-    expect(await times(1, '10.0.0.2', { ...startHandshake('k').hello, random: undefined })).toEqual([429]);
-    const mine = []; for (let n = 0; n < 5; n++) mine.push(await shake('10.0.0.2', startHandshake('k').hello));
+    expect(await times(1, '10.0.0.2', startHandshake('wrong', now).hello)).toEqual([429]);
+    expect(await times(1, '10.0.0.2', { ...startHandshake('k', now).hello, random: startHandshake().hello.random })).toEqual([429]);
+    expect(await times(1, '10.0.0.2', { ...startHandshake('k', now).hello, random: undefined })).toEqual([429]);
+    const mine = []; for (let n = 0; n < 5; n++) mine.push(await shake('10.0.0.2', startHandshake('k', now).hello));
     expect(mine).toEqual([200, 200, 200, 200, 429]);
     now += 60_000;
     expect(await shake('10.0.0.2')).toBe(200);
@@ -278,6 +278,31 @@ describe('/e', () => {
     await signIn(second);
     const third = await connect('10.0.0.2', 'k');
     expect([await alive(known), await alive(second), await alive(third)]).toEqual([false, true, true]);
+  });
+
+  it('limits: a repeated proof counts as a stranger and uses up nothing of the client', async () => {
+    const shake = async (address: string, hello: unknown): Promise<number> => (await post('/e/handshake', hello, { 'X-Forwarded-For': address })).status;
+    const { hello, finish } = startHandshake('k', now);
+    const mine = finish((await post('/e/handshake', hello)).body as HelloAnswer, keyId(keys.publicKeys));
+    const replayed = []; for (let n = 0; n < 5; n++) replayed.push(await shake('10.0.0.3', hello));
+    // With the limit of that address
+    expect(replayed).toEqual([200, 200, 200, 200, 429]);
+    for (let n = 0; n < 3; n++) expect(await shake('10.0.0.3', startHandshake('k', now).hello)).toBe(200);
+    now += 60_000;
+    // Only its own later ones have pushed it out, not the repetitions
+    const next = await connect('10.0.0.3', 'k');
+    for (let n = 0; n < 4; n++) await shake('10.0.0.4', hello);
+    expect((await exchange(next.id, next.seal('request', Buffer.from('{}')))).status).toBe(200);
+    expect((await exchange(mine.id, mine.seal('request', Buffer.from('{}')))).status).toBe(401);
+  });
+
+  it('limits: a client with a wrong clock connects as a stranger', async () => {
+    const at = async (time: unknown, address: string): Promise<number> => (await post('/e/handshake', { ...startHandshake('k', time as number).hello, time }, { 'X-Forwarded-For': address })).status;
+    now += 60 * 60_000;
+    for (const time of [now - 301_000, now + 301_000, undefined]) expect(await at(time, '10.0.0.1')).toBe(200);
+    expect(await at(now - 301_000, '10.0.0.1')).toBe(200);
+    expect(await at(now - 301_000, '10.0.0.1')).toBe(429);
+    for (const time of [now - 299_000, now + 299_000]) expect(await at(time, '10.0.0.1')).toBe(200);
   });
 
   it('limits: a flood of connections does not end those of others', async () => {

@@ -9,7 +9,7 @@ import { projectPath, type Store } from './store.js';
 import { route } from './route.js';
 
 const HASH = /^[0-9a-f]{64}$/;
-const isName = (ticketId: string, hash: string): boolean => isObjectId(ticketId) && HASH.test(hash);
+const isName = (ticketId: unknown, hash: unknown): boolean => isObjectId(ticketId) && typeof hash === 'string' && HASH.test(hash);
 
 /**
  * Large content of a project (HTML of drafts, screenshots) in the local copy, one

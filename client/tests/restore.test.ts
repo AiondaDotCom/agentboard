@@ -78,7 +78,7 @@ describe('pairing while projects wait for the restore', () => {
     server.tamper = undefined;
     const told = invite();
     await told.start();
-    expect(format(told.note as Message)).toMatch(new RegExp(`${id}.*Until then, the old key`));
+    expect(format(told.notes[0] as Message)).toMatch(new RegExp(`${id}.*Until then, the old key`));
     hermes = await pairAgain(hermes, []);
     expect(keyId(hermes.identity.keys.publicKeys)).not.toBe(keyId(keys.publicKeys));
     const project = await close();

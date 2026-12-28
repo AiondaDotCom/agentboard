@@ -6,7 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { entryHash } from '../../src/e2e/chain.js';
 import { fingerprint } from '../../src/e2e/keys.js';
 import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
-import { askHidden } from './hidden-input.js';
+import { askHidden, askPipe } from './hidden-input.js';
 import { AllowPlain } from './allow-plain.js';
 import { createMcpServer } from './mcp.js';
 import { OwnerDoor } from './owner.js';
@@ -54,13 +54,15 @@ Files are kept in ~/.agentboard-client, or in AGENTBOARD_CLIENT_HOME.
 Prototype: use it with test data only.`;
 
 /** Never from the arguments: they are visible to other programs and end up in the shell history. */
-async function ask(question: string, variable: string, read = prompt): Promise<string> {
+async function ask(question: string, variable: string, read = askValue): Promise<string> {
   const given = process.env[variable];
   if (given !== undefined) return given;
   return read(`${question}: `);
 }
 
 const askAdminKey = (): Promise<string> => ask('Admin key', 'AGENTBOARD_ADMIN_KEY', (question) => askHidden(`${question.trimEnd()} (not shown) `, process.stdin, process.stderr));
+
+const askValue = (question: string): Promise<string> => (process.stdin.isTTY ? prompt(question) : askPipe(question, process.stdin, process.stderr));
 
 async function prompt(question: string): Promise<string> {
   const terminal = createInterface({ input: process.stdin, output: process.stderr });

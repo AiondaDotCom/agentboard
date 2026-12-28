@@ -123,7 +123,8 @@ export interface Decision {
 
 /**
  * What the owner has looked at. `review` also names what a signature gives up without
- * being part of the history: other histories, lost content and orders. A server could
+ * being part of the history: other histories, lost content and orders. The data set decides
+ * which agents were set up again, and those become members with their new keys. A server could
  * show one thing to the person and another one before the signature.
  */
 export type ReviewedHead = ChainHead & { readonly review: string };
@@ -162,9 +163,9 @@ const headOf = (entries: readonly LocalEntry[], length = entries.length): ChainH
   return last === undefined ? { seq: 0, hash: '' } : { seq: last.entry.seq, hash: entryHash(last.entry) };
 };
 const timeAt = (entries: readonly LocalEntry[], length: number): string => new Date(entries[length - 1]?.entry.time ?? 0).toISOString();
-const reviewed = ({ state, histories, pieces, missing, orders }: Loaded): ReviewedHead => ({
+const reviewed = ({ state, histories, pieces, missing, orders }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
   ...state.head, review: createHash('sha256').update(JSON.stringify([
-    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(),
+    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
   ])).digest('hex'),
 });
 const chainOf = (entries: readonly LocalEntry[]): ChainEntry[] => entries.map(({ entry }) => entry);
@@ -195,6 +196,7 @@ export class Restore {
       status = await this.status();
     }
     const projects: ProjectRestore[] = [];
+    await this.lookForRemoved(status.set);
     const former = new Map<string, string[]>();
     for (const each of status.projects.filter(isLoaded)) {
       const { view, agents } = await this.project(each, status);
@@ -252,12 +254,13 @@ export class Restore {
     const { main, state, histories, pieces, nameOf, missing, withheld } = loaded;
     const best = histories.reduce((a, b) => { const [x, y] = [a, b].map((each) => each.state.closing?.number ?? 0) as [number, number]; return y > x || (y === x && b.entries.length > a.entries.length) ? b : a; });
     const listed = this.lastList(main).filter(({ computer }) => computer !== true);
-    const ready = this.approved(all.set);
+    const ready = this.agentsOf(status.id, state, all.set);
+    const others = ready.filter(({ agentId }) => !listed.some((agent) => agent.agentId === agentId));
     const { computer } = this.workspace.identity;
     const later = (id: string, seq: number): boolean => state.tickets.get(id)?.deleted === null && loaded.main.some(({ entry }) => entry.seq > seq && entry.changes.some(({ objectId, parentId }) => objectId === id || parentId === id));
     const takeoverAt = (seq: number): string | null => readHistory(status.id, main.slice(0, seq), [], this.workspace.identity).state.takeover?.status ?? null;
     const view: ProjectRestore = {
-      ...empty, head: reviewed(loaded), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main, main.length), takeover: state.takeover?.status ?? null,
+      ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main, main.length), takeover: state.takeover?.status ?? null,
       problem: withheld ? WITHHELD : this.isOutdated(state) ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: this.isOutdated(state),
       back: loaded.back === null ? null : { ...loaded.back, until: timeAt(main, loaded.back.seq), takeover: takeoverAt(loaded.back.seq) },
       onlyHere: await this.onlyHere(status.id, loaded),
@@ -283,7 +286,8 @@ export class Restore {
       computers: (state.list?.members ?? []).filter((member) => member.computer === true).map(({ keys, agentId, name }) => ({
         key: keyId(keys), id: agentId, name, fingerprint: fingerprint(keys), own: computer !== undefined && keyId(computer.keys.publicKeys) === keyId(keys),
       })),
-      agents: listed.map(({ agentId, name }) => ({ id: agentId, name, ready: ready.some((agent) => agent.agentId === agentId) })),
+      // Also who becomes a member without having been one
+      agents: [...listed, ...others].map(({ agentId, name }) => ({ id: agentId, name, ready: ready.some((agent) => agent.agentId === agentId) })),
     };
     return { view, agents: listed.map(({ agentId }) => agentId) };
   }
@@ -465,7 +469,9 @@ export class Restore {
     if (isFormer && !confirmOwner) throw new BoardRuleError('forbidden', OUTDATED);
     const own = this.disputed({ entries: main, state }).map(entryHash);
     if (!own.every((hash) => chosen.includes(hash))) throw new BoardRuleError('invalid', DISPUTED);
-    if (state.head.hash !== head.hash || reviewed(loaded).review !== head.review) throw new BoardRuleError('changed', CHANGED);
+    await this.lookForRemoved(status.set);
+    const agents = this.agentsOf(id, state, status.set);
+    if (state.head.hash !== head.hash || reviewed(loaded, status.set, agents).review !== head.review) throw new BoardRuleError('changed', CHANGED);
     if (pieces.length > 0 && !acceptGaps) throw new BoardRuleError('invalid', 'Entries of another history are missing. Wait for more computers, or confirm that they are lost');
     const onlyHere = await this.onlyHere(id, loaded);
     if (onlyHere !== null && onlyHere.digest !== acceptOnlyHere) throw new BoardRuleError('invalid', 'This history has no release of the takeover, so what only the new project has would be hidden. Save it in another project first, or confirm that you give it up');
@@ -482,7 +488,7 @@ export class Restore {
     const dropped = this.droppedClosings(main, histories.slice(1).map(({ entries }) => entries), pieces);
     const number = Math.max(0, state.closing?.number ?? 0, ...dropped.map((other) => other.number)) + 1;
     const wanted = new Map(Object.entries(values).filter(([objectId]) => open(objectId)));
-    const members = state.purged ? [] : await this.membersOf(id, state, status.set, computers);
+    const members = state.purged ? [] : this.membersOf(state, agents, computers);
     await this.workspace.readAgain(id, async (project) => {
       // Another answer of the server than the one before
       if (project.state.head.hash !== head.hash) throw new BoardRuleError('changed', CHANGED);
@@ -524,17 +530,25 @@ export class Restore {
   }
 
   /** This computer, the ones the owner has compared, and agents that were set up again. */
-  private async membersOf(id: string, state: BoardState, set: string, computers: readonly string[]): Promise<Member[]> {
+  private membersOf(state: BoardState, agents: readonly Member[], computers: readonly string[]): Member[] {
     const { computer } = this.workspace.identity;
     const own = computer === undefined ? [] : [memberOf(computer)];
     const isOwn = (keys: PublicKeys): boolean => own.some((member) => keyId(member.keys) === keyId(keys));
-    const ready = this.approved(set).filter(({ projects }) => projects.includes(id)).map(({ agentId }) => agentId);
-    // Another computer may have removed one of them since. Only the projects say so
-    if (ready.length > 0) for (const other of this.workspace.store.projectIds()) if (other !== id) await this.workspace.open(other).catch(() => undefined);
     return [
       ...(state.list?.members ?? []).filter((member) => member.computer === true && computers.includes(keyId(member.keys)) && !isOwn(member.keys)),
-      ...this.workspace.preparedAgents(state).filter(({ agentId }) => ready.includes(agentId)), ...own,
+      ...agents, ...own,
     ];
+  }
+
+  /** Agents that were set up again and become members of this project. */
+  private agentsOf(id: string, state: BoardState, set: string): Member[] {
+    const ready = this.approved(set).filter(({ projects }) => projects.includes(id)).map(({ agentId }) => agentId);
+    return this.workspace.preparedAgents(state).filter(({ agentId }) => ready.includes(agentId));
+  }
+
+  /** Another computer may have removed one of them since. Only the projects say so. */
+  private async lookForRemoved(set: string): Promise<void> {
+    if (this.approved(set).length > 0) for (const id of this.workspace.store.projectIds()) await this.workspace.open(id).catch(() => undefined);
   }
 
   // ---- Agents ----

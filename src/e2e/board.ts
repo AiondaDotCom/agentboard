@@ -116,7 +116,7 @@ const DELETED_PROJECT_KINDS = new Set([CLOSE, 'owner.change', 'members.update', 
 const MAX_COLUMNS = 20;
 /** One spelling only, so that people and agents can use ids without regard to case. */
 const ID = /^[a-z0-9-]{8,64}$/;
-export const isObjectId = (id: string): boolean => ID.test(id);
+export const isObjectId = (id: unknown): id is string => typeof id === 'string' && ID.test(id);
 const CONTENT_KINDS = new Set(['project.create', 'project.update', 'members.update', 'ticket.create', 'ticket.update', 'comment.create']);
 
 export function emptyBoard(projectId: string, owner: PublicKeys): BoardState {

@@ -6,8 +6,8 @@ const PART = /^[A-Za-z0-9_-]{1,64}$/;
  */
 export function route(texts: TemplateStringsArray, ...values: readonly (string | number)[]): string {
   return texts.reduce((before, text, index) => {
-    const value = String(values[index - 1]);
-    if (!PART.test(value)) throw new Error('This is not a valid id, so nothing was asked for');
-    return `${before}${value}${text}`;
+    const value = values[index - 1];
+    if (typeof value === 'string' ? !PART.test(value) : !Number.isSafeInteger(value)) throw new Error('This is not a valid id, so nothing was asked for');
+    return `${before}${String(value)}${text}`;
   });
 }

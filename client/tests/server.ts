@@ -73,13 +73,12 @@ export class TestServer {
     this.service.applyEnvironmentKeys({ admin: ADMIN_KEY });
     const app = express();
     this.http = createServer(app);
-    let elapsed = 0;
     const transport = new TransportEndpoint(this.http, this.service.e2e.serverKeys(), {
       isKnown: (headers): boolean => hasValidCredential(this.service, headers),
       signIn: (session, input): { version: number; token: string } => this.service.devices.signIn(session, input),
       credentials: (): string[] => this.service.credentialHashes(),
-    }, () => Date.now() + elapsed, this.limits);
-    this.forgetConnections = (): void => { elapsed += 60 * 60 * 1000; };
+    }, Date.now, this.limits);
+    this.forgetConnections = (): void => { (transport as unknown as { sessions: Map<string, unknown> }).sessions.clear(); };
     app.use('/e', (req, _res, next) => {
       this.outer.push(`${req.method} ${req.originalUrl}`);
       this.connection = req.socket;

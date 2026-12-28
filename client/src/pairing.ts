@@ -47,7 +47,7 @@ export class Invitation {
   /** The agent existed before, so it can have an old key somewhere. */
   private hadKey = false;
   /** Where the old key stays for now. For the owner. */
-  note: Message | null = null;
+  notes: Message[] = [];
   private closed = false;
 
   /** Without an id the server creates a new agent with this name. Without projects the agent is only prepared, for example for a takeover. */
@@ -65,7 +65,10 @@ export class Invitation {
     const outdated = projects.filter((project) => project.warning !== null && !waiting.has(project.id) && (this.projectIds.includes(project.id) || isMember(project)));
     if (outdated.length > 0) throw new MessageError(message('These projects still belong to the earlier owner keys: {projects}. First change them to the new keys, under "Owner keys and computers". Then create the code.', { projects: listOf(outdated) }));
     const later = projects.filter((project) => waiting.has(project.id) && !project.state.purged && isMember(project));
-    if (later.length > 0) this.note = message('These projects wait until you finish the restore of the server: {projects}. Until then, the old key of this agent stays a member there. Finishing the restore replaces it.', { projects: listOf(later) });
+    this.notes = [];
+    if (later.length > 0) this.notes.push(message('These projects wait until you finish the restore of the server: {projects}. Until then, the old key of this agent stays a member there. Finishing the restore replaces it.', { projects: listOf(later) }));
+    const { unseen } = await this.workspace.ids();
+    if (id !== undefined && unseen.length > 0) this.notes.push(message('Your signed list names encrypted projects that the server does not show and this computer does not know: {projects}. They may be lost, or the server hides them. If this agent is a member there, its old key stays valid in them. Check this on the computer that created them.', { projects: unseen }));
     const { agentId } = await this.call('', { pairingId: this.pairingId, ...(id === undefined ? { name } : { agentId: id }) }) as { agentId: string };
     // The id only counts together with the keys in the signed list, but it must not take over a member
     const members = [...projects.flatMap((project) => project.state.list?.members ?? []), ...this.workspace.prepared.list()];
@@ -114,9 +117,18 @@ export class Invitation {
     const joined = projects.filter(({ state }) => state.list?.members.some((member) => member.agentId === agent.id) === true);
     const chosen = [...new Set([...this.projectIds, ...joined.map((project) => project.id)])];
     // After a restore, the agent first brings back what is missing there. The closing entry makes it a member
+    const failed: string[] = [];
     for (const id of chosen.filter((each) => !waiting.has(each))) {
-      const project = await this.workspace.open(id);
-      await project.changeMembers((members) => [...members.filter((member) => member.agentId !== agent.id), { agentId: agent.id, name: agent.name, keys }]);
+      try {
+        const project = await this.workspace.open(id);
+        await project.changeMembers((members) => [...members.filter((member) => member.agentId !== agent.id), { agentId: agent.id, name: agent.name, keys }]);
+      } catch (error) {
+        failed.push(`${id} (${(error as Error).message})`);
+      }
+    }
+    if (failed.length > 0) {
+      await this.reject().catch(() => undefined);
+      throw new MessageError(message('The agent was not allowed, because these projects could not be changed: {projects}. If it was a member there, its old key still works in them. Create a new code when the server works again, or remove the agent.', { projects: failed }));
     }
     const approval: Approval = { pairingId: this.pairingId, agent: keyId(keys), agentId: agent.id, name: agent.name };
     const signature = sign('pairing-approval', { ...approval }, this.workspace.identity.keys.secretKeys);

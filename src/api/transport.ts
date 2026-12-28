@@ -9,8 +9,9 @@ import { serviceErrorOf } from './routes/helpers.js';
 import type { KeyPair } from '../e2e/keys.js';
 import { fitsInMessage, parsePart, partOf, countParts, type Part } from '../e2e/parts.js';
 import { HeldParts, PART_LIMITS } from './held-parts.js';
+import { ShownCredentials } from './shown-credentials.js';
 import { firstToGo, networkOf, STRANGER_BODY, StrangerMessages } from './strangers.js';
-import { answerHandshake, provenBy, type Session } from '../e2e/transport.js';
+import { answerHandshake, type Session } from '../e2e/transport.js';
 
 /**
  * /e – every request once more encrypted up to this process, for servers behind a
@@ -109,11 +110,13 @@ export class TransportEndpoint {
   private readonly parts: HeldParts;
   /** Also for all other requests to this server. */
   readonly strangers: StrangerMessages;
+  private readonly shown: ShownCredentials;
   private encryptedOnly = false;
   private handshakes = { minute: 0, count: 0, holders: new Map<string, number>() };
 
   constructor(private readonly server: Server, private readonly keys: KeyPair, private readonly access: Access, private readonly now: () => number = Date.now, private readonly limits = LIMITS, partLimits = PART_LIMITS) {
     this.parts = new HeldParts(partLimits);
+    this.shown = new ShownCredentials(access.credentials, limits.handshakesPerAddress, now);
     this.strangers = new StrangerMessages(limits.waitingBytes);
   }
 
@@ -179,7 +182,7 @@ export class TransportEndpoint {
 
   private handshake(req: Request, res: Response): void {
     res.setHeader('Cache-Control', 'no-store');
-    const credential = provenBy(req.body as object, this.access.credentials);
+    const credential = this.shown.of(req.body as object);
     const holder = credential ?? networkOf(req.ip);
     const proven = credential !== undefined;
     if (!this.mayConnect(holder, proven)) {

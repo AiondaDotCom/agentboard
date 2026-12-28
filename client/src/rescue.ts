@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { fileHashOf } from '../../src/e2e/attachments.js';
-import { BoardRuleError, ticketIdOf } from '../../src/e2e/board.js';
-import { entryHash, isEntrySigned, type ChainChange, type ChainEntry, type ChainHead } from '../../src/e2e/chain.js';
+import { BoardRuleError, isObjectId, ORIGIN, parseContents, ticketIdOf, TICKET_TEXTS } from '../../src/e2e/board.js';
+import { entryHash, isEntrySigned, parseEntry, type ChainChange, type ChainEntry, type ChainHead } from '../../src/e2e/chain.js';
+import { isContentOf } from '../../src/e2e/content.js';
 import { envelopeHash, openUnchecked, openUncheckedBytes, unwrapProjectKey, type Envelope, type WrappedKey } from '../../src/e2e/envelope.js';
 import { keyId } from '../../src/e2e/keys.js';
 import { purgedIn } from '../../src/e2e/restore.js';
@@ -45,6 +46,16 @@ export interface Read { readonly entry: ChainEntry; readonly change: ChainChange
 const texts = (changes: readonly Read[]): Record<string, string> => Object.fromEntries(changes.flatMap((each) => Object.entries(each.texts)));
 const oneOf = <T extends string>(allowed: readonly T[], value: unknown): T | null => allowed.find((each) => each === value) ?? null;
 const attempt = <T>(work: () => T): T | null => { try { return work(); } catch { return null; } };
+/** What is missing is named in a description the owner signs. Any other name of a field could be a text of the server. */
+const FIELDS: readonly string[] = [...TICKET_TEXTS, ORIGIN, 'body', 'review', 'info', 'diagram'];
+const LAST_TIME = 8.64e15;
+
+/** An entry nobody has checked, with nothing but what an entry can have. Damaged content counts as missing. */
+function parsed(id: string, given: LocalEntry): LocalEntry[] {
+  const entry = attempt(() => parseEntry(given.entry));
+  if (entry?.projectId !== id || entry.time > LAST_TIME || !entry.changes.every(({ objectId, parentId = objectId }) => isObjectId(objectId) && isObjectId(parentId))) return [];
+  return [{ entry, contents: entry.changes.map((change, index) => attempt(() => parseContents({ ...entry, changes: [change] }, [given.contents[index]])[0] ?? null)) }];
+}
 
 export class Rescue {
   constructor(private readonly workspace: Workspace) {}
@@ -116,7 +127,9 @@ export class Rescue {
     const projectTexts = texts(ofProject);
     const columnIds = ofProject.map(({ values }) => values['columns']).filter((value): value is string[] => Array.isArray(value)).at(-1) ?? [];
     const columns = columnIds.length === 0 ? DEFAULT_COLUMNS : columnIds.map((column) => ({ id: column, title: projectTexts[`column:${column}`] ?? column }));
-    const names = new Map(all.flatMap(({ contents }) => contents.flatMap((content) => content?.list?.members ?? [])).map((member) => [keyId(member.keys), member.name]));
+    // Only from lists of the owner: the server could write anything into others
+    const lists = all.filter(isFromOwner).flatMap(({ entry, contents }) => contents.flatMap((content, index) => (content?.list !== undefined && attempt(() => isContentOf(entry, index, content)) === true ? [content.list] : [])));
+    const names = new Map(lists.flatMap(({ members }) => members).map((member) => [keyId(member.keys), member.name]));
     for (const owner of this.owners()) names.set(keyId(owner), 'Owner');
     const agents = [...new Set(all.map(({ entry }) => entry.author))].map((author) => ({ id: author, name: names.get(author) ?? `unknown (${author.slice(0, 16)})` }));
 
@@ -145,7 +158,7 @@ export class Rescue {
     const { title = '', description = '', blockedReason = '' } = texts(own);
     const values = Object.fromEntries(own.flatMap((each) => Object.entries(each.values)));
     const mark = own.filter(({ change }) => change.kind === 'ticket.delete' || change.kind === 'ticket.restore').at(-1);
-    const missing = new Set(changes.flatMap(({ change, entry, unreadable }) => unreadable.map((field) => `${field} of ${change.objectId} (entry ${String(entry.seq)})`)));
+    const missing = new Set(changes.flatMap(({ change, entry, unreadable }) => unreadable.map((field) => `${FIELDS.includes(field) ? field : 'content'} of ${change.objectId} (entry ${String(entry.seq)})`)));
     const comments = changes.filter(({ change }) => change.kind === 'comment.create').flatMap((each): SourceComment[] =>
       (each.texts['body'] === undefined ? [] : [{ id: each.change.objectId, agentId: each.entry.author, body: each.texts['body'], createdAt: each.time }]));
 
@@ -245,7 +258,7 @@ export class Rescue {
       keys.push(...answer.keys);
       from = answer.next;
     }
-    return own.fill(counted, others, keys);
+    return own.fill(counted.flatMap((given) => parsed(id, given)), others.flatMap((given) => parsed(id, given)), keys);
   }
 
   private open(id: string, keys: readonly WrappedKey[]): Keys {

@@ -488,7 +488,7 @@ export class LocalUi {
       const invitation = new Invitation(this.workspace, { name: wanted, ...(id === undefined ? {} : { id }) }, projectIds);
       await invitation.start();
       this.invitations.set(invitation.pairingId, invitation);
-      return { id: invitation.pairingId, note: invitation.note, code: invitation.code, command: `${START} pair ${invitation.code}` };
+      return { id: invitation.pairingId, notes: invitation.notes, code: invitation.code, command: `${START} pair ${invitation.code}` };
     }));
     const invitationOf = (req: Request): Invitation => {
       const invitation = this.invitations.get(String(req.params['id']));

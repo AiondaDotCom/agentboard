@@ -5,6 +5,7 @@ import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { newPairingNonce, parsePairingCode, formatPairingCode, newPairingSecret, pairingCommitment, pairingProof } from '../../src/e2e/pairing.js';
 import { removeAgent } from '../src/owner-projects.js';
 import { Invitation, pairAgent, type PairingRequest } from '../src/pairing.js';
+import { format } from '../src/message.js';
 import { Workspace, type Project } from '../src/project.js';
 import { TestServer } from './server.js';
 
@@ -100,6 +101,39 @@ describe('pairing', () => {
     }
   });
 
+  it('Server versteckt ein Projekt vor einem weiteren Rechner: removing and pairing again name it, because the old key may stay a member', async () => {
+    const hidden = await owner.create('Hidden', '', DEFAULT_COLUMNS);
+    const iris = await server.agent(owner, 'Iris', [project.id, hidden.id]);
+    const id = iris.identity.agentId as string;
+    const office = new Workspace(owner.identity, server.store('office'));
+    server.tamper = (req, answer): unknown => {
+      if (req.path.includes(hidden.id)) return { nothing: true };
+      return req.method === 'GET' && req.originalUrl === '/api/e2e/projects' ? (answer as { id: string }[]).filter((each) => each.id !== hidden.id) : answer;
+    };
+    expect((await office.refresh()).map((each) => each.id)).toEqual([project.id]);
+    const again = new Invitation(office, { id, name: 'Iris' }, []);
+    await again.start();
+    expect(again.notes.map(format)).toEqual([expect.stringContaining(hidden.id)]);
+    const fresh = new Invitation(office, { name: 'New one' }, []);
+    await fresh.start();
+    expect(fresh.notes).toEqual([]);
+    await expect(removeAgent(office, id)).rejects.toThrow(new RegExp(`may still have access.*${hidden.id}`, 's'));
+    await project.sync();
+    expect(project.state.list?.members).toEqual([]);
+  });
+
+  it('Server fällt mitten in der Freigabe aus: says in which projects the old key is left, and gives out no new one', async () => {
+    const other = await owner.create('Other', '', DEFAULT_COLUMNS);
+    const first = await server.agent(owner, 'Iris', [project.id, other.id]);
+    invitation = new Invitation(owner, { id: first.identity.agentId as string, name: 'Iris' }, []);
+    await invitation.start();
+    const { done } = pair('Iris-new');
+    await request();
+    vi.spyOn(await owner.open(other.id), 'changeMembers').mockRejectedValue(new Error('Broken'));
+    await expect(invitation.approve()).rejects.toThrow(new RegExp(`not allowed.*${other.id} \\(Broken\\)`));
+    await expect(done).rejects.toThrow();
+  });
+
   it('Mitglieder gleichzeitig am zweiten Rechner geändert: approving and removing go on with the new list', async () => {
     const iris = await server.agent(owner, 'Iris', [project.id]);
     const max = await server.agent(owner, 'Max', [project.id]);
@@ -150,7 +184,7 @@ describe('pairing', () => {
     server.tamper = undefined;
     invitation = again();
     await invitation.start();
-    expect(invitation.note).toBeNull();
+    expect(invitation.notes).toEqual([]);
     const { done } = pair('Iris-new');
     await request();
     server.tamper = broken;

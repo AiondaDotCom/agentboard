@@ -169,14 +169,16 @@
     ? 'This agent is already set up. If you approve, its keys are replaced and the computer that has them now loses access.'
     : 'If you approve, the current key of this agent stops working on its own. From then on the agent only works through agentboard-client.');
 
-  function showInvitation(dialog, agent, { id, command, note }) {
+  const warnings = (notes) => notes.map(({ text, values }) => `<p class="local-warning">${escapeHtml(t(text, values))}</p>`).join('');
+
+  function showInvitation(dialog, agent, { id, command, notes }) {
     const box = dialog.querySelector('#local-invitation');
     const prompt = `${t('Set up Agentboard:')} ${command}`;
     box.hidden = false;
     box.innerHTML = `<p>${label('Copy this text into the prompt of the agent. The code works once, for ten minutes.')}</p>
       <code class="agent-row-key local-code" id="local-code">${escapeHtml(prompt)}</code>
       <div class="dialog-actions"><button type="button" class="btn-copy" data-action="copy">${label('Copy')}</button></div>
-      ${note ? `<p class="local-warning">${escapeHtml(t(note.text, note.values))}</p>` : ''}
+      ${warnings(notes)}
       <p id="local-waiting">${label('Waiting for the agent …')}</p>`;
     bindActions(box, { copy: () => { void navigator.clipboard.writeText(prompt); } });
     let asked = false;
@@ -186,7 +188,7 @@
         if (request === null || asked) return;
         asked = true;
         clearInterval(polling);
-        askForApproval(box, id, agent, request, note);
+        askForApproval(box, id, agent, request, notes);
       }, (error) => {
         clearInterval(polling);
         box.querySelector('#local-waiting').textContent = error.message;
@@ -194,24 +196,24 @@
     }, 1000);
   }
 
-  function askForApproval(box, id, agent, { number, host }, note) {
+  function askForApproval(box, id, agent, { number, host }, notes) {
     const { name } = agent;
     box.innerHTML = `<p>${escapeHtml(t('{name} on {host} wants access. Does the agent show the same number?', { name, host }))}</p>
       <p class="local-number" id="local-number">${escapeHtml(`${number.slice(0, 3)} ${number.slice(3)}`)}</p>
-      ${agent.id ? `<div class="local-warning">ID: ${escapeHtml(agent.id)}<p>${label(keyWarning(agent))}</p>${note ? `<p>${escapeHtml(t(note.text, note.values))}</p>` : ''}</div>` : ''}
+      ${agent.id ? `<div class="local-warning">ID: ${escapeHtml(agent.id)}<p>${label(keyWarning(agent))}</p>${warnings(notes)}</div>` : ''}
       <div class="dialog-actions">
         <button type="button" class="btn-small" data-action="refuse">${label('Refuse')}</button>
         <button type="button" class="btn-small btn-primary" data-action="allow">${label('Allow')}</button>
       </div>`;
-    const decide = (route, text, more) => (button) => {
+    const decide = (route, text, more = []) => (button) => {
       void runInDialog('local-error', button, async () => {
         await sendJSON('POST', `/api/local/invitations/${id}/${route}`);
-        box.innerHTML = `<p>${escapeHtml(t(text, { name }))}</p>${more ? `<p class="local-warning">${escapeHtml(t(more.text, more.values))}</p>` : ''}`;
+        box.innerHTML = `<p>${escapeHtml(t(text, { name }))}</p>${warnings(more)}`;
         await loadAgents();
         renderMembers(box.closest('dialog'));
       });
     };
-    bindActions(box, { allow: decide('approve', '{name} is set up.', note), refuse: decide('reject', 'Refused. The code no longer works.') });
+    bindActions(box, { allow: decide('approve', '{name} is set up.', notes), refuse: decide('reject', 'Refused. The code no longer works.') });
   }
 
   // Instead of the dialog for API keys, which this client does not manage

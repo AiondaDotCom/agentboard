@@ -910,10 +910,12 @@ export class Workspace {
   /** How many projects still belong to earlier keys of the owner. Those that were removed for good with them count too. */
   get outdated(): number { return [...this.projects.values()].filter(({ warning }) => warning !== null).length; }
 
-  async ids(): Promise<{ listed: ReadonlySet<string>; all: string[] }> {
+  /** `unseen`: named by the signed list, but neither shown by the server nor known on this computer. It may be lost, or hidden. */
+  async ids(): Promise<{ listed: ReadonlySet<string>; all: string[]; unseen: string[] }> {
     const summaries = await this.api.call<{ id: string }[]>('GET', '/projects');
     const listed = new Set(summaries.map(({ id }) => id));
-    return { listed, all: [...new Set([...listed, ...this.store.projectIds()])] };
+    const all = [...new Set([...listed, ...this.store.projectIds()])];
+    return { listed, all, unseen: this.directory.encrypted.filter((id) => !all.includes(id)) };
   }
 
   /**

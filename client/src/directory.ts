@@ -65,6 +65,11 @@ export class Directory {
   /** Nothing waits for this project. Only counts as long as it cannot be checked. */
   isGivenUp(id: string): boolean { return ['uncheckable', 'givenUp'].includes(ownValue(this.decided, id)?.as ?? ''); }
 
+  /** What the owner has signed as encrypted, without what was given up. */
+  get encrypted(): string[] {
+    return Object.entries(this.known?.directory.projects ?? {}).filter(([id, mode]) => mode === 'encrypted' && !this.isGivenUp(id)).map(([id]) => id);
+  }
+
   /** Loads the newest directory, and refuses an older, different or forged one. */
   load(): Promise<ProjectDirectory | undefined> {
     return this.store.exclusively(DIRECTORY_FILE, async () => {

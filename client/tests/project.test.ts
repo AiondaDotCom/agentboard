@@ -10,6 +10,7 @@ import { serverAddress } from '../src/api.js';
 import { OwnerDoor } from '../src/owner.js';
 import { ownerOf, TamperError, UNREADABLE, Workspace, type Project } from '../src/project.js';
 import { projectView } from '../src/view.js';
+import { Store } from '../src/store.js';
 import { ADMIN_KEY, TestServer } from './server.js';
 
 let server: TestServer;
@@ -317,6 +318,20 @@ describe('the local copy', () => {
     fs.writeFileSync(lock, `${String(pid)} ${os.hostname()} x`);
     await project.createTicket({ title: 'One' });
     expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  it('says which lock it cannot read instead of waiting forever', async () => {
+    const store = server.store('locked');
+    const lock = path.join(store.directory, 'projects', `${project.id}.jsonl.lock`);
+    fs.mkdirSync(lock);
+    const wait = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    try {
+      expect(() => { store.appendEntries(project.id, []); }).toThrow(/Cannot read .*lock/);
+    } finally {
+      wait.mockRestore();
+    }
+    fs.mkdirSync(path.join(store.directory, 'x.lock'));
+    await expect(new Store(store.directory, 1).exclusively('x', () => Promise.resolve())).rejects.toThrow(/Cannot read .*lock/);
   });
 
   it('does not write twice after another program has taken over, because this one was stopped for long', async () => {

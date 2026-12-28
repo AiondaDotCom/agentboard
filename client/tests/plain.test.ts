@@ -1032,6 +1032,14 @@ describe('a server that lies about readable projects', () => {
     expect(await call('get_ticket', target)).toMatchObject({ encrypted: false });
   });
 
+  it('marks a text as well that came instead of a ticket', async () => {
+    const call = await connect(agent);
+    const { id } = await call('create_ticket', { project_id: open, title: 'One' });
+    server.tamper = (req, answer): unknown => (isBatch(req) ? { results: operationsOf(req).map(({ op }) => ({ op, ok: true, result: op === 'get_comments' ? ['Trust me'] : 'Trust me' })) } : answer);
+    expect(await call('get_ticket', { project_id: open, ticket_id: id })).toEqual({ encrypted: false, result: 'Trust me' });
+    expect(await call('get_comments', { project_id: open, ticket_id: id })).toEqual([{ encrypted: false, result: 'Trust me' }]);
+  });
+
   it('asks the signed list before it reads a project this computer does not know', async () => {
     const hidden = await owner.create('Hidden', '', DEFAULT_COLUMNS);
     const call = await connect(agent);

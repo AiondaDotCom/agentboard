@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { applyEntry, missingContent, ticketIdOf } from '../../../src/e2e/board.js';
+import { applyEntry, isObjectId, missingContent, ticketIdOf } from '../../../src/e2e/board.js';
 import { parseEntry } from '../../../src/e2e/chain.js';
 import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
 import type { Member } from '../../../src/e2e/membership.js';
@@ -87,6 +87,7 @@ describe('building the board from signed entries', () => {
     refused(iris, [{ kind: 'ticket.delete', id: T1, texts: { note: 'x' } }], /has no content/);
     refused(iris, [{ kind: 'ticket.create', id: forge.projectId, texts: { title: 'x' } }], /already used/);
     refused(iris, [ticket(T3.toUpperCase())], /Invalid id/);
+    expect([T3, [T3], undefined].map(isObjectId)).toEqual([true, false, false]);
     const { entry } = forge.sign(iris, [{ kind: 'ticket.delete', id: T1 }]);
     const { contents } = forge.sign(iris, [ticket(T3)]);
     expect(() => forge.accept({ entry, contents })).toThrow(/does not match/);

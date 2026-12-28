@@ -94,6 +94,30 @@ describe('what the owner signs is what was shown', () => {
     expect(signedNow(from)).toEqual([]);
   });
 
+  it('nobody becomes a member who was not shown as one', async () => {
+    owner = await server.restore(server.backup(), owner);
+    const hermes = await server.agent(owner, 'Hermes', [id]);
+    const real = (await new Restore(owner).status()).set;
+    // With another data set, nobody counts as set up again
+    answers('GET', '/restore', (answer) => ({ ...answer, set: 'another-set' }));
+    const other = await viewOf(owner);
+    expect(other.agents.filter(({ ready }) => ready)).toEqual([]);
+    server.tamper = undefined;
+    const from = server.requests.length;
+    await expect(new Restore(owner).close(id, { head: other.head as never })).rejects.toThrow(CHANGED);
+    const before = await viewOf(owner);
+    // Shown, although the project did not know this agent before the restore
+    expect(before.agents).toEqual([{ id: hermes.identity.agentId, name: 'Hermes', ready: true }]);
+    await server.agent(owner, 'Iris', [id]);
+    await expect(new Restore(owner).close(id, { head: before.head as never })).rejects.toThrow(CHANGED);
+    expect(signedNow(from).filter((request) => request.includes(id))).toEqual([]);
+    const { head, agents } = await viewOf(owner);
+    const closed = await new Restore(owner).close(id, { head: head as never });
+    expect(closed.state.closing).toMatchObject({ number: 1 });
+    expect(closed.entries.at(-1)?.changes[0]?.closing?.set).toBe(real);
+    expect(closed.state.list?.members.map(({ name }) => name).sort()).toEqual(agents.map(({ name }) => name).sort());
+  });
+
   it('a project that cannot be checked is only given up with the old project that was shown', async () => {
     const [first, second] = ['Old', 'Other'].map((name) => server.service.createProject(name).id) as [string, string];
     const [lost, running] = [await owner.create('New', '', DEFAULT_COLUMNS, [], { source: first, origin: '{}' }), await owner.create('Newer', '', DEFAULT_COLUMNS, [], { source: second, origin: '{}' })];
@@ -180,6 +204,29 @@ describe('the takeover', () => {
     expect(target.state.takeover?.status).toBe('running');
     await new TakeOver(owner, source, dialog).reject();
     expect(target.state.takeover?.status).toBe('rejected');
+  });
+
+  it.each(['shorter', 'longer'])('does not delete the old project if the second reading of the new one is %s', async (what) => {
+    const { source, target } = await start();
+    await new TakeOver(owner, source, answering([])).run();
+    const other = await new Workspace(owner.identity, server.store('office')).open(target.id);
+    const { head } = target.state;
+    let readings = 0;
+    answers('GET', `/projects/${target.id}/entries`, (answer, req) => {
+      if (req.query['after'] !== '0') return answer;
+      readings++;
+      return what === 'longer' ? answer : { ...answer, entries: answer.entries.filter(({ entry }: { entry: ChainEntry }) => entry.seq < head.seq), head: { seq: head.seq - 1, hash: target.entries.at(-1)?.prev } };
+    });
+    const readAgain = owner.readAgain.bind(owner);
+    vi.spyOn(owner, 'readAgain').mockImplementationOnce(async (...given) => {
+      if (what === 'longer') await other.createTicket({ title: 'Meanwhile' });
+      return readAgain(...given);
+    });
+    const shown: string[] = [];
+    await expect(new TakeOver(owner, source, answering(shown)).deleteSource(() => Promise.resolve(ADMIN_KEY))).rejects.toThrow(/new project was changed/);
+    expect(readings).toBe(1);
+    expect(shown).toEqual([]);
+    expect(server.service.getProject(source).id).toBe(source);
   });
 
   it('does not delete the old project if the new one was deleted for good meanwhile', async () => {

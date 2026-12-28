@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { KeyPair, PublicKeys } from '../../src/e2e/keys.js';
-import type { EntryContents } from '../../src/e2e/board.js';
+import { isObjectId, type EntryContents } from '../../src/e2e/board.js';
 import type { ChainEntry } from '../../src/e2e/chain.js';
 import type { Computer } from './computer.js';
 
@@ -29,9 +29,12 @@ export interface Identity {
 
 export interface LocalEntry { readonly entry: ChainEntry; readonly contents: EntryContents }
 
-/** Relative to the directory of the client. The server chooses which ids it names. */
+/**
+ * Relative to the directory of the client. The server chooses which ids it names. Ids of
+ * encrypted projects are lower case: where case does not count, two would share a file.
+ */
 export function projectPath(projectId: string, end: string): string {
-  if (!/^[A-Za-z0-9_-]{8,64}$/.test(projectId)) throw new Error('Invalid project id');
+  if (!isObjectId(projectId)) throw new Error('Invalid project id');
   return path.join('projects', `${projectId}.${end}`);
 }
 
@@ -101,6 +104,8 @@ function readLock(lock: string): string | undefined {
     return undefined;
   }
 }
+
+const unreadableLock = (lock: string): Error => new Error(`Cannot read ${lock}, so it is not certain whether another program is writing. Nothing was changed. If no other agentboard-client is running, remove it`);
 
 /** Containers can share the directory, and the numbers of their programs mean nothing here. */
 export const lockContent = (): string => `${String(process.pid)} ${os.hostname()} ${randomUUID()}`;
@@ -188,6 +193,7 @@ export class Store {
       const content = readLock(lock);
       if (content !== holder) attempts = 0;
       holder = content;
+      if (content === undefined && attempts > 2 * this.lockAttempts) throw unreadableLock(lock);
       if (content !== undefined && (attempts > this.lockAttempts || hasEnded(content))) removeAbandoned(lock, content, attempts > 2 * this.lockAttempts);
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY));
     }
@@ -291,6 +297,7 @@ export class Store {
       const content = readLock(lock);
       if (content !== holder) attempts = 0;
       holder = content;
+      if (content === undefined && attempts > 2 * COPY_LOCK_ATTEMPTS) throw unreadableLock(lock);
       if (content !== undefined && (attempts > COPY_LOCK_ATTEMPTS || hasEnded(content))) removeAbandoned(lock, content, attempts > 2 * COPY_LOCK_ATTEMPTS);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, LOCK_RETRY);
     }

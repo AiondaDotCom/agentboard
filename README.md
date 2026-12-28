@@ -99,6 +99,8 @@ The board rules are intentionally **not** enforced by the MCP server or API. The
 
 ## Quick Start
 
+Needs Node.js 24 or newer.
+
 ```bash
 # Install dependencies
 npm install

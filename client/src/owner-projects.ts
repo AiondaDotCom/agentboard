@@ -102,7 +102,9 @@ export async function ownerStatus(workspace: Workspace): Promise<OwnerStatus> {
 /** Removes members everywhere and goes on after an error. Returns the projects in which they may still be. */
 async function removeMembers(workspace: Workspace, isRemoved: (member: Member) => boolean): Promise<Left[]> {
   const left: Left[] = [];
-  for (const id of (await workspace.ids()).all) {
+  await workspace.directory.load();
+  const { all, unseen } = await workspace.ids();
+  for (const id of [...all, ...unseen]) {
     let name = unreadable;
     try {
       const project = await workspace.open(id);

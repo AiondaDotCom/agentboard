@@ -95,4 +95,4 @@ function withoutDescriptions(op: string, result: unknown): unknown {
 }
 
 /** Everything of it is the word of the server, so it says so everywhere. */
-const marked = (value: unknown): unknown => (typeof value === 'object' && value !== null ? { ...value, encrypted: false } : value);
+const marked = (value: unknown): unknown => (typeof value === 'object' && value !== null ? { ...value, encrypted: false } : { encrypted: false, result: value });

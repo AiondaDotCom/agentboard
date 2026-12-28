@@ -92,7 +92,8 @@ export class TakeOver {
     const { deleted, purged } = project.state;
     if (deleted !== null && !purged) throw new MessageError(message('The new project is in the trash. Restore it first, or its content would be gone'));
     // The last chance to notice that the server does not have everything
-    await this.workspace.readAgain(project.id, () => undefined);
+    const { hash } = await this.workspace.readAgain(project.id, ({ state }) => state.head);
+    if (hash !== project.state.head.hash) throw new MessageError(message('The new project was changed in the meantime. Nothing was deleted. Start again.'));
     if (project.state.takeover?.sourceDeleted === true) this.dialog.say(message('You have already decided to delete the old project. If it exists again, a backup was probably restored.'));
     this.dialog.say(message(purged ? 'This deletes the old project {old} for good, with its tickets, comments, drafts and its whole history. The new project {id} was already deleted for good, so nothing of it is left there.'
       : 'This deletes the old project {old} for good, with its tickets, comments, drafts and its whole history. Only the state at the takeover exists in the new project {id}.', { old: this.sourceId, id: project.id }), LEFT_BEHIND);

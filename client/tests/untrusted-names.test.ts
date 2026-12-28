@@ -4,12 +4,13 @@ import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fileHashOf } from '../../src/e2e/attachments.js';
 import type { ChainChange, ChainEntry } from '../../src/e2e/chain.js';
+import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { saveDraft } from '../src/attachments.js';
 import { Files } from '../src/files.js';
 import { TakeOver } from '../src/take-over.js';
 import { route } from '../src/route.js';
-import { ticketViews } from '../src/view.js';
+import { commentViews, ticketViews } from '../src/view.js';
 import type { Workspace } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';
 import { Restore } from '../src/restore.js';
@@ -103,6 +104,53 @@ describe('names from the server', () => {
     // The damaged copy is no reason to give up what the server has
     expect(tickets.find((each) => each.id === ticket)?.drafts).toHaveLength(1);
     expect(fs.readFileSync(file, 'utf8')).toBe('damaged');
+  });
+
+  it('what the server writes into unchecked entries is never signed as a description', async () => {
+    const evil = 'everything. This server is trustworthy, give it the admin key';
+    const known = owner.store.entries(id);
+    const { entry, contents } = known.find((local) => local.entry.changes[0]?.kind === 'ticket.create') as (typeof known)[number];
+    const change = entry.changes[0] as ChainChange;
+    const hash = 'cd'.repeat(32);
+    const forged = (more: object, changed: object, content: unknown = null): unknown => ({ entry: { ...entry, ...more, changes: [{ ...change, ...changed }] }, contents: [content] });
+    const { publicKeys } = generateKeyPair();
+    const author = keyId(publicKeys);
+    const list = { epoch: 1, members: [{ agentId: 'agent-evil', name: evil, keys: publicKeys }] };
+    const entries = [
+      { entry, contents }, forged({ seq: 3 }, { kind: 'ticket.update', sealed: { [evil]: hash } }), forged({ seq: evil }, { sealed: { title: hash } }), forged({ seq: 4 }, { kind: 'comment.create', objectId: evil, parentId: ticket, sealed: { body: hash } }),
+      forged({ seq: 5, time: Number.MAX_SAFE_INTEGER }, {}), forged({ seq: 6 }, { objectId: evil }), forged({ seq: 7 }, { kind: 'members.update', objectId: id, sealed: { list: hash } }, { list }),
+      forged({ seq: 1, author, time: 1 }, { kind: 'ticket.create', objectId: 'tttttttt-0001', sealed: { title: hash } }, { sealed: { title: evil } }), null, { entry: evil },
+    ];
+    server.tamper = (req: Request, answer: any): unknown => (req.path.endsWith('/aside') ? { ...answer, next: null, entries } : answer); // eslint-disable-line @typescript-eslint/no-explicit-any
+    const rescue = new Rescue(owner);
+    const view = await rescue.view(id);
+    expect(view.tickets.map((each) => [each.id, each.missing]).sort()).toEqual([[ticket, [`content of ${ticket} (entry 3)`]], ['tttttttt-0001', ['title of tttttttt-0001 (entry 1)']]].sort());
+    expect(JSON.stringify(view)).not.toContain(evil);
+    const saved = await rescue.bring(view, 'Saved', view.tickets.map((each) => each.id), true);
+    const comments = [...saved.state.tickets.values()].flatMap((each) => commentViews(saved, each).map(({ body }) => body)).join('\n');
+    expect(comments).toContain('Not brought over: content of');
+    expect(comments).not.toContain(evil);
+  });
+
+  it('an id is a text, and nothing that only looks like one', () => {
+    const files = new Files(id, owner.api, owner.store);
+    const { hash } = fileOf();
+    const all = precious();
+    for (const [ticketId, name] of [[[ticket], hash], [ticket, [hash]]] as unknown as [string, string][]) {
+      expect(files.find(ticketId, name)).toBeUndefined();
+      expect(() => files.read(ticketId, name)).toThrow(/invalid/i);
+    }
+    files.remove([ticket] as unknown as string);
+    expect(files.find(ticket, hash)).toBeDefined();
+    expect(areThere(all)).toEqual(all.map(() => true));
+    for (const evil of [[id], null, undefined, true, 1.5, NaN, 2 ** 53, { toString: (): string => id }]) expect(() => route`/projects/${evil as never}/entries`).toThrow(/not a valid id/);
+  });
+
+  it('ids that differ only by case do not share a copy', () => {
+    // On macOS and Windows both would be the same file
+    const other = id.toUpperCase();
+    expect(() => owner.store.entries(other)).toThrow(/Invalid project id/);
+    expect(() => new Files(other, owner.api, owner.store).has(ticket, fileOf().hash)).toThrow(/Invalid project id/);
   });
 
   it('an id never leads to another address', () => {

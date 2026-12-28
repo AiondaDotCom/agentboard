@@ -250,15 +250,15 @@
       event.preventDefault();
       void run(event.submitter, async () => {
         if (invitation) throw new Failure('Another agent is being set up. Finish or cancel that first.');
-        const { id, command, note } = await send('POST', '/invitations', { agent_id: agent.id, project_ids: [...chosen] });
-        showCode(agent, place, id, command, note);
+        const { id, command, notes: warnings } = await send('POST', '/invitations', { agent_id: agent.id, project_ids: [...chosen] });
+        showCode(agent, place, id, command, warnings);
       });
     });
     place.replaceChildren(form);
     form.querySelector('input, button').focus();
   }
 
-  function showCode(agent, place, id, command, note) {
+  function showCode(agent, place, id, command, warnings) {
     const prompt = `${t('Set up Agentboard:')} ${command}`;
     const waiting = make('p', { text: t('Waiting for the agent …') });
     waiting.setAttribute('role', 'status');
@@ -267,7 +267,7 @@
     const end = () => { clearInterval(own.timer); if (invitation === own) invitation = null; };
     const cancel = button('Cancel', async () => { end(); await send('POST', `/invitations/${id}/reject`).catch(() => undefined); await load(); });
     place.replaceChildren(say('Copy this text into the prompt of the agent. The code works once, for ten minutes.'), make('code', { className: 'restore-prompt', text: prompt }), say('Is the agent still set up with earlier owner keys of yours? Then a person runs this command in a terminal on its computer and types the fingerprint of your keys.'),
-      ...(note ? [say(note.text, note.values)] : []),
+      ...warnings.map(({ text, values }) => say(text, values)),
       make('div', { className: 'door-row' }, button('Copy', () => navigator.clipboard.writeText(prompt)), cancel), waiting);
     place.querySelector('button').focus();
     let isAsking = false;
