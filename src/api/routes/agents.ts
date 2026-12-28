@@ -2,7 +2,8 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { BoardService } from '../../services/board.service.js';
 import { createAdminAuthMiddleware } from '../middleware/auth.js';
-import { handleServiceError, routeParam } from './helpers.js';
+import type { AuthenticatedRequest } from '../middleware/auth.js';
+import { agentIdOf, handleServiceError, routeParam } from './helpers.js';
 
 export function createAgentRoutes(service: BoardService): Router {
   const router: Router = Router();
@@ -12,7 +13,7 @@ export function createAgentRoutes(service: BoardService): Router {
   router.post('/', adminAuth, (req: Request, res: Response): void => {
     try {
       const { name } = req.body as { name?: unknown };
-      const agent = service.createAgent(name as string);
+      const agent = service.createAgent(name as string, agentIdOf(req as AuthenticatedRequest));
       res.status(201).json(agent);
     } catch (err) {
       handleServiceError(res, err);
@@ -27,7 +28,7 @@ export function createAgentRoutes(service: BoardService): Router {
   // DELETE /api/agents/:id - Delete an agent (admin auth required)
   router.delete('/:id', adminAuth, (req: Request, res: Response): void => {
     try {
-      service.deleteAgent(routeParam(req, 'id'));
+      service.deleteAgent(routeParam(req, 'id'), agentIdOf(req as AuthenticatedRequest));
       res.status(204).end();
     } catch (err) {
       handleServiceError(res, err);

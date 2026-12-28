@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from './test.js';
 import Database from 'better-sqlite3';
 import path from 'node:path';
 

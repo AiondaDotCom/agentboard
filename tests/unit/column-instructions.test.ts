@@ -248,6 +248,14 @@ describe('Column instructions – what an MCP client sees', () => {
     const next = await call('batch', { operations: [{ op: 'get_ticket', args: inB }] }) as unknown as { result: Record<string, unknown> }[];
     expect(next[0]!.result['columnInstruction']).toBe('Same.');
   });
+
+  it('batch shows a text again that was changed and changed back', async () => {
+    const args = { project_id: projectId, ticket_id: ticketId };
+    const change = (instruction: string): unknown => ({ op: 'update_project', args: { project_id: projectId, columns: [{ id: 'todo', title: 'To do', instruction }, ...COLUMNS.slice(1)] } });
+    const read = { op: 'get_ticket', args };
+    const results = await call('batch', { operations: [change('A2'), read, change('A3'), read, change('A2'), read, read] }) as unknown as { op: string; result: Record<string, unknown> }[];
+    expect(results.filter((r) => r.op === 'get_ticket').map((r) => r.result['columnInstruction'])).toEqual(['A2', 'A3', 'A2', undefined]);
+  });
 });
 
 describe('Default workflow', () => {

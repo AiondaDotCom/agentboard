@@ -92,16 +92,16 @@ function instructionOf(project: Project, column: Column): WithColumnInstruction 
 }
 
 /**
- * Leaves out a columnInstruction that this batch response already carries for the
- * same project and column. A text changed within the batch is shown again.
+ * Leaves out a columnInstruction equal to the one last shown in this batch response
+ * for the same project and column. After any change the text is shown again.
  */
-function withoutShownInstruction(result: unknown, args: Record<string, unknown>, shown: Set<string>): unknown {
+function withoutShownInstruction(result: unknown, args: Record<string, unknown>, lastShown: Map<string, string>): unknown {
   const { columnInstruction, ...rest } = result as WithColumnInstruction & Partial<Ticket>;
   if (columnInstruction === undefined) return result;
   // A ticket names its place itself; a filtered list is described by its arguments.
-  const key = JSON.stringify([rest.projectId ?? args['project_id'], rest.column ?? args['column'], columnInstruction]);
-  if (shown.has(key)) return rest;
-  shown.add(key);
+  const key = JSON.stringify([rest.projectId ?? args['project_id'], rest.column ?? args['column']]);
+  if (lastShown.get(key) === columnInstruction) return rest;
+  lastShown.set(key, columnInstruction);
   return result;
 }
 
@@ -286,11 +286,13 @@ export class BoardService {
     return this.db.getAgentByApiKey(apiKey);
   }
 
-  deleteAgent(id: string): void {
+  deleteAgent(id: string, actorId: string | null = null): void {
     const agent = this.db.getAgentById(id);
     if (!agent) throw new NotFoundError('Agent not found');
+    // Before the deletion: an agent may delete itself, and the event looks up its name
+    this.boardEvent('agent_deleted', actorId, undefined, undefined, agent.name);
     this.db.deleteAgent(id);
-    this.boardEvent('agent_deleted', null, undefined, undefined, agent.name);
+    this.audit(actorId, 'DELETE', `agent '${agent.name}'`, actorId === id ? 'by itself' : undefined);
     pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: agent });
   }
 
@@ -969,11 +971,11 @@ export class BoardService {
   executeBatch(operations: unknown, actorId?: string | null): BatchOperationResult[] {
     const ops = this.validateBatchInput(operations);
 
-    const shownInstructions = new Set<string>();
+    const lastShown = new Map<string, string>();
     const results: BatchOperationResult[] = ops.map(({ op, args }) => {
       try {
         const result = this.dispatchBatchOp(op, args, actorId ?? null);
-        return { op, ok: true, result: withoutShownInstruction(result, args, shownInstructions) };
+        return { op, ok: true, result: withoutShownInstruction(result, args, lastShown) };
       } catch (e) {
         return { op, ok: false, error: e instanceof Error ? e.message : 'Failed' };
       }

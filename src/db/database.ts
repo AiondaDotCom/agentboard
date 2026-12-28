@@ -1028,7 +1028,8 @@ export class AgentboardDB {
 
     this.db
       .prepare(
-        'INSERT INTO audit_log (id, agent_id, method, path, status_code, request_body) VALUES (?, ?, ?, ?, ?, ?)',
+        // An agent deleted by this very request is gone already; keep the entry without it
+        'INSERT INTO audit_log (id, agent_id, method, path, status_code, request_body) VALUES (?, (SELECT id FROM agents WHERE id = ?), ?, ?, ?, ?)',
       )
       .run(id, agentId, method, path, statusCode, requestBody);
 

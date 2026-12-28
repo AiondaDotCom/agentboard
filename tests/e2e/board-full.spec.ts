@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './test.js';
 import Database from 'better-sqlite3';
 import path from 'path';
 
@@ -289,12 +289,12 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     const ticket = await apiCreateTicket(url, agent.apiKey, project.id, 'Agent Access Pulse');
 
     await login(page, adminKey);
+    // The pong follows the project-scoped GraphQL subscriptions.
+    const connected = page.waitForEvent('console', msg => msg.text().includes('WS message: pong'));
     await navigateToProject(page, projectName);
+    await connected;
     const card = page.locator(`.ticket-card[data-ticket-id="${ticket.id}"]`);
     await expect(card).toBeVisible();
-
-    // Give the project-scoped GraphQL subscriptions time to be acknowledged.
-    await page.waitForTimeout(150);
     const response = await fetch(`${url}/api/projects/${project.id}/tickets/${ticket.id}`, {
       headers: { 'X-Api-Key': agent.apiKey },
     });
