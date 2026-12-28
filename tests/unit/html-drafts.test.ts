@@ -267,7 +267,10 @@ describe('versioned HTML drafts', () => {
     expect(html.headers['content-security-policy']).toContain('sandbox');
     expect(html.headers['cache-control']).toBe('no-store');
     service.deleteTicket(projectId, ticketId, agentId);
-    expect(db.getHtmlDraft(d.id, 1)).toBeUndefined();
+    // Hidden with its ticket, but kept: the ticket can be restored.
+    expect((await request(app).get(base).set('X-Api-Key', apiKey)).status).toBe(404);
+    expect(() => service.htmlDrafts.save(projectId, ticketId, 'Late', '<p>x</p>', agentId)).toThrow('Ticket not found');
+    expect(db.getHtmlDraft(d.id, 1)).toBeDefined();
   });
   it('removes scripts, navigation, external images and event handlers while retaining static layout', () => {
     const result = staticHtml(

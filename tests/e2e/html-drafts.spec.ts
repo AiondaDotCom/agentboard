@@ -1,19 +1,11 @@
 import { test, expect } from '@playwright/test';
-import Database from 'better-sqlite3';
-import path from 'node:path';
+import { ADMIN_KEY } from './admin-key.js';
 
 test('HTML draft preview, isolation, versions and human approval', async ({
   page,
   request,
 }) => {
-  const db = new Database(
-    path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db'),
-    { readonly: true },
-  );
-  const { value: key } = db
-    .prepare("SELECT value FROM settings WHERE key = 'admin_api_key'")
-    .get() as { value: string };
-  db.close();
+  const key = ADMIN_KEY;
   const admin = { 'X-Admin-Key': key };
   const project = (await (
     await request.post('/api/projects', {

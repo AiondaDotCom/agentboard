@@ -53,6 +53,12 @@ export function loadServerConfig(
   return { port: parsePort(env["PORT"]), host: parseHost(env["HOST"]) };
 }
 
+/** Database file: `DB_PATH`, default `agentboard.db` in the working directory. */
+export function databasePath(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env["DB_PATH"] ?? "";
+  return value === "" ? "agentboard.db" : value;
+}
+
 /** True if the server is reachable from other machines (not loopback only). */
 export function isWildcardHost(host: string): boolean {
   return host === "0.0.0.0" || host === "::";

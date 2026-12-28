@@ -1,20 +1,15 @@
-import { timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { RuntimeReport } from '../../types.js';
 import type { BoardService } from '../../services/board.service.js';
+import { createApiGateMiddleware } from '../middleware/auth.js';
 import { handleServiceError } from './helpers.js';
-
-function keysEqual(actual: string, expected: string): boolean {
-  const left = Buffer.from(actual);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
 
 export function createRuntimeRoutes(service: BoardService): Router {
   const router = Router();
 
-  router.get('/', (request: Request, res: Response): void => {
+  // Shows host names, so it needs the same credentials as the rest of the API
+  router.get('/', createApiGateMiddleware(service), (request: Request, res: Response): void => {
     void request;
     res.json(service.getRuntimeStatus());
   });
@@ -25,7 +20,7 @@ export function createRuntimeRoutes(service: BoardService): Router {
       res.status(401).json({ error: 'Missing X-Api-Key header' });
       return;
     }
-    if (!keysEqual(key, service.getOrCreateRuntimeApiKey())) {
+    if (!service.isRuntimeKey(key)) {
       res.status(403).json({ error: 'Invalid runtime API key' });
       return;
     }

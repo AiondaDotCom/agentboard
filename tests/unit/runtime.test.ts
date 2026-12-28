@@ -36,10 +36,15 @@ describe('runtime activity reporting', () => {
 
   afterEach(() => db.close());
 
-  it('creates one persistent runtime key', () => {
-    const key = service.getOrCreateRuntimeApiKey();
+  it('accepts no runtime key until one was created', () => {
+    expect(service.hasKey('runtime')).toBe(false);
+    expect(service.isRuntimeKey('')).toBe(false);
+    const key = service.resetKey('runtime');
     expect(key).toMatch(/^runtime-/);
-    expect(service.getOrCreateRuntimeApiKey()).toBe(key);
+    expect(service.isRuntimeKey(key)).toBe(true);
+    const next = service.resetKey('runtime');
+    expect(service.isRuntimeKey(key)).toBe(false);
+    expect(service.isRuntimeKey(next)).toBe(true);
   });
 
   it('migrates existing runtime reports for OpenCode and Cursor', () => {
@@ -171,10 +176,12 @@ describe('runtime activity reporting', () => {
   });
 
   it('exposes GET and protects POST with the dedicated key', async () => {
-    expect((await request(app).get('/api/runtime')).body).toMatchObject({ working: 0, hosts: [] });
+    expect((await request(app).get('/api/runtime')).status).toBe(401);
+    const reader = db.createAgent('reader').apiKey;
+    expect((await request(app).get('/api/runtime').set('X-Api-Key', reader)).body).toMatchObject({ working: 0, hosts: [] });
     expect((await request(app).post('/api/runtime').send(payload)).status).toBe(401);
     expect((await request(app).post('/api/runtime').set('X-Api-Key', 'x').send(payload)).status).toBe(403);
-    const runtimeKey = service.getOrCreateRuntimeApiKey();
+    const runtimeKey = service.resetKey('runtime');
     expect((await request(app).post('/api/runtime').set('X-Api-Key', 'x'.repeat(runtimeKey.length)).send(payload)).status).toBe(403);
     expect((await request(app).post('/api/runtime').set('X-Api-Key', runtimeKey)).status).toBe(400);
 
@@ -189,7 +196,7 @@ describe('runtime activity reporting', () => {
   it('returns validation errors from POST', async () => {
     const response = await request(app)
       .post('/api/runtime')
-      .set('X-Api-Key', service.getOrCreateRuntimeApiKey())
+      .set('X-Api-Key', service.resetKey('runtime'))
       .send({ ...payload, workingCodex: 'two' });
     expect(response.status).toBe(400);
     expect(response.body.error).toMatch(/workingCodex/);

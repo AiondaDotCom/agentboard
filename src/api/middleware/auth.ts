@@ -3,13 +3,14 @@
 // ---------------------------------------------------------------------------
 
 import type { Request, Response, NextFunction } from 'express';
+import type { IncomingHttpHeaders } from 'node:http';
 
 /**
  * Minimal interface so both AgentboardDB and BoardService can be used.
  */
 export interface AuthProvider {
   getAgentByApiKey(apiKey: string): { id: string } | undefined;
-  getOrCreateAdminKey(): string;
+  isAdminKey(key: string): boolean;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -37,23 +38,15 @@ export function createAuthMiddleware(provider: AuthProvider): (req: Authenticate
   };
 }
 
-/**
- * Admin auth middleware. Accepts either a static key string or an AuthProvider
- * (reads the key dynamically so key rotation works immediately).
- */
-export function createAdminAuthMiddleware(keyOrProvider: string | AuthProvider): (req: Request, res: Response, next: NextFunction) => void {
+/** Admin auth middleware: requires the admin key itself, not just a session. */
+export function createAdminAuthMiddleware(provider: AuthProvider): (req: Request, res: Response, next: NextFunction) => void {
   return (req: Request, res: Response, next: NextFunction): void => {
     const key = req.headers['x-admin-key'];
     if (typeof key !== 'string' || key.length === 0) {
       res.status(401).json({ error: 'Missing X-Admin-Key header' });
       return;
     }
-
-    const expected = typeof keyOrProvider === 'string'
-      ? keyOrProvider
-      : keyOrProvider.getOrCreateAdminKey();
-
-    if (key !== expected) {
+    if (!provider.isAdminKey(key)) {
       res.status(403).json({ error: 'Invalid admin key' });
       return;
     }
@@ -93,7 +86,64 @@ export function hasValidCredential(
   const apiKey = headers['x-api-key'];
   if (typeof apiKey === 'string' && apiKey !== '' && provider.getAgentByApiKey(apiKey) !== undefined) return true;
   const adminKey = headers['x-admin-key'];
-  return typeof adminKey === 'string' && adminKey !== '' && adminKey === provider.getOrCreateAdminKey();
+  return typeof adminKey === 'string' && adminKey !== '' && provider.isAdminKey(adminKey);
+}
+
+/**
+ * True if a browser sends this for another website. Over plain http browsers
+ * leave out Sec-Fetch-Site, then the origin must name this server. Other
+ * clients send neither.
+ */
+export function isForeignOrigin(headers: IncomingHttpHeaders): boolean {
+  const site = headers['sec-fetch-site'];
+  if (site !== undefined) return site !== 'same-origin' && site !== 'none';
+  const { origin, host } = headers;
+  return origin !== undefined && !(URL.canParse(origin) && new URL(origin).host === host);
+}
+
+function isForeignSite(req: Request): boolean {
+  return req.method !== 'GET' && isForeignOrigin(req.headers);
+}
+
+/** Like hasValidCredential, but other websites cannot use the cookie of a signed-in person. */
+export function mayOpenSocket(provider: ApiGateProvider, headers: IncomingHttpHeaders): boolean {
+  return hasValidCredential(provider, isForeignOrigin(headers) ? { ...headers, cookie: undefined } : headers);
+}
+
+function sessionOf(provider: ApiGateProvider, req: Request): boolean {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  return token !== undefined && token !== '' && provider.hasSession(token);
+}
+
+/** For people: a browser session of the board itself, or the admin key. */
+export function createPersonAuthMiddleware(provider: ApiGateProvider): (req: Request, res: Response, next: NextFunction) => void {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const adminKey = req.headers['x-admin-key'];
+    if (typeof adminKey === 'string' && provider.isAdminKey(adminKey)) {
+      next();
+      return;
+    }
+    if (!sessionOf(provider, req)) {
+      const anonymous = adminKey === undefined && req.headers['x-api-key'] === undefined;
+      res.status(anonymous ? 401 : 403).json({ error: 'Only a signed-in person can do this' });
+      return;
+    }
+    if (isForeignSite(req)) {
+      res.status(403).json({ error: 'Cross-site action refused' });
+      return;
+    }
+    next();
+  };
+}
+
+/** For actions open to agents and people. Sets req.agentId if an agent acts. */
+export function createActorAuthMiddleware(provider: ApiGateProvider): (req: AuthenticatedRequest, res: Response, next: NextFunction) => void {
+  const agent = createAuthMiddleware(provider);
+  const person = createPersonAuthMiddleware(provider);
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (req.headers['x-api-key'] !== undefined) agent(req, res, next);
+    else person(req, res, next);
+  };
 }
 
 /**
@@ -102,7 +152,9 @@ export function hasValidCredential(
  */
 export function createApiGateMiddleware(provider: ApiGateProvider): (req: Request, res: Response, next: NextFunction) => void {
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (hasValidCredential(provider, req.headers)) {
+    // Pages of other websites cannot add these headers, so only the cookie is at risk
+    const headers = isForeignSite(req) ? { ...req.headers, cookie: undefined } : req.headers;
+    if (hasValidCredential(provider, headers)) {
       next();
       return;
     }

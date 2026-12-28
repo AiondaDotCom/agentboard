@@ -277,7 +277,7 @@ describe('Project columns – REST', () => {
   beforeEach(() => {
     db = new AgentboardDB(':memory:');
     service = new BoardService(db);
-    adminKey = service.getOrCreateAdminKey();
+    adminKey = service.resetKey('admin');
     app = express();
     app.use(express.json());
     app.use('/api/projects', createProjectRoutes(service));

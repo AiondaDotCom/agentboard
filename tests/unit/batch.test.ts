@@ -168,7 +168,7 @@ describe('Batch operations', () => {
     });
 
     it('falls back to a generic message for non-Error throws', () => {
-      vi.spyOn(service, 'getAllAgents').mockImplementation(() => { throw 'boom'; }); // eslint-disable-line no-throw-literal -- non-Error throw on purpose
+      vi.spyOn(service, 'getActiveAgents').mockImplementation(() => { throw 'boom'; }); // eslint-disable-line no-throw-literal -- non-Error throw on purpose
       const results = service.executeBatch([{ op: 'list_agents' }], agentId);
       expect(results[0]).toEqual({ op: 'list_agents', ok: false, error: 'Failed' });
       vi.restoreAllMocks();
@@ -205,7 +205,7 @@ describe('Batch operations', () => {
       app = express();
       app.use(express.json());
       app.use('/api/batch', createBatchRoutes(service));
-      apiKey = db.getAllAgentsWithKeys().find((a) => a.id === agentId)!.apiKey;
+      apiKey = service.replaceAgentKey(agentId).apiKey;
     });
 
     it('requires authentication', async () => {

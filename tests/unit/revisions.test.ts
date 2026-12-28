@@ -151,7 +151,7 @@ describe('Ticket Revisions (DB)', () => {
     expect(revs[0]!.field).toBe('column');
   });
 
-  it('should cascade delete revisions when ticket is deleted', () => {
+  it('keeps revisions when a ticket is deleted and logs the deletion', () => {
     const agent = db.createAgent('bot1');
     const project = db.createProject('proj');
     const ticket = db.createTicket(project.id, 'Task', '', 'backlog', agent.id);
@@ -160,21 +160,23 @@ describe('Ticket Revisions (DB)', () => {
     db.moveTicket(project.id, ticket.id, 'done', agent.id);
     expect(db.getRevisionsByTicket(ticket.id)).toHaveLength(2);
 
-    db.deleteTicket(project.id, ticket.id);
-    expect(db.getRevisionsByTicket(ticket.id)).toHaveLength(0);
+    db.deleteTicket(ticket.id, agent.id);
+    const revisions = db.getRevisionsByTicket(ticket.id);
+    expect(revisions).toHaveLength(3);
+    expect(revisions[2]).toMatchObject({ field: 'deleted', agentId: agent.id });
   });
 
-  it('should preserve revisions when agent is deleted (SET NULL)', () => {
+  it('keeps the author of revisions when an agent is removed', () => {
     const agent = db.createAgent('bot1');
     const project = db.createProject('proj');
     const ticket = db.createTicket(project.id, 'Task', '', 'backlog', agent.id);
 
     db.moveTicket(project.id, ticket.id, 'ready', agent.id);
-    db.deleteAgent(agent.id);
+    db.deactivateAgent(agent.id);
 
     const revs = db.getRevisionsByTicket(ticket.id);
     expect(revs).toHaveLength(1);
-    expect(revs[0]!.agentId).toBeNull();
+    expect(revs[0]!.agentId).toBe(agent.id);
   });
 });
 

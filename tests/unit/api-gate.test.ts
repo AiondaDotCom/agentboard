@@ -22,7 +22,7 @@ describe('API gate', () => {
     provider = {
       hasSession: (t): boolean => db.hasSession(t),
       getAgentByApiKey: (k): { id: string } | undefined => service.getAgentByApiKey(k),
-      getOrCreateAdminKey: (): string => service.getOrCreateAdminKey(),
+      isAdminKey: (k): boolean => service.isAdminKey(k),
     };
     app = express();
     app.use(express.json());
@@ -52,6 +52,16 @@ describe('API gate', () => {
     expect(res.status).toBe(200);
   });
 
+  it('does not accept the cookie of a person from another website', async () => {
+    db.createSession('tok-1');
+    const send = (headers: Record<string, string>): request.Test => request(app).put('/api/projects/x/columns')
+      .set({ Cookie: `${SESSION_COOKIE}=tok-1`, Host: 'board.example:3000', ...headers });
+    expect((await send({ Origin: 'http://board.example:3000' })).status).toBe(200);
+    for (const headers of [{ Origin: 'http://board.example:9999' }, { Origin: 'null' }, { 'Sec-Fetch-Site': 'same-site' }]) {
+      expect((await send(headers)).status).toBe(401);
+    }
+  });
+
   it('accepts a registered agent key', async () => {
     const agent = service.createAgent('gate-agent');
     const res = await request(app).put('/api/projects/x/columns').set('X-Api-Key', agent.apiKey);
@@ -59,7 +69,7 @@ describe('API gate', () => {
   });
 
   it('accepts the admin key', async () => {
-    const res = await request(app).put('/api/projects/x/columns').set('X-Admin-Key', service.getOrCreateAdminKey());
+    const res = await request(app).put('/api/projects/x/columns').set('X-Admin-Key', service.resetKey('admin'));
     expect(res.status).toBe(200);
   });
 

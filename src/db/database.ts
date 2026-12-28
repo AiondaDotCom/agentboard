@@ -20,6 +20,9 @@ import type {
   Activity,
   ActivityAction,
   AuditEntry,
+  Deletion,
+  DeletedProject,
+  DeletedTicket,
   TicketRevision,
   Column,
   ColumnDef,
@@ -30,6 +33,7 @@ import type {
   RuntimeReport,
 } from '../types.js';
 import { DEFAULT_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
+import { KEY_VARIABLES, MIN_KEY_LENGTH, generateKey, hashSecret, type ManagedKey } from '../credentials.js';
 
 // ---------------------------------------------------------------------------
 // Row interfaces – mirror the exact snake_case column names returned by SQLite
@@ -38,8 +42,9 @@ import { DEFAULT_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
 interface AgentRow {
   id: string;
   name: string;
-  api_key: string;
+  api_key_hash: string;
   created_at: string;
+  deactivated_at: string | null;
 }
 
 interface ProjectRow {
@@ -48,6 +53,9 @@ interface ProjectRow {
   description: string;
   columns: string | null;
   created_at: string;
+  deleted_at: string | null;
+  deleted_by: string | null;
+  deletion_id: string | null;
 }
 
 interface TicketRow {
@@ -68,6 +76,9 @@ interface TicketRow {
   depends_on: string | null;
   created_at: string;
   updated_at: string;
+  deleted_at: string | null;
+  deleted_by: string | null;
+  deletion_id: string | null;
 }
 
 // Shared SELECT for tickets: comment count + comma-joined dependency ids.
@@ -75,6 +86,10 @@ const TICKET_SELECT = `SELECT t.*,
   (SELECT COUNT(*) FROM comments c WHERE c.ticket_id = t.id) AS comment_count,
   (SELECT GROUP_CONCAT(d.depends_on_id) FROM ticket_dependencies d WHERE d.ticket_id = t.id) AS depends_on
   FROM tickets t`;
+
+// Deleted tickets and everything in deleted projects are invisible to every
+// normal read. Only the trash queries look at them.
+const LIVE = 't.deleted_at IS NULL AND t.project_id IN (SELECT id FROM projects WHERE deleted_at IS NULL)';
 
 interface CommentRow {
   id: string;
@@ -102,6 +117,7 @@ interface AuditRow {
   status_code: number;
   request_body: string;
   timestamp: string;
+  ticket_id: string | null;
 }
 
 interface RevisionRow {
@@ -194,24 +210,139 @@ export class AgentboardDB {
 
   private db: DatabaseType;
 
-  constructor(dbPath?: string) {
+  /**
+   * @param replacedKeys keys the caller replaces right away (environment
+   *   variable or reset command). Only these may be too short in an old database.
+   * @param environmentAdminKey value of ADMIN_API_KEY, compared with an old stored key
+   */
+  constructor(dbPath?: string, replacedKeys: readonly ManagedKey[] = [], environmentAdminKey?: string) {
     const resolvedPath = dbPath ?? 'agentboard.db';
     this.db = new Database(resolvedPath);
+    try {
+      this.assertUpgradable(replacedKeys);
+      this.assertSameAdminKey(environmentAdminKey);
 
-    // Enable WAL mode & foreign keys
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('foreign_keys = ON');
+      // Enable WAL mode & foreign keys; overwrite deleted content with zeros
+      this.db.pragma('journal_mode = WAL');
+      this.db.pragma('foreign_keys = ON');
+      this.db.pragma('secure_delete = ON');
 
-    // Migrations for existing databases (before schema exec, which only
-    // creates missing tables/indexes and cannot add columns)
-    this.migrate();
+      const schemaFile = fileURLToPath(new URL('./schema.sql', import.meta.url));
+      const schema = fs.readFileSync(schemaFile, 'utf-8');
 
-    // Bootstrap schema
-    const schemaFile = fileURLToPath(
-      new URL('./schema.sql', import.meta.url),
+      // All or nothing: a failed upgrade leaves the old database as it was.
+      this.db.transaction(() => {
+        // Existing tables first: the schema only creates what is missing.
+        this.migrate();
+        this.migrateSecrets();
+        this.db.exec(schema);
+      })();
+      this.scrubIfPending();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private hasTable(name: string): boolean {
+    return this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    return this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined;
+  }
+
+  /** Runs before any change: a guessable key must be replaced, not hashed. */
+  private assertUpgradable(replacedKeys: readonly ManagedKey[]): void {
+    if (!this.hasTable('settings')) return;
+    const tooShort = (['admin', 'runtime'] as const).filter((kind) => {
+      const stored = this.getSetting(`${kind}_api_key`);
+      return stored !== undefined && stored.length < MIN_KEY_LENGTH && !replacedKeys.includes(kind);
+    });
+    if (tooShort.length === 0) return;
+    throw new Error(
+      `Upgrade stopped, nothing was changed. Fewer than ${String(MIN_KEY_LENGTH)} characters: stored ${tooShort.join(' and ')} key. ` +
+      `Replace with "npm run keys -- reset ${tooShort.join(' ')}", or start the server with a longer ${tooShort.map((kind) => KEY_VARIABLES[kind]).join(' and ')}.`,
     );
-    const schema = fs.readFileSync(schemaFile, 'utf-8');
-    this.db.exec(schema);
+  }
+
+  /**
+   * Old versions could replace the admin key while the variable still held the
+   * former one. Taking the variable over would make the replaced key valid again.
+   */
+  private assertSameAdminKey(environmentKey: string | undefined): void {
+    if (environmentKey === undefined || !this.hasTable('settings')) return;
+    const stored = this.getSetting('admin_api_key');
+    if (stored === undefined || stored.length < MIN_KEY_LENGTH || stored === environmentKey || this.getSetting('admin_key_hash') !== undefined) return;
+    throw new Error(
+      'Upgrade stopped, nothing was changed. The stored admin key differs from ADMIN_API_KEY, so one of them was replaced. ' +
+      'Start once without ADMIN_API_KEY: the stored key stays valid. After that the variable can be set again.',
+    );
+  }
+
+  /** Replaces keys and tokens stored in plain text by their hashes. */
+  private migrateSecrets(): void {
+    if (this.hasTable('agents')) {
+      if (this.hasColumn('agents', 'api_key')) {
+        this.db.exec('ALTER TABLE agents RENAME COLUMN api_key TO api_key_hash');
+        const update = this.db.prepare('UPDATE agents SET api_key_hash = ? WHERE id = ?');
+        const rows = this.db.prepare('SELECT id, api_key_hash FROM agents').all() as { id: string; api_key_hash: string }[];
+        for (const row of rows) update.run(hashSecret(row.api_key_hash), row.id);
+        this.setSetting('scrub_pending', '1');
+      }
+      if (!this.hasColumn('agents', 'deactivated_at')) {
+        this.db.exec('ALTER TABLE agents ADD COLUMN deactivated_at TEXT');
+      }
+    }
+    if (this.hasTable('sessions') && this.hasColumn('sessions', 'token')) {
+      this.db.exec('ALTER TABLE sessions RENAME COLUMN token TO token_hash');
+      const update = this.db.prepare('UPDATE sessions SET token_hash = ? WHERE token_hash = ?');
+      const rows = this.db.prepare('SELECT token_hash FROM sessions').all() as { token_hash: string }[];
+      for (const row of rows) update.run(hashSecret(row.token_hash), row.token_hash);
+      this.setSetting('scrub_pending', '1');
+    }
+    if (!this.hasTable('settings')) return;
+    for (const kind of ['admin', 'runtime'] as const) {
+      const stored = this.getSetting(`${kind}_api_key`);
+      if (stored === undefined) continue;
+      this.deleteSetting(`${kind}_api_key`);
+      this.setSetting('scrub_pending', '1');
+      // Written by an old version that was started on this file by mistake
+      if (this.getSetting(`${kind}_key_hash`) !== undefined) continue;
+      if (stored.length >= MIN_KEY_LENGTH) {
+        this.setSetting(`${kind}_key_hash`, hashSecret(stored));
+      } else if (kind === 'admin') {
+        // The caller replaces this key, so nobody stays signed in with it.
+        this.db.exec('DELETE FROM sessions');
+      }
+    }
+  }
+
+  /**
+   * Rewrites the file without free pages and empties the write-ahead log, so
+   * removed secrets and content are gone from disk. Stays pending while
+   * another process holds the database open.
+   */
+  scrubIfPending(): boolean {
+    if (this.getSetting('scrub_pending') === undefined) return true;
+    // Never block the server for long: it simply tries again later.
+    this.db.pragma('busy_timeout = 100');
+    try {
+      this.db.exec('VACUUM');
+      const [checkpoint] = this.db.pragma('wal_checkpoint(TRUNCATE)') as [{ busy: number }];
+      if (checkpoint.busy !== 0) return false;
+    } catch {
+      return false;
+    } finally {
+      this.db.pragma('busy_timeout = 5000');
+    }
+    this.deleteSetting('scrub_pending');
+    return true;
+  }
+
+  /** Runs several writes as one: either all of them are stored or none. */
+  transaction<T>(work: () => T): T {
+    return this.db.transaction(work)();
   }
 
   private migrate(): void {
@@ -223,6 +354,9 @@ export class AgentboardDB {
       if (!columns.some((c) => c.name === 'group_name')) {
         this.db.exec('ALTER TABLE tickets ADD COLUMN group_name TEXT');
       }
+      if (!columns.some((c) => c.name === 'assignee_id')) {
+        this.db.exec('ALTER TABLE tickets ADD COLUMN assignee_id TEXT REFERENCES agents(id) ON DELETE SET NULL');
+      }
       if (!columns.some((c) => c.name === 'blocked_reason')) {
         this.db.exec('ALTER TABLE tickets ADD COLUMN blocked_reason TEXT');
       }
@@ -232,6 +366,12 @@ export class AgentboardDB {
       if (!columns.some((c) => c.name === 'work_type')) {
         // Nullable on purpose: existing tickets are unclassified, not "default".
         this.db.exec('ALTER TABLE tickets ADD COLUMN work_type TEXT');
+      }
+      for (const name of ['deleted_at', 'deleted_by', 'deletion_id']) {
+        if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE tickets ADD COLUMN ${name} TEXT`);
+      }
+      if (!columns.some((c) => c.name === 'assignment_void')) {
+        this.db.exec('ALTER TABLE tickets ADD COLUMN assignment_void INTEGER NOT NULL DEFAULT 0');
       }
     }
 
@@ -248,6 +388,16 @@ export class AgentboardDB {
           .prepare('UPDATE projects SET columns = ? WHERE columns IS NULL')
           .run(JSON.stringify(LEGACY_COLUMNS));
       }
+      for (const name of ['deleted_at', 'deleted_by', 'deletion_id']) {
+        if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE projects ADD COLUMN ${name} TEXT`);
+      }
+    }
+
+    if (this.hasTable('activity_log') && !this.hasColumn('activity_log', 'project_id')) {
+      this.db.exec('ALTER TABLE activity_log ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE');
+    }
+    if (this.hasTable('audit_log') && !this.hasColumn('audit_log', 'ticket_id')) {
+      this.db.exec('ALTER TABLE audit_log ADD COLUMN ticket_id TEXT');
     }
 
     const hasRuntimeReports = this.db
@@ -273,20 +423,21 @@ export class AgentboardDB {
   // Row  ->  Domain mappers
   // -----------------------------------------------------------------------
 
-  private mapAgentRow(row: AgentRow): Agent {
-    return {
-      id: row.id,
-      name: row.name,
-      apiKey: row.api_key,
-      createdAt: row.created_at,
-    };
-  }
-
   private mapAgentPublicRow(row: AgentRow): AgentPublic {
     return {
       id: row.id,
       name: row.name,
       createdAt: row.created_at,
+      deactivatedAt: row.deactivated_at,
+    };
+  }
+
+  /** Only for rows read from the trash, where the deletion columns are set. */
+  private mapDeletion(row: { deleted_at: string | null; deleted_by: string | null; deletion_id: string | null }): Deletion {
+    return {
+      deletedAt: row.deleted_at as string,
+      deletedBy: row.deleted_by,
+      deletionId: row.deletion_id as string,
     };
   }
 
@@ -360,6 +511,7 @@ export class AgentboardDB {
       statusCode: row.status_code,
       requestBody: row.request_body,
       timestamp: row.timestamp,
+      ticketId: row.ticket_id,
     };
   }
 
@@ -412,27 +564,6 @@ export class AgentboardDB {
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
   }
 
-  /**
-   * Returns the admin API key. If none exists yet, generates one and stores it.
-   */
-  getOrCreateAdminKey(): string {
-    const existing = this.getSetting('admin_api_key');
-    if (existing !== undefined) {
-      return existing;
-    }
-    const key = `admin-${uuidv4()}`;
-    this.setSetting('admin_api_key', key);
-    return key;
-  }
-
-  getOrCreateRuntimeApiKey(): string {
-    const existing = this.getSetting('runtime_api_key');
-    if (existing !== undefined) return existing;
-    const key = `runtime-${uuidv4()}`;
-    this.setSetting('runtime_api_key', key);
-    return key;
-  }
-
   // -----------------------------------------------------------------------
   // Runtime activity heartbeats
   // -----------------------------------------------------------------------
@@ -472,28 +603,21 @@ export class AgentboardDB {
   // Agents
   // -----------------------------------------------------------------------
 
+  /** The returned key is not stored and cannot be read again. */
   createAgent(name: string): Agent {
     const id = uuidv4();
-    const apiKey = `ab-${uuidv4()}`;
-
-    const stmt = this.db.prepare(
-      'INSERT INTO agents (id, name, api_key) VALUES (?, ?, ?)',
-    );
-    stmt.run(id, name, apiKey);
-
-    const row = this.db
-      .prepare('SELECT * FROM agents WHERE id = ?')
-      .get(id) as AgentRow;
-
-    return this.mapAgentRow(row);
+    const apiKey = generateKey('ab');
+    this.db.prepare('INSERT INTO agents (id, name, api_key_hash) VALUES (?, ?, ?)').run(id, name, hashSecret(apiKey));
+    return { ...(this.getAgentById(id) as AgentPublic), apiKey };
   }
 
-  getAgentByApiKey(apiKey: string): Agent | undefined {
+  /** Finds an active agent; removed agents never match. */
+  getAgentByApiKey(apiKey: string): AgentPublic | undefined {
     const row = this.db
-      .prepare('SELECT * FROM agents WHERE api_key = ?')
-      .get(apiKey) as AgentRow | undefined;
+      .prepare('SELECT * FROM agents WHERE api_key_hash = ? AND deactivated_at IS NULL')
+      .get(hashSecret(apiKey)) as AgentRow | undefined;
 
-    return row !== undefined ? this.mapAgentRow(row) : undefined;
+    return row !== undefined ? this.mapAgentPublicRow(row) : undefined;
   }
 
   getAgentById(id: string): AgentPublic | undefined {
@@ -504,6 +628,12 @@ export class AgentboardDB {
     return row !== undefined ? this.mapAgentPublicRow(row) : undefined;
   }
 
+  /** True if a removed agent still holds this name. */
+  isNameOfRemovedAgent(name: string): boolean {
+    return this.db.prepare('SELECT 1 FROM agents WHERE name = ? AND deactivated_at IS NOT NULL').get(name) !== undefined;
+  }
+
+  /** All agents, removed ones included: they are still named as authors. */
   getAllAgents(): AgentPublic[] {
     const rows = this.db
       .prepare('SELECT * FROM agents ORDER BY created_at ASC')
@@ -512,20 +642,34 @@ export class AgentboardDB {
     return rows.map((r) => this.mapAgentPublicRow(r));
   }
 
-  getAllAgentsWithKeys(): Agent[] {
-    const rows = this.db
-      .prepare('SELECT * FROM agents ORDER BY created_at ASC')
-      .all() as AgentRow[];
-
-    return rows.map((r) => this.mapAgentRow(r));
+  /** Gives an agent a new key and makes it active; the old key stops working. */
+  issueAgentKey(id: string): Agent {
+    const apiKey = generateKey('ab');
+    this.db.prepare('UPDATE agents SET api_key_hash = ?, deactivated_at = NULL WHERE id = ?').run(hashSecret(apiKey), id);
+    return { ...(this.getAgentById(id) as AgentPublic), apiKey };
   }
 
-  deleteAgent(id: string): boolean {
-    const result = this.db
-      .prepare('DELETE FROM agents WHERE id = ?')
-      .run(id);
+  /** Blocks an agent. Its key hash is replaced, so the old key can never return. */
+  deactivateAgent(id: string): void {
+    this.db.prepare("UPDATE agents SET deactivated_at = datetime('now'), api_key_hash = ? WHERE id = ?")
+      .run(hashSecret(generateKey('ab')), id);
+    this.db.prepare('DELETE FROM mcp_sessions WHERE agent_id = ?').run(id);
+    // Hidden projects are read-only: remember what to undo when they return.
+    this.db.prepare(`UPDATE tickets SET assignment_void = 1
+      WHERE assignee_id = ? AND project_id IN (SELECT id FROM projects WHERE deleted_at IS NOT NULL)`).run(id);
+  }
 
-    return result.changes > 0;
+  /** Visible tickets assigned to an agent, in every project and column. */
+  getAssignedTickets(agentId: string): Ticket[] {
+    const rows = this.db.prepare(`${TICKET_SELECT} WHERE t.assignee_id = ? AND ${LIVE}`).all(agentId) as TicketRow[];
+    return rows.map((r) => this.mapTicketRow(r));
+  }
+
+  /** Visible tickets of a project whose assignee was removed while it was hidden. */
+  getVoidAssignments(projectId: string): Ticket[] {
+    const rows = this.db.prepare(`${TICKET_SELECT} WHERE t.project_id = ? AND t.assignment_void = 1 AND ${LIVE}`)
+      .all(projectId) as TicketRow[];
+    return rows.map((r) => this.mapTicketRow(r));
   }
 
   // -----------------------------------------------------------------------
@@ -569,7 +713,7 @@ export class AgentboardDB {
 
   getProject(id: string): Project | undefined {
     const row = this.db
-      .prepare('SELECT * FROM projects WHERE id = ?')
+      .prepare('SELECT * FROM projects WHERE id = ? AND deleted_at IS NULL')
       .get(id) as ProjectRow | undefined;
 
     return row !== undefined ? this.mapProjectRow(row) : undefined;
@@ -577,18 +721,45 @@ export class AgentboardDB {
 
   getAllProjects(): Project[] {
     const rows = this.db
-      .prepare('SELECT * FROM projects ORDER BY created_at ASC')
+      .prepare('SELECT * FROM projects WHERE deleted_at IS NULL ORDER BY created_at ASC')
       .all() as ProjectRow[];
 
     return rows.map((r) => this.mapProjectRow(r));
   }
 
-  deleteProject(id: string): boolean {
-    const result = this.db
-      .prepare('DELETE FROM projects WHERE id = ?')
-      .run(id);
+  /** Hides a project. Tickets, comments and history stay in the database. */
+  deleteProject(id: string, actorId: string | null): boolean {
+    return this.db
+      .prepare("UPDATE projects SET deleted_at = datetime('now'), deleted_by = ?, deletion_id = ? WHERE id = ? AND deleted_at IS NULL")
+      .run(actorId, uuidv4(), id).changes > 0;
+  }
 
-    return result.changes > 0;
+  getDeletedProject(id: string): DeletedProject | undefined {
+    return this.getDeletedProjects().find((project) => project.id === id);
+  }
+
+  getDeletedProjects(): DeletedProject[] {
+    const rows = this.db.prepare(`SELECT p.*, (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id) AS ticket_count
+      FROM projects p WHERE p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC`)
+      .all() as (ProjectRow & { ticket_count: number })[];
+    return rows.map((row) => ({ ...this.mapProjectRow(row), ...this.mapDeletion(row), ticketCount: row.ticket_count }));
+  }
+
+  restoreProject(id: string): void {
+    this.db.prepare('UPDATE projects SET deleted_at = NULL, deleted_by = NULL, deletion_id = NULL WHERE id = ?').run(id);
+  }
+
+  /** Removes a project and everything in it for good; only the ids remain. */
+  purgeProject(project: DeletedProject): void {
+    this.db.prepare(`INSERT INTO purged_objects (id, kind, deletion_id)
+      SELECT id, 'ticket', ? FROM tickets WHERE project_id = ?`).run(project.deletionId, project.id);
+    this.recordPurge(project.id, 'project', project.deletionId);
+    this.db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
+  }
+
+  private recordPurge(id: string, kind: 'ticket' | 'project', deletionId: string): void {
+    this.db.prepare('INSERT INTO purged_objects (id, kind, deletion_id) VALUES (?, ?, ?)').run(id, kind, deletionId);
+    this.setSetting('scrub_pending', '1');
   }
 
   // -----------------------------------------------------------------------
@@ -656,13 +827,13 @@ export class AgentboardDB {
 
     // Try exact match first
     let row = this.db
-      .prepare(`${TICKET_SELECT} WHERE t.id = ? AND t.project_id = ?`)
+      .prepare(`${TICKET_SELECT} WHERE t.id = ? AND t.project_id = ? AND ${LIVE}`)
       .get(cleanId, projectId) as TicketRow | undefined;
 
     // Fallback: prefix match for short IDs (e.g. "df69fbfa" → first 8 chars of UUID)
     if (!row && cleanId.length < 36) {
       const rows = this.db
-        .prepare(`${TICKET_SELECT} WHERE t.id LIKE ? AND t.project_id = ?`)
+        .prepare(`${TICKET_SELECT} WHERE t.id LIKE ? AND t.project_id = ? AND ${LIVE}`)
         .all(cleanId + '%', projectId) as TicketRow[];
       if (rows.length === 1) row = rows[0];
     }
@@ -681,7 +852,7 @@ export class AgentboardDB {
     const rows = this.db
       .prepare(
         `${TICKET_SELECT}
-         WHERE LOWER(t.id) LIKE ? ESCAPE '\\' OR LOWER(t.title) LIKE ? ESCAPE '\\'
+         WHERE (LOWER(t.id) LIKE ? ESCAPE '\\' OR LOWER(t.title) LIKE ? ESCAPE '\\') AND ${LIVE}
          ORDER BY CASE
            WHEN LOWER(t.id) = ? THEN 0
            WHEN LOWER(t.id) LIKE ? ESCAPE '\\' THEN 1
@@ -701,7 +872,7 @@ export class AgentboardDB {
     const perPage = Math.max(1, options?.per_page ?? 50);
     const offset = (page - 1) * perPage;
 
-    const whereClauses = ['t.project_id = ?'];
+    const whereClauses = ['t.project_id = ?', LIVE];
     const params: (string | number)[] = [projectId];
 
     if (column !== undefined && column !== '') {
@@ -901,7 +1072,7 @@ export class AgentboardDB {
       .prepare(
         `${TICKET_SELECT}
          JOIN ticket_dependencies dep ON dep.ticket_id = t.id
-         WHERE dep.depends_on_id = ?
+         WHERE dep.depends_on_id = ? AND ${LIVE}
          ORDER BY t.position ASC`,
       )
       .all(ticketId) as TicketRow[];
@@ -913,7 +1084,7 @@ export class AgentboardDB {
   getTicketsByGroup(projectId: string, group: string): Ticket[] {
     const rows = this.db
       .prepare(
-        `${TICKET_SELECT} WHERE t.project_id = ? AND t.group_name = ? ORDER BY t.position ASC`,
+        `${TICKET_SELECT} WHERE t.project_id = ? AND t.group_name = ? AND ${LIVE} ORDER BY t.position ASC`,
       )
       .all(projectId, group) as TicketRow[];
 
@@ -935,18 +1106,80 @@ export class AgentboardDB {
     }
 
     this.db
-      .prepare(`UPDATE tickets SET assignee_id = ?, updated_at = datetime('now') WHERE id = ? AND project_id = ?`)
+      .prepare(`UPDATE tickets SET assignee_id = ?, assignment_void = 0, updated_at = datetime('now') WHERE id = ? AND project_id = ?`)
       .run(assigneeId, existing.id, projectId);
 
     return this.getTicket(projectId, existing.id);
   }
 
-  deleteTicket(projectId: string, ticketId: string): boolean {
-    const result = this.db
-      .prepare('DELETE FROM tickets WHERE id = ? AND project_id = ?')
-      .run(ticketId, projectId);
+  /** Hides a ticket and logs that as a revision. Nothing is removed. */
+  deleteTicket(ticketId: string, actorId: string | null): boolean {
+    const deletionId = uuidv4();
+    const changed = this.db
+      .prepare("UPDATE tickets SET deleted_at = datetime('now'), deleted_by = ?, deletion_id = ? WHERE id = ? AND deleted_at IS NULL")
+      .run(actorId, deletionId, ticketId).changes > 0;
+    if (changed) this.logRevision(ticketId, actorId, 'deleted', '', deletionId);
+    return changed;
+  }
 
-    return result.changes > 0;
+  getDeletedTicket(projectId: string, ticketId: string): DeletedTicket | undefined {
+    const row = this.db.prepare(`${TICKET_SELECT} WHERE t.id = ? AND t.project_id = ? AND t.deleted_at IS NOT NULL`)
+      .get(ticketId, projectId) as TicketRow | undefined;
+    return row !== undefined ? { ...this.mapTicketRow(row), ...this.mapDeletion(row) } : undefined;
+  }
+
+  getDeletedTickets(projectId: string): DeletedTicket[] {
+    const rows = this.db.prepare(`${TICKET_SELECT} WHERE t.project_id = ? AND t.deleted_at IS NOT NULL ORDER BY t.deleted_at DESC`)
+      .all(projectId) as TicketRow[];
+    return rows.map((row) => ({ ...this.mapTicketRow(row), ...this.mapDeletion(row) }));
+  }
+
+  /** Every ticket of a project, deleted ones included. */
+  getTicketsForPurge(projectId: string): Ticket[] {
+    return (this.db.prepare(`${TICKET_SELECT} WHERE t.project_id = ?`).all(projectId) as TicketRow[])
+      .map((row) => this.mapTicketRow(row));
+  }
+
+  restoreTicket(ticket: DeletedTicket): void {
+    this.db.prepare('UPDATE tickets SET deleted_at = NULL, deleted_by = NULL, deletion_id = NULL WHERE id = ?').run(ticket.id);
+    this.logRevision(ticket.id, null, 'deleted', ticket.deletionId, '');
+  }
+
+  /** Removes a ticket with comments, history, drafts and diagrams for good. */
+  purgeTicket(ticket: DeletedTicket): void {
+    this.recordPurge(ticket.id, 'ticket', ticket.deletionId);
+    this.db.prepare('DELETE FROM tickets WHERE id = ?').run(ticket.id);
+  }
+
+  // -----------------------------------------------------------------------
+  // Copies of content in the logs, for permanent deletion
+  // -----------------------------------------------------------------------
+
+  getAuditRowsForPurge(): AuditEntry[] {
+    return (this.db.prepare('SELECT * FROM audit_log').all() as AuditRow[]).map((row) => this.mapAuditRow(row));
+  }
+
+  overwriteAuditEntry(id: string, path: string, requestBody: string): void {
+    this.db.prepare('UPDATE audit_log SET path = ?, request_body = ? WHERE id = ?').run(path, requestBody, id);
+  }
+
+  getActivitiesForPurge(): Activity[] {
+    return (this.db.prepare('SELECT * FROM activity_log').all() as ActivityRow[]).map((row) => this.mapActivityRow(row));
+  }
+
+  overwriteActivity(id: string, details: string): void {
+    this.db.prepare('UPDATE activity_log SET details = ? WHERE id = ?').run(details, id);
+  }
+
+  getAllBoardEvents(): BoardEvent[] {
+    const rows = this.db.prepare('SELECT id, payload, timestamp FROM board_events')
+      .all() as { id: number; payload: string; timestamp: string }[];
+    return rows.map((row) => ({ ...JSON.parse(row.payload) as Omit<BoardEvent, 'id' | 'timestamp'>, id: row.id, timestamp: row.timestamp }));
+  }
+
+  overwriteBoardEvent(event: BoardEvent): void {
+    const { id, timestamp, ...payload } = event;
+    this.db.prepare('UPDATE board_events SET payload = ?, timestamp = ? WHERE id = ?').run(JSON.stringify(payload), timestamp, id);
   }
 
   // -----------------------------------------------------------------------
@@ -1023,14 +1256,14 @@ export class AgentboardDB {
   // Audit log (every API call)
   // -----------------------------------------------------------------------
 
-  logAudit(agentId: string | null, method: string, path: string, statusCode: number, requestBody: string): AuditEntry {
+  logAudit(agentId: string | null, method: string, path: string, statusCode: number, requestBody: string, ticketId: string | null = null): AuditEntry {
     const id = uuidv4();
 
     this.db
       .prepare(
-        'INSERT INTO audit_log (id, agent_id, method, path, status_code, request_body) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO audit_log (id, agent_id, method, path, status_code, request_body, ticket_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(id, agentId, method, path, statusCode, requestBody);
+      .run(id, agentId, method, path, statusCode, requestBody, ticketId);
 
     const row = this.db
       .prepare('SELECT * FROM audit_log WHERE id = ?')
@@ -1096,16 +1329,20 @@ export class AgentboardDB {
   // ---------------------------------------------------------------------------
 
   createSession(token: string): void {
-    this.db.prepare('INSERT INTO sessions (token) VALUES (?)').run(token);
+    this.db.prepare('INSERT INTO sessions (token_hash) VALUES (?)').run(hashSecret(token));
   }
 
   hasSession(token: string): boolean {
-    const row = this.db.prepare('SELECT 1 FROM sessions WHERE token = ?').get(token);
+    const row = this.db.prepare('SELECT 1 FROM sessions WHERE token_hash = ?').get(hashSecret(token));
     return row !== undefined;
   }
 
   deleteSession(token: string): void {
-    this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSecret(token));
+  }
+
+  deleteAllSessions(): void {
+    this.db.prepare('DELETE FROM sessions').run();
   }
 
   // ---------------------------------------------------------------------------

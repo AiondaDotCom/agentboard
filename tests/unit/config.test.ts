@@ -6,8 +6,7 @@ import {
   loadServerConfig,
   isWildcardHost,
   localBaseUrl,
-  describeBinding,
-} from "../../src/config.js";
+  describeBinding, databasePath } from "../../src/config.js";
 
 describe("parsePort", () => {
   it("defaults to 3000 when unset or blank", () => {
@@ -119,5 +118,13 @@ describe("isWildcardHost / localBaseUrl / describeBinding", () => {
     expect(describeBinding("::")).toBe("all interfaces");
     expect(describeBinding("0.0.0.0")).toBe("all IPv4 interfaces");
     expect(describeBinding("127.0.0.1")).toBe("127.0.0.1");
+  });
+});
+
+describe('databasePath', () => {
+  it('uses DB_PATH, or the default for an empty or missing value', () => {
+    expect(databasePath({ DB_PATH: '/data/x.db' })).toBe('/data/x.db');
+    expect(databasePath({ DB_PATH: '' })).toBe('agentboard.db');
+    expect(databasePath({})).toBe('agentboard.db');
   });
 });

@@ -190,8 +190,11 @@ export interface PaginatedResult<T> {
 export interface Agent {
   id: string;
   name: string;
+  /** Only present when the key was just created; it is never stored. */
   apiKey: string;
   createdAt: string;
+  /** Set while the agent is removed: it cannot sign in or be assigned. */
+  deactivatedAt: string | null;
 }
 
 /** Agent representation safe for API responses (no secret key). */
@@ -231,6 +234,20 @@ export interface Ticket {
   commentCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Who hid an object and when. Permanent deletion must name this deletionId. */
+export interface Deletion {
+  deletedAt: string;
+  /** Agent id, or null when a person deleted it. */
+  deletedBy: string | null;
+  deletionId: string;
+}
+
+export interface DeletedTicket extends Ticket, Deletion {}
+
+export interface DeletedProject extends Project, Deletion {
+  ticketCount: number;
 }
 
 /** Ticket hit of the cross-project search, with its project and column names. */
@@ -273,6 +290,9 @@ export type ActivityAction =
   | 'ticket_updated'
   | 'ticket_moved'
   | 'ticket_deleted'
+  | 'ticket_restored'
+  | 'project_deleted'
+  | 'project_restored'
   | 'ticket_assigned'
   | 'ticket_unassigned'
   | 'comment_added'
@@ -304,6 +324,8 @@ export interface AuditEntry {
   statusCode: number;
   requestBody: string;
   timestamp: string;
+  /** The one ticket this entry belongs to, if there is exactly one. */
+  ticketId: string | null;
 }
 
 /** Durable, localized by the client; names survive ticket/project deletion. */

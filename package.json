@@ -11,6 +11,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc && cp src/db/schema.sql dist/db/schema.sql",
     "start": "node dist/server.js",
+    "keys": "node dist/keys.js",
     "lint": "eslint src/ tests/",
     "test": "vitest run",
     "test:watch": "vitest",

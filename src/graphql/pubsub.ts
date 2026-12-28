@@ -18,6 +18,8 @@ export const EVENTS = {
   COMMENT_ADDED: 'COMMENT_ADDED',
   AUDIT_ADDED: 'AUDIT_ADDED',
   RUNTIME_STATUS_CHANGED: 'RUNTIME_STATUS_CHANGED',
+  /** Internal: a key or session ended, close its open connections. */
+  CREDENTIALS_CHANGED: 'CREDENTIALS_CHANGED',
 } as const;
 
 export class PubSub {

@@ -6,8 +6,11 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
-  api_key TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  -- SHA-256 of the API key; the key itself is shown once and never stored.
+  api_key_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  -- Removed agents stay as authors of their work but cannot sign in.
+  deactivated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -15,7 +18,11 @@ CREATE TABLE IF NOT EXISTS projects (
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   columns TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  -- Deleted projects are hidden, not removed. deletion_id names this deletion.
+  deleted_at TEXT,
+  deleted_by TEXT,
+  deletion_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tickets (
@@ -32,7 +39,12 @@ CREATE TABLE IF NOT EXISTS tickets (
   agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   assignee_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  deleted_at TEXT,
+  deleted_by TEXT,
+  deletion_id TEXT,
+  -- The assignee was deactivated while the project was hidden.
+  assignment_void INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS ticket_dependencies (
@@ -68,7 +80,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
   path TEXT NOT NULL,
   status_code INTEGER NOT NULL DEFAULT 200,
   request_body TEXT NOT NULL DEFAULT '',
-  timestamp TEXT NOT NULL DEFAULT (datetime('now'))
+  timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+  -- Set where the entry belongs to exactly one ticket.
+  ticket_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ticket_revisions (
@@ -91,7 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_activity_ticket ON activity_log(ticket_id);
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
 
 CREATE TABLE IF NOT EXISTS sessions (
-  token TEXT PRIMARY KEY,
+  token_hash TEXT PRIMARY KEY,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -149,4 +163,12 @@ CREATE TABLE IF NOT EXISTS html_draft_screenshots (
   data TEXT NOT NULL,
   png BLOB NOT NULL,
   FOREIGN KEY (draft_id, version) REFERENCES html_draft_versions(draft_id, version) ON DELETE CASCADE
+);
+
+-- Ids of permanently deleted tickets and projects. Nothing else is kept.
+CREATE TABLE IF NOT EXISTS purged_objects (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  deletion_id TEXT NOT NULL,
+  purged_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

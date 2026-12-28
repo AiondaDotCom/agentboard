@@ -13,5 +13,8 @@ fi
 echo "Building..."
 npm run build
 
+# First start: create the admin key and show it once in this terminal
+node dist/keys.js first-start
+
 # Start server
 exec node dist/server.js

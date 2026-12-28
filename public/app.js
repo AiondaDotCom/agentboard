@@ -324,7 +324,8 @@ async function loadAgents() {
   const agentList = await fetchJSON('/api/agents');
   agents = {};
   agentList.forEach(a => { agents[a.id] = a; });
-  document.getElementById('agent-count').textContent = t(agentList.length === 1 ? '{count} agent' : '{count} agents', { count: agentList.length });
+  const active = agentList.filter(a => !a.deactivatedAt).length;
+  document.getElementById('agent-count').textContent = t(active === 1 ? '{count} agent' : '{count} agents', { count: active });
 }
 
 function formatWorkingDuration(totalSeconds) {
@@ -1235,7 +1236,10 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
 
       const fieldLabel = t(r.field);
       const agentField = r.field === 'assigneeId' || r.field === 'agentId';
-      const readable = v => (agentField && v && agents[v]) ? agents[v].name : v;
+      const readable = v => {
+        if (r.field === 'deleted') return t(v ? 'Yes' : 'No');
+        return (agentField && v && agents[v]) ? agents[v].name : v;
+      };
       const oldVal = readable(r.oldValue) || t('(empty)');
       const newVal = readable(r.newValue) || t('(empty)');
 
@@ -1506,49 +1510,6 @@ async function saveColumns() {
 }
 
 
-// ---------------------------------------------------------------------------
-// Agents Modal (show API keys)
-// ---------------------------------------------------------------------------
-
-async function openAgentsModal() {
-  const modal = document.getElementById('agents-modal');
-  const list = document.getElementById('agents-list');
-  list.innerHTML = `<div class="agents-empty">${t('Loading...')}</div>`;
-  modal.classList.remove('hidden');
-
-  try {
-    const agentsWithKeys = await fetchJSON('/api/agents/keys');
-
-    if (agentsWithKeys.length === 0) {
-      list.innerHTML = `<div class="agents-empty">${t('No agents registered yet.')}</div>`;
-      return;
-    }
-
-    list.innerHTML = '';
-    agentsWithKeys.forEach(a => {
-      const row = document.createElement('div');
-      row.className = 'agent-row';
-      row.innerHTML = `
-        <div class="agent-row-info">
-          <div class="agent-row-name">\u{1f916} ${escapeHtml(a.name)}</div>
-          <div class="agent-row-key">${escapeHtml(a.apiKey)}</div>
-          <div class="agent-row-meta">ID: ${a.id} &middot; ${t('Created')}: ${formatTime(a.createdAt)}</div>
-        </div>
-        <button class="btn-copy" data-action="copy-key">${t('Copy')}</button>
-      `;
-      bindActions(row, { 'copy-key': (el) => copyApiKey(el, a.apiKey) });
-      list.appendChild(row);
-    });
-  } catch {
-    list.innerHTML = `<div class="agents-empty">${t('Failed to load agents.')}</div>`;
-  }
-}
-
-function closeAgentsModal(event) {
-  if (event && event.target !== event.currentTarget) return;
-  document.getElementById('agents-modal').classList.add('hidden');
-}
-
 function copyApiKey(btn, key) {
   navigator.clipboard.writeText(key).then(() => {
     btn.textContent = t('Copied!');
@@ -1744,6 +1705,11 @@ function connectWebSocket(projectId) {
     if (ws !== socket) return; // already replaced by a new connection
     ws = null;
     boardNotifications.setConnected(false);
+    // The session ended (signed out elsewhere, admin key replaced)
+    if (event.code === 4403) {
+      location.href = `/login.html?next=${encodeURIComponent(location.pathname)}`;
+      return;
+    }
     // Reconnect after 2 seconds
     reconnectTimer = setTimeout(() => {
       connectWebSocket(currentProjectId);
@@ -1945,7 +1911,6 @@ function formatTime(timestamp) {
 bindActions(document, {
   'show-overview': () => showOverview(),
   'edit-columns': () => openColumnsModal(),
-  'show-agents': () => openAgentsModal(),
   'logout': () => logout(),
   'close-ticket-modal': () => closeModal(),
   'show-comments': () => switchTab('comments'),
@@ -1953,7 +1918,6 @@ bindActions(document, {
   'close-columns': () => closeColumnsModal(),
   'add-column': () => addColumnRow(),
   'save-columns': () => saveColumns(),
-  'close-agents': () => closeAgentsModal(),
 });
 document.querySelector('.logo-link').addEventListener('click', (event) => {
   event.preventDefault();
@@ -1961,7 +1925,6 @@ document.querySelector('.logo-link').addEventListener('click', (event) => {
 });
 // Clicking the backdrop (not the dialog itself) closes the dialog
 document.getElementById('columns-modal').addEventListener('click', closeColumnsModal);
-document.getElementById('agents-modal').addEventListener('click', closeAgentsModal);
 
 function hideLoading() {
   const loading = document.getElementById('loading-screen');

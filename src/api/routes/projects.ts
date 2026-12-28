@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { BoardService } from '../../services/board.service.js';
-import { createAdminAuthMiddleware } from '../middleware/auth.js';
-import { handleServiceError, routeParam } from './helpers.js';
+import { createActorAuthMiddleware, createAdminAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
+import { agentIdOf, handleServiceError, routeParam } from './helpers.js';
 
 export function createProjectRoutes(service: BoardService): Router {
   const router: Router = Router();
   const adminAuth = createAdminAuthMiddleware(service);
+  const actorAuth = createActorAuthMiddleware(service);
 
   // POST /api/projects - Create a new project (admin auth required)
   router.post('/', adminAuth, (req: Request, res: Response): void => {
@@ -65,10 +66,10 @@ export function createProjectRoutes(service: BoardService): Router {
     }
   });
 
-  // DELETE /api/projects/:id - Delete a project (admin auth required)
-  router.delete('/:id', adminAuth, (req: Request, res: Response): void => {
+  // DELETE /api/projects/:id - Hide a project (agents and people, restorable)
+  router.delete('/:id', actorAuth, (req: Request, res: Response): void => {
     try {
-      service.deleteProject(routeParam(req, 'id'));
+      service.deleteProject(routeParam(req, 'id'), agentIdOf(req as AuthenticatedRequest));
       res.status(204).end();
     } catch (err) {
       handleServiceError(res, err);

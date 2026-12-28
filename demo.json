@@ -21,10 +21,6 @@
 
     { "action": "comment", "agent": "clawbot", "ticket_index": 0, "body": "Starting architecture review. Splitting work across agents.", "delay_ms": 2000 },
 
-    { "action": "move", "agent": "clawbot", "ticket_index": 0, "column": "ready", "delay_ms": 1000 },
-    { "action": "move", "agent": "clawbot", "ticket_index": 1, "column": "ready", "delay_ms": 500 },
-    { "action": "move", "agent": "clawbot", "ticket_index": 2, "column": "ready", "delay_ms": 500 },
-
     { "action": "comment", "agent": "clawbot", "ticket_index": 0, "body": "Assigning architecture to code-writer.", "delay_ms": 1500 },
 
     { "action": "move", "agent": "code-writer", "ticket_index": 0, "column": "in_progress", "delay_ms": 1000 },
@@ -46,9 +42,6 @@
 
     { "action": "move", "agent": "code-writer", "ticket_index": 2, "column": "in_progress", "delay_ms": 1000 },
     { "action": "comment", "agent": "code-writer", "ticket_index": 2, "body": "Implementing POST /api/auth/login with provider selection...", "delay_ms": 2000 },
-    { "action": "move", "agent": "clawbot", "ticket_index": 3, "column": "ready", "delay_ms": 500 },
-    { "action": "move", "agent": "clawbot", "ticket_index": 4, "column": "ready", "delay_ms": 500 },
-    { "action": "move", "agent": "clawbot", "ticket_index": 5, "column": "ready", "delay_ms": 500 },
 
     { "action": "comment", "agent": "test-runner", "ticket_index": 5, "body": "Preparing test harness with OAuth2 mock server...", "delay_ms": 1500 },
     { "action": "move", "agent": "test-runner", "ticket_index": 5, "column": "in_progress", "delay_ms": 1000 },

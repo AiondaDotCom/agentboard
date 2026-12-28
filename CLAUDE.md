@@ -28,10 +28,14 @@ HTTP Server (src/server.ts, PORT/HOST env, default 3000 / 127.0.0.1)
 ## Wichtige Konventionen
 
 - **Port/Bind-Adresse**: `PORT` (Default 3000) und `HOST` (Default `127.0.0.1` = nur lokal; konkrete IP, `0.0.0.0`, `::`/`*` = alle – Docker/Prod braucht `HOST=0.0.0.0`) per Env, geparst/validiert in `src/config.ts` → `httpServer.listen(port, host)`. `stop_server.sh`/`demo.sh` beachten `PORT`/`HOST`.
-- Admin API Key ist persistent in SQLite (settings table), nicht hardcoded
+- **Zugangsdaten**: API-Keys, Admin-/Runtime-Key und Sitzungen liegen nur als SHA-256 in SQLite (`src/credentials.ts`). Keys werden genau einmal angezeigt, nie geloggt und nie wieder ausgelesen. Admin-Key erzeugen/zuruecksetzen: `npm run keys -- reset admin|runtime` (`run.sh` macht das beim ersten Start am Terminal). `ADMIN_API_KEY`/`RUNTIME_API_KEY` (mind. 32 Zeichen) haben Vorrang und sind dann nur dort aenderbar. Routen, die einen Key im Body tragen (`/api/admin/*`), haengen VOR der Audit-Middleware.
+- **Agenten entfernen** = deaktivieren: Key gesperrt, offene MCP-/WebSocket-Verbindungen enden (`EVENTS.CREDENTIALS_CHANGED`, Close-Code 4403), Zuweisungen werden revisionssicher aufgehoben, Name/Kommentare/Urheberschaft bleiben. Reaktivieren gibt einen neuen Key.
+- **Loeschen = Papierkorb**: Tickets und Projekte bekommen `deleted_at`/`deletion_id` und verschwinden aus Board, Suche und allen Lesewegen (Filter im DB-Layer). Titel bleiben in der Aktivitaetsliste, Inhalte im Audit-Log (`/api/audit` nur fuer Menschen). Wiederherstellen: Mensch mit Sitzung (Ticket landet unzugewiesen in der ersten Spalte). Endgueltig loeschen: nur mit `X-Admin-Key` und aktueller `deletion_id`; entfernt Inhalte aus allen Tabellen, Audit-Log (`src/services/purge.ts`) und freien Datenbankseiten.
+- **Migration** laeuft in einer Transaktion beim Start; Test gegen das alte Schema: `tests/fixtures/schema-58513c6.sql`. Events erst NACH der Transaktion senden.
+- **Zugriffstest**: `tests/unit/server-access.test.ts` liest alle Routen aus dem echten Server und verlangt ueberall 401/403 ohne gueltigen Zugang. Neue oeffentliche Routen muessen dort ausdruecklich eingetragen werden.
 - `npm run build` kopiert auch schema.sql nach dist/ (`tsc && cp src/db/schema.sql dist/db/schema.sql`)
 - Demo-Script ist TypeScript (`demo.ts`), nicht Bash (macOS Bash 3.2 Probleme)
-- Demo liest Admin-Key direkt aus SQLite
+- Demo startet einen eigenen Server mit `agentboard-demo.db` und eigenem Key; laeuft schon ein Server, braucht sie `ADMIN_API_KEY`
 - Frontend nutzt GraphQL WebSocket Subscriptions – kein Polling fuer Echtzeit
 - **Live Runtime Status**: `POST /api/runtime` nimmt mit einem dedizierten `X-Api-Key` Heartbeats von Host-Collectors an. Der Header zeigt wirklich laufende Codex-, Claude-Code-, OpenCode- und Cursor-Turns (inklusive Sub-Agent-Sessions) gruen, offene idle Prozesse nicht als arbeitend, plus die persistente Non-stop-Dauer im gewuenschten Format `3 AIs working since 3 days and 6 hours`; nach 130 Sekunden ohne Heartbeat wird der Host als offline behandelt. Statuswechsel kommen per GraphQL-Subscription, ein 15s-Poll stellt TTL-/Reconnect-Updates sicher und ein lokaler 1s-Timer aktualisiert die Sekunden ohne API-Last. Der macOS-Collector unter `scripts/` scannt alle 10s, sendet bei Aenderung bzw. alle 60s und laeuft per LaunchAgent beim Login.
 - Kommentare: neueste oben (reversed)

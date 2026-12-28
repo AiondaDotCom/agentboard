@@ -9,6 +9,7 @@ export const typeDefs = gql`
     id: ID!
     name: String!
     createdAt: String!
+    deactivatedAt: String
   }
 
   type BoardColumn {

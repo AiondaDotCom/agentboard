@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AgentboardDB } from '../../src/db/database.js';
 import { BoardService } from '../../src/services/board.service.js';
-import { registerMcpTools, getOrCreateMcpAgent } from '../../src/mcp-server.js';
+import { registerMcpTools } from '../../src/mcp-server.js';
 import { EVENTS, pubsub } from '../../src/graphql/pubsub.js';
 
 // The MCP SDK server is exercised end-to-end via the running HTTP server;
@@ -205,14 +205,5 @@ describe('MCP tools', () => {
     const res = await brokenTools.get('get_project')!({ project_id: 'x' });
     expect(res.isError).toBe(true);
     expect(res.content[0].text).toBe('Failed');
-  });
-
-  it('getOrCreateMcpAgent reuses an existing agent and creates a new one', () => {
-    const existing = getOrCreateMcpAgent(service, 'mcp-bot');
-    expect(existing).toBe(agentId);
-
-    const fresh = getOrCreateMcpAgent(service, 'brand-new');
-    expect(fresh).not.toBe(agentId);
-    expect(service.getAllAgents().some((a) => a.name === 'brand-new')).toBe(true);
   });
 });

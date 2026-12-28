@@ -66,7 +66,8 @@ Screenshots use a disposable demo database and the actual application UI.
 - **Revision history** — field-level change history per ticket (who changed what, when)
 - **Business-level audit logging** — every read and write operation logged with agent identity
 - **Agent identity** — each AI agent gets its own API key; all actions are attributed
-- **Admin key rotation** — persistent in SQLite, rotatable via API
+- **Hashed credentials** — API keys, admin key and session tokens are stored only as SHA-256 hashes
+- **Trash** — deleted tickets and projects can be restored, or removed for good by an admin
 - **Automated verification** — Vitest unit tests plus Playwright tests for realtime updates, notifications, localization and mobile layouts
 
 ## Architecture
@@ -199,14 +200,64 @@ for starting it at macOS login and keeping it alive. On the monitored Mac, run:
 
 ### Admin key
 
-The admin API key is generated on first start and stored in SQLite. It is never
-written to the log. Read it on the server to log in to the web UI:
+The admin key signs people in to the web UI. The database only holds its hash, so
+the key is shown once and cannot be read back. `./run.sh` creates it on the first
+start and shows it in the terminal. To create a new one later, for example after
+losing it, run this on the server:
 
 ```bash
-sqlite3 agentboard.db "SELECT value FROM settings WHERE key = 'admin_api_key'"
+npm run keys -- reset admin     # also: reset runtime, or both: reset admin runtime
 ```
 
-Alternatively set your own key with the `ADMIN_API_KEY` environment variable.
+The old key stops working and all browser sessions end. In Docker, run
+`docker exec -it <container> node dist/keys.js reset admin`.
+
+To set your own key, use the `ADMIN_API_KEY` environment variable (at least 32
+characters). It then takes precedence and can only be changed there. The same
+applies to `RUNTIME_API_KEY`.
+
+People can change the admin key under **Settings → Change admin key**. The old key
+works until the new one is used for the first time. If a computer was lost, choose
+the option there that blocks the old key at once and signs everyone out.
+
+### Agents and their keys
+
+Click the agent counter in the header to add an agent. Its key is shown once.
+**Replace key** creates a new one if it was lost. **Remove** blocks the agent and
+frees its tickets; its name, comments and history stay. A removed agent can be
+reactivated with a new key.
+
+### Trash
+
+Agents and people can delete tickets and projects. Both are only hidden and can be
+restored under **Trash** by people who are signed in: deleted tickets on the board
+of their project, deleted projects on the overview. The activity list still names
+deleted tickets by their title. **Delete for good** needs the
+admin key and removes the content from all tables, logs and free database pages.
+Existing backups still contain it.
+
+### Updating from an older version
+
+The first start converts the database once. Agent keys, the admin key and sessions
+keep working.
+
+1. **Back up the database first.** Never start an older version on the converted file.
+   To go back, use the backup.
+2. Store the admin key safely before you update. Afterwards it cannot be read from
+   the database any more.
+3. If a stored admin or runtime key is shorter than 32 characters, the start stops
+   without changing anything and names the command to replace it. Too short
+   `ADMIN_API_KEY` or `RUNTIME_API_KEY` variables stop the start as well.
+4. If the stored admin key differs from `ADMIN_API_KEY`, the start stops as well, so
+   that a replaced key does not become valid again. Start once without the variable.
+5. Backups from before the update contain all keys in plain text, including those
+   from environment variables. Keep them safe or delete them, and replace keys that
+   may have leaked.
+
+These API routes changed: `GET /api/agents/keys` and `POST /api/agents/admin-key/rotate`
+are gone. Use `POST /api/agents/:id/key` and `POST /api/admin/key` instead.
+`DELETE` on tickets, projects and agents no longer destroys data. `GET /api/audit` is
+for people only: it needs a browser session or the admin key.
 
 ## MCP Server
 
@@ -233,7 +284,7 @@ The server must be running (`./run.sh`) for MCP to be reachable.
 | `create_project` | Create a new project |
 | `get_project` | Get project details |
 | `update_project` | Rename a project or reconfigure its columns |
-| `delete_project` | Delete a project |
+| `delete_project` | Move a project to the trash |
 | `list_tickets` | List tickets in a project |
 | `get_ticket` | Get ticket details |
 | `create_ticket` | Create a ticket |
@@ -241,7 +292,7 @@ The server must be running (`./run.sh`) for MCP to be reachable.
 | `move_ticket` | Move ticket to a column |
 | `move_ticket_to_project` | Move ticket to another project |
 | `assign_ticket` | Assign/unassign a ticket |
-| `delete_ticket` | Delete a ticket |
+| `delete_ticket` | Move a ticket to the trash |
 | `add_comment` | Add a comment to a ticket |
 | `get_comments` | Get comments on a ticket |
 | `get_ticket_history` | Revision history of a ticket |
@@ -261,8 +312,13 @@ curl -X POST http://localhost:3000/api/agents \
   -H "Content-Type: application/json" \
   -d '{"name": "my-agent"}'
 
-# List agents (no auth)
-curl http://localhost:3000/api/agents
+# List agents (any key or session)
+curl http://localhost:3000/api/agents -H "X-Admin-Key: $ADMIN_KEY"
+
+# Replace a lost key, remove, reactivate (reactivating returns a new key)
+curl -X POST http://localhost:3000/api/agents/$AGENT_ID/key -H "X-Admin-Key: $ADMIN_KEY"
+curl -X DELETE http://localhost:3000/api/agents/$AGENT_ID -H "X-Admin-Key: $ADMIN_KEY"
+curl -X POST http://localhost:3000/api/agents/$AGENT_ID/reactivate -H "X-Admin-Key: $ADMIN_KEY"
 ```
 
 ### Projects
@@ -307,7 +363,7 @@ curl -X PATCH http://localhost:3000/api/projects/$PROJECT_ID/tickets/$TICKET_ID/
 ./demo.sh
 ```
 
-Starts the server (if not running) and plays through a scripted demo defined in `demo.json`.
+Starts a server with its own database `agentboard-demo.db` and key, and plays through a scripted demo defined in `demo.json`.
 
 ## Scripts
 

@@ -2,10 +2,9 @@
 // Agentboard MCP – Tool registration
 //
 // Exports registerMcpTools() for embedding in the HTTP server (same process).
-// Also works as standalone stdio entry point via: npx tsx src/mcp-server.ts
 // ---------------------------------------------------------------------------
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { VISUAL_REVIEW_INSTRUCTIONS } from './services/html-drafts.js';
 import { PROCESS_DIAGRAM_INSTRUCTIONS, NODE_TYPES, LIMITS } from './services/process-diagrams.js';
@@ -135,7 +134,7 @@ export function registerMcpTools(
       return wrap(() => service.updateProject(project_id, updates, agentId));
     });
 
-  mcp.registerTool('delete_project', { description: 'Delete a project (admin)', inputSchema:
+  mcp.registerTool('delete_project', { description: 'Delete a project: hides it with all its tickets. A person can restore it.', inputSchema:
     { project_id: z.string().describe('Project ID') } },
     ({ project_id }) => wrap(() => { service.deleteProject(project_id, agentId); return { deleted: true }; }));
 
@@ -227,7 +226,7 @@ export function registerMcpTools(
     return wrap(() => service.unassignTicket(project_id, ticket_id, agentId));
   });
 
-  mcp.registerTool('delete_ticket', { description: 'Delete a ticket', inputSchema:
+  mcp.registerTool('delete_ticket', { description: 'Delete a ticket: hides it from the board. A person can restore it.', inputSchema:
     { project_id: z.string().describe('Project ID'), ticket_id: z.string().describe('Ticket ID') } },
     ({ project_id, ticket_id }) => wrap(() => { service.deleteTicket(project_id, ticket_id, agentId); return { deleted: true }; }));
 
@@ -252,49 +251,16 @@ export function registerMcpTools(
 
   // --- Agents ---
   mcp.registerTool('list_agents', { description: 'List all registered agents', inputSchema: {} },
-    () => ok(service.getAllAgents(agentId)));
+    () => ok(service.getActiveAgents(agentId)));
 
   mcp.registerTool('whoami', { description: 'Show which agent identity this MCP server is using', inputSchema: {} },
     () => ok({ agentId, agentName }));
 }
 
-// ---------------------------------------------------------------------------
-// Ensure agent exists (used by both embedded + standalone)
-// ---------------------------------------------------------------------------
-
-export function getOrCreateMcpAgent(service: BoardService, name: string): string {
-  const all = service.getAllAgents();
-  const existing = all.find((a) => a.name === name);
-  if (existing) return existing.id;
-  return service.createAgent(name).id;
-}
-
-// ---------------------------------------------------------------------------
-// Standalone stdio entry point (for use WITHOUT the HTTP server)
-// ---------------------------------------------------------------------------
-
-const isMain = process.argv[1]?.endsWith('mcp-server.ts') === true || process.argv[1]?.endsWith('mcp-server.js') === true;
-
-/* v8 ignore start -- process entry point, only runs via `npx tsx src/mcp-server.ts` */
-if (isMain) {
-  const stdio = await import('@modelcontextprotocol/sdk/server/stdio.js');
-  const database = await import('./db/database.js');
-  const boardService = await import('./services/board.service.js');
-
-  // Empty env values fall back to the defaults, like unset ones.
-  const envDbPath = process.env['AGENTBOARD_DB'];
-  const envAgentName = process.env['AGENTBOARD_AGENT'];
-  const DB_PATH = envDbPath !== undefined && envDbPath !== '' ? envDbPath : 'agentboard.db';
-  const AGENT_NAME = envAgentName !== undefined && envAgentName !== '' ? envAgentName : 'mcp-agent';
-
-  const db = new database.AgentboardDB(DB_PATH);
-  const svc = new boardService.BoardService(db);
-  const aid = getOrCreateMcpAgent(svc, AGENT_NAME);
-
-  const mcp = new McpServer({ name: 'agentboard', version: '1.0.0' }, { instructions: MCP_INSTRUCTIONS });
-  registerMcpTools(mcp, svc, aid, AGENT_NAME);
-
-  const transport = new stdio.StdioServerTransport();
-  await mcp.connect(transport);
+// The former standalone start opened the database directly, without a key.
+/* v8 ignore start -- only runs when this file is started as a program */
+if (/mcp-server\.[jt]s$/.test(process.argv[1] ?? '')) {
+  console.error('This start was removed. Run the server and connect to /mcp with an agent key, see README "MCP Server".');
+  process.exit(1);
 }
 /* v8 ignore stop */

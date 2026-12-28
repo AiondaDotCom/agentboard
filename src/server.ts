@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,11 @@ import { createResolvers } from './graphql/resolvers.js';
 import { createAgentRoutes } from './api/routes/agents.js';
 import { createProjectRoutes } from './api/routes/projects.js';
 import { createTicketRoutes, createHumanTicketRoutes } from './api/routes/tickets.js';
+import { createAdminRoutes } from './api/routes/admin.js';
+import { createProjectTrashRoutes, createTicketTrashRoutes } from './api/routes/trash.js';
+import { LiveConnections } from './api/live-connections.js';
+import { readEnvironmentKeys } from './credentials.js';
+import { pubsub, EVENTS } from './graphql/pubsub.js';
 import { createAuditRoutes } from './api/routes/audit.js';
 import { createBatchRoutes } from './api/routes/batch.js';
 import { createSearchRoutes } from './api/routes/search.js';
@@ -32,9 +37,9 @@ import { createHtmlDraftRoutes } from './api/routes/html-drafts.js';
 import { createProcessDiagramRoutes } from './api/routes/process-diagrams.js';
 import { createRuntimeRoutes } from './api/routes/runtime.js';
 import { createAuditMiddleware } from './api/middleware/audit.js';
-import { createApiGateMiddleware, hasValidCredential, parseCookies } from './api/middleware/auth.js';
+import { createApiGateMiddleware, createPersonAuthMiddleware, hasValidCredential, mayOpenSocket, parseCookies } from './api/middleware/auth.js';
 import { securityHeaders } from './api/middleware/security-headers.js';
-import { loadServerConfig, localBaseUrl, describeBinding } from './config.js';
+import { databasePath, loadServerConfig, localBaseUrl, describeBinding } from './config.js';
 
 const SERVER_CONFIG = loadServerConfig();
 
@@ -56,22 +61,34 @@ function jsonRpcId(body: unknown): unknown {
 // ---------------------------------------------------------------------------
 // Database + Service layer
 // ---------------------------------------------------------------------------
-const envDbPath = process.env['DB_PATH'];
-const DB_PATH = isNonEmpty(envDbPath) ? envDbPath : 'agentboard.db';
-const db = new AgentboardDB(DB_PATH);
+// Checked before the database is opened: a short key must not change anything.
+const environmentKeys = readEnvironmentKeys();
+const db = new AgentboardDB(databasePath(), (['admin', 'runtime'] as const).filter((kind) => environmentKeys[kind] !== undefined), environmentKeys.admin);
 const service = new BoardService(db);
+service.applyEnvironmentKeys(environmentKeys);
+
+/** Repeats an unfinished wipe and says so once, because old keys or deleted content may still be on disk. */
+let wipeWarned = false;
+function wipeRemovedContent(): void {
+  const done = db.scrubIfPending();
+  if (!done && !wipeWarned) console.warn('Deleted content or old keys are still in the database file. Another program keeps it open. Close it, the server then removes them by itself.');
+  wipeWarned = !done;
+}
+wipeRemovedContent();
 
 // Clean up MCP sessions older than 30 days
 db.pruneOldMcpSessions(30);
 
-// Admin key: stored in SQLite (generated once, persisted forever).
-const envKey = process.env['ADMIN_API_KEY'];
-if (isNonEmpty(envKey)) {
-  db.setSetting('admin_api_key', envKey);
-}
-service.getOrCreateAdminKey();
-const envRuntimeKey = process.env['RUNTIME_API_KEY'];
-if (isNonEmpty(envRuntimeKey)) db.setSetting('runtime_api_key', envRuntimeKey);
+// Connections stay open after their check, so end them when a key or session
+// ends. The interval also notices changes by the command on the server.
+const liveConnections = new LiveConnections();
+void (async (): Promise<void> => {
+  for await (const event of pubsub.subscribe(EVENTS.CREDENTIALS_CHANGED)) {
+    void event;
+    liveConnections.closeInvalid();
+  }
+})();
+setInterval(() => { liveConnections.closeInvalid(); }, 5000).unref();
 
 // ---------------------------------------------------------------------------
 // Express
@@ -85,11 +102,9 @@ app.use(express.json({ limit: '12mb' }));
 // Auth routes (public – no session required)
 // ---------------------------------------------------------------------------
 app.post('/api/auth/login', (req, res): void => {
-  const key = (req.body as { key?: unknown } | null | undefined)?.key;
-  // Read on every login so a rotated key takes effect without a restart.
-  if (typeof key === 'string' && key === service.getOrCreateAdminKey()) {
-    const token = randomUUID();
-    db.createSession(token);
+  // Checked on every login, so a replaced key takes effect without a restart.
+  const token = service.signIn((req.body as { key?: unknown } | null | undefined)?.key);
+  if (token !== undefined) {
     res.setHeader('Set-Cookie', `agentboard_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${TEN_YEARS}`);
     res.json({ ok: true });
   } else {
@@ -100,7 +115,7 @@ app.post('/api/auth/login', (req, res): void => {
 app.post('/api/auth/logout', (req, res): void => {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies['agentboard_session'];
-  if (isNonEmpty(token)) db.deleteSession(token);
+  if (isNonEmpty(token)) service.signOut(token);
   res.setHeader('Set-Cookie', 'agentboard_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0');
   res.json({ ok: true });
 });
@@ -108,47 +123,37 @@ app.post('/api/auth/logout', (req, res): void => {
 app.get('/api/auth/status', (req, res): void => {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies['agentboard_session'];
-  res.json({ authenticated: isNonEmpty(token) && db.hasSession(token) });
+  res.json({ authenticated: isNonEmpty(token) && service.hasSession(token) });
 });
 
 // High-frequency telemetry is deliberately outside the audit middleware so
 // browser status polls do not grow the audit log every 15 seconds.
 app.use('/api/runtime', createRuntimeRoutes(service));
 
+// Bodies hold a new admin key, so these routes also stay out of the audit log
+// (the service records the change itself).
+app.use('/api/admin', createAdminRoutes(service));
+
 // Audit middleware – logs every API call (infrastructure, stays at HTTP layer)
 app.use('/api', createAuditMiddleware(db));
 
 // Nothing below is public: every /api call needs a browser session, an agent
 // key or the admin key (logged by the audit middleware above, also when 401).
-const credentials = {
-  hasSession: (token: string): boolean => db.hasSession(token),
-  getAgentByApiKey: (key: string): { id: string } | undefined => service.getAgentByApiKey(key),
-  getOrCreateAdminKey: (): string => service.getOrCreateAdminKey(),
-};
-app.use('/api', createApiGateMiddleware(credentials));
+app.use('/api', createApiGateMiddleware(service));
 
 // REST routes – all go through the service layer
 app.use('/api/agents', createAgentRoutes(service));
 app.use('/api/projects', createProjectRoutes(service));
-app.use('/api/projects/:id', createHtmlDraftRoutes(service, cookie => { const token = parseCookies(cookie)['agentboard_session']; return token !== undefined && token !== '' && db.hasSession(token); }));
-app.use('/api/projects/:id', createProcessDiagramRoutes(service, cookie => { const token = parseCookies(cookie)['agentboard_session']; return token !== undefined && token !== '' && db.hasSession(token); }));
+app.use('/api/projects/:id', createHtmlDraftRoutes(service, cookie => { const token = parseCookies(cookie)['agentboard_session']; return token !== undefined && token !== '' && service.hasSession(token); }));
+app.use('/api/projects/:id', createProcessDiagramRoutes(service, cookie => { const token = parseCookies(cookie)['agentboard_session']; return token !== undefined && token !== '' && service.hasSession(token); }));
 app.use('/api/projects/:id', createTicketRoutes(service));
 app.use('/api/projects/:id', createHumanTicketRoutes(service));
-app.use('/api/audit', createAuditRoutes(service));
+app.use('/api/projects/:id', createTicketTrashRoutes(service));
+app.use('/api/trash', createProjectTrashRoutes(service));
+// Holds the content of deleted tickets too, so it is for people only
+app.use('/api/audit', createPersonAuthMiddleware(service), createAuditRoutes(service));
 app.use('/api/batch', createBatchRoutes(service));
 app.use('/api/search', createSearchRoutes(service));
-
-// Agent keys route (session-protected – only for authenticated admin UI)
-app.get('/api/agents/keys', (req, res): void => {
-  const cookies = parseCookies(req.headers.cookie);
-  const token = cookies['agentboard_session'];
-  if (!isNonEmpty(token) || !db.hasSession(token)) {
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-  const agentsWithKeys = service.getAllAgentsWithKeys();
-  res.json(agentsWithKeys);
-});
 
 // Activity log route
 app.get('/api/projects/:id/activity', (req, res): void => {
@@ -192,6 +197,7 @@ setInterval(() => {
     evicted++;
   }
   db.pruneOldMcpSessions(30);
+  wipeRemovedContent();
   if (evicted > 0) console.info(`[MCP] Evicted ${evicted} idle session(s), ${mcpSessions.size} active`);
 }, 60 * 1000).unref();
 
@@ -425,7 +431,10 @@ app.get('/mcp', async (req, res) => {
     return;
   }
   session.openStreams++;
+  const apiKey = req.headers['x-api-key'] as string;
+  const forget = liveConnections.add(() => service.getAgentByApiKey(apiKey) !== undefined, () => { res.end(); });
   res.on('close', () => {
+    forget();
     session.openStreams--;
     session.lastUsedAt = Date.now();
   });
@@ -465,7 +474,7 @@ app.use((req, res, next): void => {
 
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies['agentboard_session'];
-  if (isNonEmpty(token) && db.hasSession(token)) { next(); return; }
+  if (isNonEmpty(token) && service.hasSession(token)) { next(); return; }
 
   // Non-HTML requests (JS, CSS, images) from unauthenticated clients → 401
   const accept = req.headers.accept ?? '';
@@ -522,9 +531,14 @@ const wsServer = new WebSocketServer({
   server: httpServer,
   path: '/graphql',
   // The upgrade bypasses Express, so the WebSocket needs its own check.
-  verifyClient: (info: { req: { headers: Record<string, string | string[] | undefined> } }): boolean =>
-    hasValidCredential(credentials, info.req.headers as Parameters<typeof hasValidCredential>[1]),
+  verifyClient: (info: { req: IncomingMessage }): boolean => mayOpenSocket(service, info.req.headers),
 } as ConstructorParameters<typeof WebSocketServer>[0]);
+
+wsServer.on('connection', (socket, req) => {
+  // 4403 tells the client that signing in again is needed, not a retry.
+  const forget = liveConnections.add(() => hasValidCredential(service, req.headers), () => { socket.close(4403, 'Forbidden'); });
+  socket.on('close', forget);
+});
 
 const serverCleanup = useServer({ schema }, wsServer as unknown as Parameters<typeof useServer>[1]);
 
@@ -553,6 +567,9 @@ async function start(): Promise<void> {
 
   const base = localBaseUrl(SERVER_CONFIG);
   const wsBase = base.replace(/^http/, 'ws');
+  const keyHint = service.hasKey('admin')
+    ? 'set, only its hash is stored'
+    : 'none yet, create one: npm run keys -- reset admin';
   httpServer.listen(SERVER_CONFIG.port, SERVER_CONFIG.host, () => {
     console.info(`
 ╔═══════════════════════════════════════════════════════════╗
@@ -564,7 +581,7 @@ async function start(): Promise<void> {
 ║  WebSocket: ${wsBase}/graphql
 ║  MCP:       ${base}/mcp
 ╠═══════════════════════════════════════════════════════════╣
-║  Admin key: stored in the database, see README "Admin key"
+║  Admin key: ${keyHint}
 ╚═══════════════════════════════════════════════════════════╝
     `);
   });

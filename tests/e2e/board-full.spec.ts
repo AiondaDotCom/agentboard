@@ -1,21 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
-import Database from 'better-sqlite3';
-import path from 'path';
+import { ADMIN_KEY } from './admin-key.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function getAdminKey(): string {
-  const dbPath = path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db');
-  const db = new Database(dbPath, { readonly: true });
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as
-    | { value: string }
-    | undefined;
-  db.close();
-  if (!row) throw new Error('Admin key not found in DB');
-  return row.value;
-}
 
 async function apiCreateAgent(
   baseURL: string,
@@ -119,7 +107,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
   let consoleErrors: string[] = [];
 
   test.beforeAll(() => {
-    adminKey = getAdminKey();
+    adminKey = ADMIN_KEY;
   });
 
   test.beforeEach(async ({ page, baseURL }) => {
@@ -828,12 +816,10 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     const count = await rows.count();
     expect(count).toBeGreaterThan(0);
 
-    // Each row has a name and an API key
+    // Each row has a name and its actions, but never a key
     await expect(rows.first().locator('.agent-row-name')).toBeVisible();
-    await expect(rows.first().locator('.agent-row-key')).toBeVisible();
-
-    // Copy button present
-    await expect(rows.first().locator('.btn-copy')).toBeVisible();
+    await expect(rows.first().locator('[data-action="replace-key"]')).toBeVisible();
+    await expect(agentsModal).not.toContainText(agent.apiKey);
 
     // Close modal
     await page.click('#agents-modal .modal-close');

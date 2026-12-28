@@ -6,7 +6,7 @@
 // This is the ONLY layer that touches the database directly.
 // ---------------------------------------------------------------------------
 
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
 import { HtmlDraftService, type ScreenshotInput } from './html-drafts.js';
 import { ProcessDiagramService } from './process-diagrams.js';
 import type { AgentboardDB } from '../db/database.js';
@@ -24,6 +24,8 @@ import type {
   Activity,
   ActivityAction,
   AuditEntry,
+  DeletedProject,
+  DeletedTicket,
   TicketRevision,
   Column,
   ColumnDef,
@@ -38,6 +40,8 @@ import type {
 } from '../types.js';
 import { NotFoundError, ValidationError, DuplicateError, ConflictError } from './errors.js';
 import { isNonEmpty } from '../strings.js';
+import { KEY_VARIABLES, MIN_KEY_LENGTH, generateKey, hashSecret, type EnvironmentKeys, type ManagedKey } from '../credentials.js';
+import { REMOVED, redactActivity, redactAudit, redactBoardEvent, type PurgeSubject } from './purge.js';
 
 const MAX_COLUMNS = 20;
 
@@ -67,11 +71,11 @@ export class BoardService {
   readonly processDiagrams: ProcessDiagramService;
   constructor(private db: AgentboardDB) {
     this.htmlDrafts = new HtmlDraftService(db, (projectId, ticketId, actorId, detail) => {
-      this.audit(actorId, 'HTML_DRAFT', `/projects/${projectId}/tickets/${ticketId}`, detail);
+      this.audit(actorId, 'HTML_DRAFT', `/projects/${projectId}/tickets/${ticketId}`, detail, ticketId);
       this.boardEvent('ticket_updated', actorId, this.requireTicket(projectId, ticketId), undefined, detail);
     });
     this.processDiagrams = new ProcessDiagramService(db, (projectId, ticketId, actorId, detail) => {
-      this.audit(actorId, 'PROCESS_DIAGRAM', `/projects/${projectId}/tickets/${ticketId}`, detail);
+      this.audit(actorId, 'PROCESS_DIAGRAM', `/projects/${projectId}/tickets/${ticketId}`, detail, ticketId);
       this.boardEvent('ticket_updated', actorId, this.requireTicket(projectId, ticketId), undefined, detail);
     });
   }
@@ -96,8 +100,8 @@ export class BoardService {
   // Logs WHO did WHAT on WHICH resource, at the business level.
   // -------------------------------------------------------------------------
 
-  private audit(agentId: string | null, action: string, resource: string, details?: string): void {
-    const entry = this.db.logAudit(agentId, action, resource, 200, details ?? '');
+  private audit(agentId: string | null, action: string, resource: string, details?: string, ticketId?: string): void {
+    const entry = this.db.logAudit(agentId, action, resource, 200, details ?? '', ticketId ?? null);
     pubsub.publish(EVENTS.AUDIT_ADDED, {
       auditAdded: {
         id: entry.id,
@@ -115,18 +119,123 @@ export class BoardService {
   // Settings / Admin key
   // -------------------------------------------------------------------------
 
-  getOrCreateAdminKey(): string {
-    return this.db.getOrCreateAdminKey();
+  /**
+   * Takes over keys from the environment. They win over stored ones, and a
+   * changed admin key ends every browser session, like the reset command.
+   */
+  applyEnvironmentKeys(keys: EnvironmentKeys): void {
+    for (const kind of ['admin', 'runtime'] as const) {
+      const key = keys[kind];
+      if (key === undefined) {
+        this.db.deleteSetting(`${kind}_key_from_environment`);
+        continue;
+      }
+      const previous = this.db.getSetting(`${kind}_key_hash`);
+      if (previous !== hashSecret(key)) this.storeKey(kind, key);
+      if (kind === 'admin') this.db.deleteSetting('admin_key_next_hash');
+      this.db.setSetting(`${kind}_key_from_environment`, '1');
+    }
   }
 
-  rotateAdminKey(): string {
-    const newKey = `admin-${uuidv4()}`;
-    this.db.setSetting('admin_api_key', newKey);
-    return newKey;
+  hasKey(kind: ManagedKey): boolean {
+    return this.db.getSetting(`${kind}_key_hash`) !== undefined;
   }
 
-  getOrCreateRuntimeApiKey(): string {
-    return this.db.getOrCreateRuntimeApiKey();
+  /**
+   * Checks an admin key. The first use of an announced new key makes it the
+   * only valid one, so a lost answer never locks anyone out.
+   */
+  isAdminKey(key: string): boolean {
+    const hash = hashSecret(key);
+    if (hash === this.db.getSetting('admin_key_hash')) return true;
+    if (hash !== this.db.getSetting('admin_key_next_hash')) return false;
+    this.db.transaction(() => {
+      this.db.setSetting('admin_key_hash', hash);
+      this.db.deleteSetting('admin_key_next_hash');
+    });
+    this.audit(null, 'REPLACE', 'admin key');
+    return true;
+  }
+
+  isRuntimeKey(key: string): boolean {
+    return hashSecret(key) === this.db.getSetting('runtime_key_hash');
+  }
+
+  // -------------------------------------------------------------------------
+  // Browser sessions
+  // -------------------------------------------------------------------------
+
+  /** Returns a new session token for a valid admin key. */
+  signIn(adminKey: unknown): string | undefined {
+    if (typeof adminKey !== 'string' || !this.isAdminKey(adminKey)) return undefined;
+    const token = randomUUID();
+    this.db.createSession(token);
+    return token;
+  }
+
+  hasSession(token: string): boolean {
+    return this.db.hasSession(token);
+  }
+
+  signOut(token: string): void {
+    this.db.deleteSession(token);
+    this.credentialsChanged();
+  }
+
+  /** Announces a new admin key. The current one works until the new one is used. */
+  announceAdminKey(newKey: unknown): void {
+    const key = this.validateNewAdminKey(newKey);
+    this.db.setSetting('admin_key_next_hash', hashSecret(key));
+    this.audit(null, 'ANNOUNCE', 'new admin key');
+  }
+
+  /** Replaces the admin key at once and signs every browser out. */
+  replaceAdminKeyNow(newKey: unknown): void {
+    this.storeKey('admin', this.validateNewAdminKey(newKey));
+    this.audit(null, 'REPLACE', 'admin key', 'all browser sessions ended');
+    this.credentialsChanged();
+  }
+
+  /** Creates a key and returns it once. Used by the command on the server. */
+  resetKey(kind: ManagedKey): string {
+    this.requireKeyNotFromEnvironment(kind);
+    const key = generateKey(kind);
+    this.storeKey(kind, key);
+    this.audit(null, 'REPLACE', `${kind} key`, 'by command on the server');
+    return key;
+  }
+
+  private storeKey(kind: ManagedKey, key: string): void {
+    this.db.transaction(() => {
+      this.db.setSetting(`${kind}_key_hash`, hashSecret(key));
+      if (kind === 'admin') {
+        this.db.deleteSetting('admin_key_next_hash');
+        this.db.deleteAllSessions();
+      }
+    });
+  }
+
+  private validateNewAdminKey(value: unknown): string {
+    this.requireKeyNotFromEnvironment('admin');
+    // Printable ASCII only: anything else cannot be sent in a header.
+    if (typeof value !== 'string' || value.length < MIN_KEY_LENGTH || value.length > 200 || !/^[\x21-\x7e]+$/.test(value)) {
+      throw new ValidationError(`The new admin key must have ${String(MIN_KEY_LENGTH)} to 200 characters without spaces`);
+    }
+    if (hashSecret(value) === this.db.getSetting('admin_key_hash')) {
+      throw new ValidationError('The new admin key must differ from the current one');
+    }
+    return value;
+  }
+
+  private requireKeyNotFromEnvironment(kind: ManagedKey): void {
+    if (this.db.getSetting(`${kind}_key_from_environment`) === undefined) return;
+    const name = KEY_VARIABLES[kind];
+    throw new ConflictError(`This key is set by ${name}. Change ${name} and restart the server.`);
+  }
+
+  /** Tells the server to close open connections whose credentials ended. */
+  private credentialsChanged(): void {
+    pubsub.publish(EVENTS.CREDENTIALS_CHANGED, {});
   }
 
   reportRuntime(input: Partial<Omit<RuntimeReport, 'reportedAt'>> | null | undefined): RuntimeStatus {
@@ -199,27 +308,31 @@ export class BoardService {
     }
     try {
       const agent = this.db.createAgent(name.trim());
-      pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: agent });
+      this.publishAgent(agent.id);
       this.boardEvent('agent_created', actorId ?? null, undefined, undefined, agent.name);
       this.audit(actorId ?? null, 'CREATE', `agent '${agent.name}'`);
       return agent;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '';
       if (message.includes('UNIQUE')) {
-        throw new DuplicateError(`Agent name "${name}" is already taken`);
+        throw new DuplicateError(this.db.isNameOfRemovedAgent(name.trim())
+          ? `Agent "${name.trim()}" was removed earlier. Reactivate it instead`
+          : `Agent name "${name}" is already taken`);
       }
       throw err;
     }
   }
 
-  getAllAgents(actorId?: string | null): AgentPublic[] {
-    const agents = this.db.getAllAgents();
-    if (isNonEmpty(actorId)) this.audit(actorId, 'LIST', 'agents', `${agents.length} agents`);
-    return agents;
+  /** All agents, removed ones included, so that authors keep their name. */
+  getAllAgents(): AgentPublic[] {
+    return this.db.getAllAgents();
   }
 
-  getAllAgentsWithKeys(): Agent[] {
-    return this.db.getAllAgentsWithKeys();
+  /** Agents that can be assigned, as seen by other agents. */
+  getActiveAgents(actorId?: string | null): AgentPublic[] {
+    const agents = this.db.getAllAgents().filter((agent) => agent.deactivatedAt === null);
+    if (isNonEmpty(actorId)) this.audit(actorId, 'LIST', 'agents', `${agents.length} agents`);
+    return agents;
   }
 
   getAgentById(id: string): AgentPublic {
@@ -228,16 +341,57 @@ export class BoardService {
     return agent;
   }
 
-  getAgentByApiKey(apiKey: string): Agent | undefined {
+  getAgentByApiKey(apiKey: string): AgentPublic | undefined {
     return this.db.getAgentByApiKey(apiKey);
   }
 
-  deleteAgent(id: string): void {
-    const agent = this.db.getAgentById(id);
-    if (!agent) throw new NotFoundError('Agent not found');
-    this.db.deleteAgent(id);
+  /**
+   * Removes an agent: its key and connections stop working and its tickets
+   * become free. Name, comments and authorship stay.
+   */
+  deactivateAgent(id: string): void {
+    const agent = this.getAgentById(id);
+    if (agent.deactivatedAt !== null) return;
+    this.db.transaction(() => {
+      this.db.deactivateAgent(id);
+      for (const ticket of this.db.getAssignedTickets(id)) this.releaseTicket(ticket);
+    });
+    this.credentialsChanged();
     this.boardEvent('agent_deleted', null, undefined, undefined, agent.name);
-    pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: agent });
+    this.audit(null, 'DEACTIVATE', `agent '${agent.name}'`);
+    this.publishAgent(id);
+  }
+
+  /** Lets a removed agent back in, with a new key and the same id. */
+  reactivateAgent(id: string): Agent {
+    const existing = this.getAgentById(id);
+    if (existing.deactivatedAt === null) throw new ConflictError(`Agent "${existing.name}" is active`);
+    const agent = this.db.issueAgentKey(id);
+    this.boardEvent('agent_created', null, undefined, undefined, agent.name);
+    this.audit(null, 'REACTIVATE', `agent '${agent.name}'`);
+    this.publishAgent(id);
+    return agent;
+  }
+
+  /** Issues a new key for a lost or leaked one. The old key stops at once. */
+  replaceAgentKey(id: string): Agent {
+    const existing = this.getAgentById(id);
+    if (existing.deactivatedAt !== null) throw new ConflictError(`Agent "${existing.name}" was removed. Reactivate it instead`);
+    const agent = this.db.issueAgentKey(id);
+    this.credentialsChanged();
+    this.audit(null, 'REPLACE', `key of agent '${agent.name}'`);
+    return agent;
+  }
+
+  private publishAgent(id: string): void {
+    pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: this.getAgentById(id) });
+  }
+
+  /** Takes the assignee off a ticket, as a logged change. */
+  private releaseTicket(ticket: Ticket): void {
+    const released = this.db.assignTicket(ticket.projectId, ticket.id, null, null) as Ticket;
+    this.logAndPublishActivity(null, ticket.projectId, ticket.id, 'ticket_unassigned', 'Unassigned ticket');
+    pubsub.publish(EVENTS.TICKET_UPDATED, { ticketUpdated: released, projectId: ticket.projectId });
   }
 
   // -------------------------------------------------------------------------
@@ -335,10 +489,134 @@ export class BoardService {
   deleteProject(id: string, actorId?: string | null): void {
     const project = this.db.getProject(id);
     if (!project) throw new NotFoundError('Project not found');
-    this.db.deleteProject(id);
+    this.db.deleteProject(id, actorId ?? null);
+    this.db.logActivity(actorId ?? null, null, 'project_deleted', 'Deleted project', id);
     pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: project });
     this.boardEvent('project_deleted', actorId ?? null, undefined, project);
     this.audit(actorId ?? null, 'DELETE', `project '${project.name}'`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Trash: view, restore, delete for good. People only, never agents.
+  // -------------------------------------------------------------------------
+
+  getDeletedProjects(): DeletedProject[] {
+    return this.db.getDeletedProjects();
+  }
+
+  restoreProject(id: string): Project {
+    if (!this.db.getDeletedProject(id)) throw new NotFoundError('Deleted project not found');
+    this.db.transaction(() => {
+      this.db.restoreProject(id);
+      for (const ticket of this.db.getVoidAssignments(id)) this.releaseTicket(ticket);
+      this.db.logActivity(null, null, 'project_restored', 'Restored project', id);
+    });
+    const project = this.requireProject(id);
+    pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: project });
+    this.boardEvent('project_restored', null, undefined, project);
+    this.audit(null, 'RESTORE', `project '${project.name}'`);
+    return project;
+  }
+
+  /** Returns false while old copies still wait to be wiped from the database file. */
+  purgeProject(id: string, deletionId: unknown): boolean {
+    const project = this.db.getDeletedProject(id);
+    if (!project) throw new NotFoundError('Only deleted projects can be removed for good');
+    this.requireSameDeletion(project.deletionId, deletionId);
+    const tickets = this.db.getTicketsForPurge(id);
+    const names = this.db.getAllBoardEvents().filter((event) => event.projectId === id).map((event) => event.projectName);
+    this.db.transaction(() => {
+      this.redactLogs({
+        ticketIds: new Set(tickets.map((ticket) => ticket.id)),
+        titles: new Set(tickets.flatMap((ticket) => this.titlesOf(ticket))),
+        projectId: id,
+        projectNames: new Set([project.name, ...names].filter((name) => name !== '')),
+      });
+      this.db.purgeProject(project);
+    });
+    this.audit(null, 'PURGE', `project ${id}`);
+    return this.db.scrubIfPending();
+  }
+
+  getDeletedTickets(projectId: string): DeletedTicket[] {
+    this.requireProject(projectId);
+    return this.db.getDeletedTickets(projectId);
+  }
+
+  /** A deleted ticket with everything that would come back with it. */
+  getDeletedTicket(projectId: string, ticketId: string): {
+    ticket: DeletedTicket; comments: Comment[]; revisions: TicketRevision[]; drafts: string[]; processDiagrams: string[];
+  } {
+    const ticket = this.requireDeletedTicket(projectId, ticketId);
+    return {
+      ticket,
+      comments: this.db.getCommentsByTicket(ticket.id),
+      revisions: this.db.getRevisionsByTicket(ticket.id),
+      drafts: [...new Set(this.db.listHtmlDrafts(ticket.id).map((draft) => draft.title))],
+      processDiagrams: [...new Set(this.db.listProcessDiagrams(ticket.id).map((diagram) => diagram.title))],
+    };
+  }
+
+  /** Brings a ticket back into the first column, without its old assignee. */
+  restoreTicket(projectId: string, ticketId: string): Ticket {
+    const deleted = this.requireDeletedTicket(projectId, ticketId);
+    const { first } = columnBounds(this.requireProject(projectId));
+    const ticket = this.db.transaction(() => {
+      this.db.restoreTicket(deleted);
+      if (isNonEmpty(deleted.assigneeId)) this.db.assignTicket(projectId, deleted.id, null, null);
+      return this.db.moveTicket(projectId, deleted.id, first, null) as Ticket;
+    });
+    this.logAndPublishActivity(null, projectId, ticket.id, 'ticket_restored', `Restored ticket "${ticket.title}"`);
+    pubsub.publish(EVENTS.TICKET_CREATED, { ticketCreated: ticket, projectId });
+    this.boardEvent('ticket_restored', null, ticket);
+    this.audit(null, 'RESTORE', `ticket '${ticket.title}'`, undefined, ticket.id);
+    return ticket;
+  }
+
+  /** Returns false while old copies still wait to be wiped from the database file. */
+  purgeTicket(projectId: string, ticketId: string, deletionId: unknown): boolean {
+    const ticket = this.requireDeletedTicket(projectId, ticketId);
+    this.requireSameDeletion(ticket.deletionId, deletionId);
+    this.db.transaction(() => {
+      this.redactLogs({ ticketIds: new Set([ticket.id]), titles: new Set(this.titlesOf(ticket)), projectNames: new Set() });
+      this.db.purgeTicket(ticket);
+    });
+    this.audit(null, 'PURGE', `ticket ${ticket.id}`, undefined, ticket.id);
+    return this.db.scrubIfPending();
+  }
+
+  /** Every title a ticket ever had. */
+  private titlesOf(ticket: Ticket): string[] {
+    const renamed = this.db.getRevisionsByTicket(ticket.id).filter((revision) => revision.field === 'title');
+    return [ticket.title, ...renamed.flatMap((revision) => [revision.oldValue, revision.newValue])].filter((title) => title !== '');
+  }
+
+  /** Overwrites copies of the content in the logs; who, what and when stays. */
+  private redactLogs(subject: PurgeSubject): void {
+    for (const entry of this.db.getAuditRowsForPurge()) {
+      const redacted = redactAudit(entry, subject);
+      if (redacted !== null) this.db.overwriteAuditEntry(entry.id, redacted.path, redacted.requestBody);
+    }
+    for (const entry of this.db.getActivitiesForPurge()) {
+      if (redactActivity(entry, subject)) this.db.overwriteActivity(entry.id, REMOVED);
+    }
+    for (const event of this.db.getAllBoardEvents()) {
+      const redacted = redactBoardEvent(event, subject);
+      if (redacted !== null) this.db.overwriteBoardEvent(redacted);
+    }
+  }
+
+  private requireDeletedTicket(projectId: string, ticketId: string): DeletedTicket {
+    this.requireProject(projectId);
+    const ticket = this.db.getDeletedTicket(projectId, ticketId);
+    if (!ticket) throw new NotFoundError('Deleted ticket not found');
+    return ticket;
+  }
+
+  /** The request must mean this deletion, not an earlier one that was undone. */
+  private requireSameDeletion(current: string, requested: unknown): void {
+    if (requested === current) return;
+    throw new ConflictError('It was restored and deleted again in the meantime. Check it once more before deleting it for good');
   }
 
   // -------------------------------------------------------------------------
@@ -416,7 +694,7 @@ export class BoardService {
     });
 
     this.boardEvent('ticket_created', agentId ?? null, ticket);
-    this.audit(agentId ?? null, 'CREATE', `ticket '${ticket.title}'`, `in project ${projectId}`);
+    this.audit(agentId ?? null, 'CREATE', `ticket '${ticket.title}'`, `in project ${projectId}`, ticket.id);
     if (agentId !== undefined && agentId !== null) this.notifyTicketAccess(projectId, ticket.id, agentId, 'create');
     return ticket;
   }
@@ -426,7 +704,7 @@ export class BoardService {
     if (!ticket) throw new NotFoundError('Ticket not found');
     if (isNonEmpty(viewerAgentId)) {
       this.notifyTicketAccess(projectId, ticket.id, viewerAgentId, 'read');
-      this.audit(viewerAgentId, 'READ', `ticket '${ticket.title}'`, `in project ${projectId}`);
+      this.audit(viewerAgentId, 'READ', `ticket '${ticket.title}'`, `in project ${projectId}`, ticket.id);
       this.logAndPublishActivity(viewerAgentId, projectId, ticket.id, 'ticket_read', `Read ticket "${ticket.title}"`);
     }
     return ticket;
@@ -570,7 +848,7 @@ export class BoardService {
     });
 
     this.boardEvent(ticket.column !== resolved.column ? 'ticket_moved' : 'ticket_updated', actorId ?? null, ticket);
-    this.audit(actorId ?? null, 'UPDATE', `ticket '${ticket.title}'`, JSON.stringify(cleanUpdates));
+    this.audit(actorId ?? null, 'UPDATE', `ticket '${ticket.title}'`, JSON.stringify(cleanUpdates), ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'update');
     return ticket;
   }
@@ -600,7 +878,7 @@ export class BoardService {
     });
 
     this.boardEvent('ticket_moved', actorId ?? null, ticket);
-    this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `→ ${column}`);
+    this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `→ ${column}`, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'move');
     return ticket;
   }
@@ -683,21 +961,34 @@ export class BoardService {
     });
 
     this.boardEvent('ticket_transferred', actorId ?? null, ticket, target, source.name);
-    this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `project '${source.name}' → '${target.name}' (${targetColumn})`);
+    this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `project '${source.name}' → '${target.name}' (${targetColumn})`, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(target.id, ticket.id, actorId, 'move');
     return ticket;
   }
 
-  deleteTicket(projectId: string, ticketId: string, actorId?: string | null): void {
+  deleteTicket(projectId: string, ticketId: string, actorId: string | null = null): void {
     const ticket = this.requireTicket(projectId, ticketId);
-    if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'delete');
-    this.db.deleteTicket(projectId, ticket.id);
+    if (actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'delete');
+    const freed: (Ticket | undefined)[] = [];
+    this.db.transaction(() => {
+      // Dependencies in both directions end here; the revisions keep them.
+      const dependents = this.db.getDependentTickets(ticket.id);
+      for (const dependent of dependents) {
+        const dependsOn = dependent.dependsOn.filter((id) => id !== ticket.id);
+        freed.push(this.db.updateTicket(projectId, dependent.id, { dependsOn }, actorId));
+      }
+      if (ticket.dependsOn.length > 0) this.db.updateTicket(projectId, ticket.id, { dependsOn: [] }, actorId);
+      this.db.deleteTicket(ticket.id, actorId);
+    });
+    // Only after the change is stored for good
+    for (const ticketUpdated of freed) pubsub.publish(EVENTS.TICKET_UPDATED, { ticketUpdated, projectId });
+    this.logAndPublishActivity(actorId, projectId, ticket.id, 'ticket_deleted', `Deleted ticket "${ticket.title}"`);
     pubsub.publish(EVENTS.TICKET_DELETED, {
       ticketDeleted: ticket,
       projectId,
     });
-    this.boardEvent('ticket_deleted', actorId ?? null, ticket);
-    this.audit(actorId ?? null, 'DELETE', `ticket '${ticket.title}'`);
+    this.boardEvent('ticket_deleted', actorId, ticket);
+    this.audit(actorId, 'DELETE', `ticket '${ticket.title}'`, undefined, ticket.id);
   }
 
   assignTicket(
@@ -711,6 +1002,7 @@ export class BoardService {
     // Validate assignee exists
     const assignee = this.db.getAgentById(assigneeId);
     if (!assignee) throw new NotFoundError('Agent not found');
+    if (assignee.deactivatedAt !== null) throw new ConflictError(`Agent "${assignee.name}" was removed and cannot take tickets`);
 
     // Group claim rule: assigning any ticket of a group claims the whole group.
     // A group counts as claimed while any of its tickets (outside "done") has
@@ -739,7 +1031,7 @@ export class BoardService {
     });
 
     this.boardEvent('ticket_assigned', actorId ?? null, ticket, undefined, assignee.name);
-    this.audit(actorId ?? null, 'ASSIGN', `ticket '${ticket.title}'`, `→ ${assignee.name}`);
+    this.audit(actorId ?? null, 'ASSIGN', `ticket '${ticket.title}'`, `→ ${assignee.name}`, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'assign');
     return ticket;
   }
@@ -765,7 +1057,7 @@ export class BoardService {
     });
 
     this.boardEvent('ticket_unassigned', actorId ?? null, ticket);
-    this.audit(actorId ?? null, 'UNASSIGN', `ticket '${ticket.title}'`);
+    this.audit(actorId ?? null, 'UNASSIGN', `ticket '${ticket.title}'`, undefined, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'unassign');
     return ticket;
   }
@@ -848,7 +1140,7 @@ export class BoardService {
     });
 
     this.boardEvent('comment_added', agentId, resolved);
-    this.audit(agentId, 'COMMENT', `ticket '${resolved.id}'`, body.trim());
+    this.audit(agentId, 'COMMENT', `ticket '${resolved.id}'`, body.trim(), resolved.id);
     this.notifyTicketAccess(projectId, resolved.id, agentId, 'comment');
     return comment;
   }
@@ -857,7 +1149,7 @@ export class BoardService {
     const resolved = this.requireTicket(projectId, ticketId);
     if (isNonEmpty(viewerAgentId)) {
       this.notifyTicketAccess(projectId, resolved.id, viewerAgentId, 'read');
-      this.audit(viewerAgentId, 'READ', `comments on ticket '${resolved.id}'`);
+      this.audit(viewerAgentId, 'READ', `comments on ticket '${resolved.id}'`, undefined, resolved.id);
       this.logAndPublishActivity(viewerAgentId, projectId, resolved.id, 'comments_read', 'Read comments');
     }
     return this.db.getCommentsByTicket(resolved.id);
@@ -871,7 +1163,7 @@ export class BoardService {
     const resolved = this.requireTicket(projectId, ticketId);
     if (isNonEmpty(viewerAgentId)) {
       this.notifyTicketAccess(projectId, resolved.id, viewerAgentId, 'read');
-      this.audit(viewerAgentId, 'READ', `history of ticket '${resolved.id}'`);
+      this.audit(viewerAgentId, 'READ', `history of ticket '${resolved.id}'`, undefined, resolved.id);
       this.logAndPublishActivity(viewerAgentId, projectId, resolved.id, 'history_read', 'Read ticket history');
     }
     return this.db.getRevisionsByTicket(resolved.id);
@@ -1037,7 +1329,7 @@ export class BoardService {
       case 'get_ticket_history':
         return this.getRevisionsByTicket(str('project_id'), str('ticket_id'), actorId);
       case 'list_agents':
-        return this.getAllAgents(actorId);
+        return this.getActiveAgents(actorId);
       case 'save_html_draft':
         if (actorId === null || actorId === '') throw new ValidationError('Agent identity required');
         return this.htmlDrafts.save(str('project_id'), str('ticket_id'), str('title'), str('html'), actorId, optStr('draft_id'), args['expected_version'] as number | undefined);
