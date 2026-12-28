@@ -962,9 +962,9 @@ select:focus {
   padding: 6px 0;
   border-bottom: 1px solid var(--border);
   display: grid;
-  grid-template-columns: 80px 50px 1fr 100px;
+  grid-template-columns: 80px 160px minmax(0, 1fr) 100px;
   gap: 12px;
-  align-items: center;
+  align-items: baseline;
   font-family: 'SF Mono', 'Cascadia Code', monospace;
 }
 
@@ -986,9 +986,9 @@ select:focus {
 .audit-method.MOVE { color: var(--purple); }
 .audit-method.COMMENT { color: var(--orange); }
 
-.audit-agent { color: var(--accent); font-weight: 600; font-size: 11px; }
+.audit-agent { min-width: 0; color: var(--accent); font-weight: 600; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .audit-status { color: var(--text-dim); }
-.audit-path { color: var(--text); word-break: break-all; font-size: 11px; opacity: 0.8; max-height: 9em; overflow-y: auto; }
+.audit-path { color: var(--text); overflow-wrap: anywhere; font-size: 11px; opacity: 0.8; max-height: 9em; overflow-y: auto; }
 .audit-time { color: var(--text-dim); text-align: right; font-size: 11px; opacity: 0.6; }
 
 .audit-item-new {
@@ -2358,9 +2358,8 @@ body:has(.modal-overlay:not(.hidden)) { overflow: hidden; }
   .activity-list { padding: 6px 12px; }
   .activity-item { align-items: flex-start; }
   .audit-list { padding: 0 12px 10px; }
-  .audit-item { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 10px; }
+  .audit-item { grid-template-columns: 60px minmax(0, 1fr) auto; gap: 6px 10px; }
   .audit-path { grid-column: 1 / -1; grid-row: 2; }
-  .audit-agent { overflow-wrap: anywhere; }
   .audit-time { grid-column: 3; grid-row: 1; }
 }
 

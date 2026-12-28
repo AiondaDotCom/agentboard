@@ -969,6 +969,9 @@ function createAuditItem(e) {
       <span class="audit-path">${escapeHtml(e.path)}${details}</span>
       <span class="audit-time">${formatTime(e.timestamp)}</span>
     `;
+    // A long name is cut off with an ellipsis, the tooltip has it in full
+    const name = item.querySelector('.audit-agent');
+    name.title = name.textContent;
   } else {
     item.innerHTML = `
       <span class="audit-method ${e.method}">${e.method}</span>
