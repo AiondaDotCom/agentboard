@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import { generateKeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import type { Chain } from '../src/chain.js';
@@ -92,6 +93,41 @@ describe('two programs with the same copy', () => {
   });
 });
 
+it('a copy another program has made longer is read again, also if the server has nothing new', async () => {
+  const project = await owner.open(id);
+  await (await at(owner.store).open(id)).createTicket({ title: 'Of the other program' });
+  upTo(1);
+  await expect(project.sync()).rejects.toThrow(TamperError);
+  expect(titles(project)).toEqual(['Of the other program']);
+  server.tamper = undefined;
+  await project.sync();
+});
+
+it('a project key that was wrapped again is saved before the entry that names it', async () => {
+  const project = await owner.open(id);
+  await project.createTicket({ title: 'One' });
+  const store = copyOf(owner.store, 'second');
+  const second = await at(store).open(id);
+  let arrives: (stored: StoredEntry) => void = () => undefined;
+  vi.spyOn((second as unknown as { api: { follow: (...given: never[]) => unknown } }).api, 'follow').mockImplementation((_: string, given: typeof arrives) => { arrives = given; return (): void => undefined; });
+  second.follow((error) => { throw error; });
+  const members = project.state.members;
+  await project.setMembers([...members, { agentId: 'agent-new', name: 'New', keys: generateKeyPair().publicKeys }]);
+  expect(project.state.epoch).toBe(1);
+  arrives(storedIn(owner.store, id).at(-1) as StoredEntry);
+  await (second as unknown as { queue: Promise<void> }).queue;
+  expect(second.state.members).toHaveLength(members.length + 1);
+  const offline = read(store);
+  expect(titles(offline)).toEqual(['One']);
+  expect(offline.unopened()).toEqual([]);
+  // The server keeps it back: nothing is installed
+  const third = copyOf(store, 'third');
+  await project.setMembers(members);
+  answers((answer) => ({ ...answer, keys: [] }) as never);
+  await expect(at(third).open(id)).rejects.toThrow(/holds back a project key/);
+  expect(titles(read(third))).toEqual(['One']);
+});
+
 describe('an interruption', () => {
   it('between two files leaves a copy that can be read without the server', () => {
     const [keys, entries] = [`projects/${id}.keys.json`, storedIn(owner.store, id)];
@@ -139,8 +175,11 @@ describe('an interruption', () => {
     // A person has compared it with the owner
     past.confirm(headAt([first], 1));
     expect(() => { past.checkNamed(chainOf(first, { ...closing(2), prev: entryHash(first) })); }).not.toThrow();
-    past.settleNamed();
-    expect(() => { past.checkNamed(chainOf(first)); }).not.toThrow();
+    const checked = past.checkNamed(chainOf(first, { ...closing(2), prev: entryHash(first) }));
+    // Another program hears of something at the same time
+    past.named({ seq: 7, hash: 'a'.repeat(64) });
+    past.settleNamed(checked);
+    expect(() => { past.checkNamed(chainOf(first)); }).toThrow(/named entry 7/);
   });
 });
 
@@ -160,6 +199,30 @@ describe('an entry the server has only named', () => {
     expect(new Past(id, owner.api, store, owner.identity).isNamed).toBe(false);
   });
 
+  it('stays known also if all of it was one answer that could not be saved', async () => {
+    const project = await owner.open(id);
+    await project.createTicket({ title: 'One' });
+    await project.createTicket({ title: 'Two' });
+    const store = server.store('new');
+    answers((answer) => ({ ...answer, entries: answer.entries.map((each) => (each.entry.seq < 3 ? each : { ...each, blocks: each.blocks.map(() => null) })) }));
+    await expect(at(store).open(id)).rejects.toThrow(/content is missing/);
+    upTo(2);
+    await expect(at(store).open(id)).rejects.toThrow(/named entry 3/);
+    server.tamper = undefined;
+    expect(titles(await at(store).open(id))).toEqual(['One', 'Two']);
+  });
+
+  it('is no alarm if it belongs to another history the owner has not decided for', async () => {
+    const backup = server.backup();
+    await (await owner.open(id)).createTicket({ title: 'Mine' });
+    const mine = copyOf(owner.store, 'second');
+    server.replace(backup);
+    const other = at(server.store('elsewhere'));
+    await (await other.open(id)).createTicket({ title: 'Other' });
+    await expect(at(mine).open(id)).rejects.toThrow(TamperError);
+    expect(new Past(id, owner.api, mine, owner.identity).isNamed).toBe(false);
+  });
+
   it('is not replaced by a later one of another history', async () => {
     const project = await owner.open(id);
     await project.createTicket({ title: 'One' });
@@ -176,6 +239,12 @@ it('a server that ends in the middle of what it has named is not believed', asyn
   await (await owner.open(id)).createTicket({ title: 'One' });
   answers((answer, after) => ({ ...answer, entries: after === 0 ? answer.entries.slice(0, 1) : [] }));
   await expect(serverEntries(owner.api, id)).rejects.toThrow(/holds back entries/);
+  // The next page names less than the one before
+  const [start] = (await owner.open(id)).entries as [Entry];
+  answers((answer, after) => (after === 0 ? { ...answer, entries: answer.entries.slice(0, 1) } : { ...answer, entries: [], head: headAt([start], 1) }));
+  await expect(serverEntries(owner.api, id)).rejects.toThrow(/holds back entries/);
+  server.tamper = (req, answer): unknown => (!req.path.endsWith('/chain') ? answer : Number(req.query['after']) === 0 ? { ...answer, entries: answer.entries.slice(0, 1) } : { ...answer, entries: [], head: headAt([start], 1) });
+  await expect((await owner.open(id)).past.serverChain()).rejects.toThrow(/holds back entries/);
   answers((answer) => ({ ...answer, head: { ...answer.head, hash: 'a'.repeat(64) } }));
   await expect(serverEntries(owner.api, id)).rejects.toThrow(/holds back entries/);
   server.tamper = (req, answer): unknown => (req.path.endsWith('/chain') ? { ...answer, entries: Number(req.query['after']) === 0 ? answer.entries.slice(0, 1) : [] } : answer);
@@ -221,6 +290,70 @@ describe('removing for good', () => {
     await expect(at(store).open(id)).rejects.toThrow(/removes more of entry 2/);
     expect(blocksLeft(store, id, blocks)).toEqual(blocks);
     expect(titles(read(store))).toEqual(['Kept', 'Secret', 'Only here']);
+  });
+
+  it('is no alarm any more once the owner has written the board down', async () => {
+    const project = await owner.open(id);
+    // So many that their head needs more than the first block
+    await project.together(async (staged) => { for (let n = 0; n < 150; n++) await staged.createTicket({ title: `Ticket ${String(n)}` }); });
+    const ticket = await project.createTicket({ title: 'Secret' });
+    await project.deleteTicket(ticket);
+    const [early, late] = [copyOf(owner.store, 'early'), copyOf(owner.store, 'late')];
+    const content = new Set(contentOf(project, () => true));
+    const blocks = project.entries[1]?.blocks.slice(1, 2).map((block) => block.id) as string[];
+    expect(blocks.filter((block) => content.has(block))).toEqual([]);
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.purge', objectId: ticket, refers: project.state.head } }], admin: { remove: { blocks, rejected: [] } } });
+    await expect(at(early).open(id)).rejects.toThrow(/removes more of entry 2/);
+    owner = at(server.store('new computer'));
+    server.db.restores.open(id);
+    const { head } = (await new Restore(owner).view()).projects[0] as { head: ReviewedHead };
+    await new Restore(owner).close(id, { head, acceptLost: true });
+    for (const store of [early, late]) {
+      expect((await at(store).open(id)).state.closing?.number).toBe(1);
+      expect(read(store).state).toEqual((await owner.open(id)).state);
+    }
+  });
+
+  it('never takes more than content of an entry that comes back in the same answer', async () => {
+    const project = await owner.open(id);
+    const [kept, ticket] = [await project.createTicket({ title: 'Kept', description: 'x'.repeat(10_000) }), await project.createTicket({ title: 'Secret' })];
+    await project.deleteTicket(ticket);
+    const store = copyOf(owner.store, 'damaged');
+    const whole = new Map(storedIn(owner.store, id).map((stored) => [entryHash(stored.entry), stored]));
+    const damaged = store.entries(id)[1] as Entry;
+    store.removeBlocks(id, [damaged], () => true);
+    await overreach(project, ticket, kept);
+    answers((answer) => ({ ...answer, entries: answer.entries.map((stored) => whole.get(entryHash(stored.entry)) ?? stored) }));
+    await expect(at(store).open(id)).rejects.toThrow(/removes more of entry 2/);
+  });
+
+  it('never takes more than content of what was put aside', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'Secret' });
+    const backup = server.backup();
+    const store = copyOf(owner.store, 'second');
+    const mine = await at(store).open(id);
+    const kept = await mine.createTicket({ title: 'Only here', description: 'x'.repeat(10_000) });
+    const entry = mine.entries.at(-1) as Entry;
+    const content = contentOf(mine, ({ objectId }) => objectId === kept);
+    const [head] = entry.blocks.map((block) => block.id).filter((block, index) => index > 0 && !content.includes(block)) as [string];
+    owner = await server.restore(backup, owner);
+    const { head: reviewed } = (await new Restore(owner).view()).projects[0] as { head: ReviewedHead };
+    const closed = await new Restore(owner).close(id, { head: reviewed });
+    await (await at(store).open(id)).past.deliver();
+    expect(new Past(id, owner.api, store, owner.identity).aside().map(entryHash)).toEqual([entryHash(entry)]);
+    await closed.deleteTicket(ticket);
+    await submit(owner, closed, { changes: [{ head: { kind: 'ticket.purge', objectId: ticket, refers: closed.state.head } }], admin: { remove: { blocks: [head], rejected: [] } } });
+    await expect(at(store).open(id)).rejects.toThrow(/removes more of entry 3/);
+    expect(blocksLeft(store, id, [head], [entry])).toEqual([head]);
+    // Together with a later decision of the owner it is no alarm, and takes nothing either
+    server.db.restores.open(id);
+    const { head: last } = (await new Restore(owner).view()).projects[0] as { head: ReviewedHead };
+    await new Restore(owner).close(id, { head: last });
+    for (const each of [await at(store).open(id), read(store)]) {
+      expect(each.state.closing?.number).toBe(2);
+      expect(blocksLeft(store, id, [head], [entry])).toEqual([head]);
+    }
   });
 
   it('leaves alone what another history says about the project or about other tickets', async () => {

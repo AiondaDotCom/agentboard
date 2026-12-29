@@ -140,6 +140,8 @@ interface Loaded {
   /** Of these, what was only given up in another history because its project key was missing there. Texts that are still here go into the new board, files are lost. */
   readonly givenUp: ReadonlySet<string>;
   readonly withheld: boolean;
+  /** Every entry by its hash, with everything the server or this computer has of it. */
+  readonly known: ReadonlyMap<string, StoredEntry>;
   readonly chain: Chain;
   readonly steps: readonly Step[];
   readonly state: BoardState;
@@ -440,7 +442,7 @@ export class Restore {
     const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
     const name = state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
     return {
-      missing, gone, givenUp, withheld, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
+      missing, gone, givenUp, withheld, known, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
       nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
     };
   }
@@ -507,6 +509,8 @@ export class Restore {
       return;
     }
     const loaded = await this.load(found);
+    // The server compares as well, but it may only get the head the owner has seen
+    if (loaded.chain.head.hash !== found.head.hash) throw new BoardRuleError('changed', CHANGED);
     const { histories, withheld } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
     const isRefused = (each: History): boolean => !this.disputed(each.chain.entries).every((entry) => confirmed.includes(entryHash(entry)));
@@ -514,7 +518,7 @@ export class Restore {
     const history = histories.find(({ tip }) => tip === hash);
     if (history === undefined && start?.hash !== hash) throw new BoardRuleError('changed', 'This history is not there any more. Look at the project again');
     if (history !== undefined && isRefused(history)) throw new BoardRuleError('invalid', DISPUTED);
-    await this.api.call('PUT', route`/restore/projects/${id}/choice`, { hash, set, head: loaded.chain.head.hash });
+    await this.api.call('PUT', route`/restore/projects/${id}/choice`, { hash, set, head: found.head.hash });
   }
 
   /**
@@ -539,7 +543,7 @@ export class Restore {
     const found = status.projects.find((project) => project.id === id);
     if (found === undefined) throw new BoardRuleError('not_found', 'Project not found');
     const loaded = await this.load(found);
-    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits } = loaded;
+    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits, known } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
     const isFormer = chain.isOutdated;
     if (isFormer && !confirmOwner) throw new BoardRuleError('forbidden', OUTDATED);
@@ -580,11 +584,11 @@ export class Restore {
       const named = new Set([...missing.blocks.map((block) => block.id), ...gone]);
       if (!state.purged && !isGone && project.unexplained.some((block) => !named.has(block))) throw new BoardRuleError('invalid', CONTENT_WITHHELD);
       // The change to the new keys comes first and names the lost ones already
-      if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs);
+      if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs, known);
       // Nothing but this change may have come in between
       const last = project.entries.at(-1) as Entry;
       if (isFormer && !(last.admin?.owner === true && last.prev === head.hash)) throw new BoardRuleError('changed', CHANGED);
-      await project.close({ number, set: status.set, missing: missing.blocks.map((block) => block.id), dropped, lostEpochs: isFormer ? [] : epochs, members, purge }, isFormer ? project.state.head : head);
+      await project.close({ number, set: status.set, missing: missing.blocks.map((block) => block.id), dropped, lostEpochs: isFormer ? [] : epochs, members, purge }, isFormer ? project.state.head : head, known);
     }, true);
     return this.workspace.open(id);
   }

@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,7 +19,7 @@ import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { saveDraft } from '../src/attachments.js';
 import type { Identity } from '../src/store.js';
 import { forged } from './forge.js';
-import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
+import { blocksLeft, contentOf, loseBlocks, snapshot, storedIn } from './losing.js';
 import { ADMIN_KEY, codeOf, TestServer, titles } from './server.js';
 
 // Several computers with real keys, next to all other tests
@@ -931,4 +931,41 @@ it('Projektschlüssel im anderen Verlauf aufgegeben: removes what nobody can rea
   await expect(restore.close(id, { head: both.head as ReviewedHead })).rejects.toThrow(/Content is missing/);
   const closed = await restore.close(id, { head: both.head as ReviewedHead, acceptLost: true });
   expect([...closed.state.tickets.values()].map(({ texts }) => texts['title'])).toEqual(['First epoch', 'Second epoch']);
+});
+
+it('Inhalt, den ein anderer Verlauf entfernt hat, fehlt beim letzten Lesen: the board is written down as the owner has seen it', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const ticket = await project.createTicket({ title: 'First epoch' });
+  const own = project.state.members;
+  await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+  await project.setMembers(own);
+  // Only the backup is going to have this
+  const later = forged(laptop.workspace, project, { changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title: 'Second epoch', column: 'backlog' } }] });
+  const texts = new Set(contentOf(project, ({ objectId }) => objectId === ticket));
+  const back = await newKeys(laptop);
+  const { store } = back.workspace;
+  const [backup, putBack] = [server.backup(), snapshot(store)];
+  const whole = store.read(`projects/${id}.keys.json`) as { epoch: number }[];
+  (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM sealed_keys WHERE epoch = 1').run();
+  store.write(`projects/${id}.keys.json`, whole.filter(({ epoch }) => epoch !== 1));
+  const first = new Restore(back.workspace);
+  await first.close(id, { head: (await first.view()).projects.find((each) => each.id === id)?.head as ReviewedHead, confirmOwner: true, acceptLost: true });
+  const other = storedIn(store, id);
+
+  // The backup and this computer have the key and the content. The server knows the other history as well
+  server.replaceAndRun(backup);
+  putBack();
+  const { workspace } = await enter('laptop', back.factors);
+  for (const entries of [[later], other]) await workspace.api.call('POST', `/restore/projects/${id}/entries`, { entries });
+  const restore = new Restore(workspace);
+  const both = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+  expect(both.histories).toHaveLength(2);
+  let reads = 0;
+  server.tamper = (req, answer): unknown => (req.method !== 'GET' || !req.path.endsWith('/entries') || req.query['after'] !== '0' || ++reads === 1 ? answer
+    : { ...answer, entries: answer.entries.map((stored: StoredEntry) => ({ ...stored, blocks: stored.blocks.map((data, index) => (texts.has(stored.entry.blocks[index]?.id as string) ? null : data)) })) });
+  const closed = await restore.close(id, { head: both.head as ReviewedHead, confirmOwner: true, acceptLost: true });
+  expect(reads).toBeGreaterThan(1);
+  expect([...closed.state.tickets.values()].map((each) => each.texts['title'])).toEqual(['First epoch', 'Second epoch']);
 });

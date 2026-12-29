@@ -235,6 +235,15 @@ it('Bild an einem übernommenen Entwurf: is brought over as well, and one withou
   const rescue = new Rescue(again(owner));
   expect((await rescue.view(id)).tickets).toMatchObject([{ title: 'Readable', drafts: [{ screenshots: 1 }], missing: [] }]);
   const all = await rescue.changes(id);
+  const reading = await (rescue as unknown as { read: (project: string) => Promise<object> }).read(id);
+  const reader = vi.spyOn(rescue as unknown as { read: () => Promise<object> }, 'read');
+  // Parts of a takeover are in any order
+  reader.mockResolvedValue({ ...reading, changes: all.map((each) => (each.change.kind === 'draft.save' ? { ...each, seq: each.seq + 10 } : each)) });
+  expect((await rescue.view(id)).tickets).toMatchObject([{ drafts: [{ screenshots: 1 }], missing: [] }]);
+  // Its own version is gone, and a later one is not what it shows
+  reader.mockResolvedValue({ ...reading, changes: all.map((each) => (each.change.kind === 'draft.save' ? { ...each, seq: each.seq + 10, values: {} } : each)) });
+  expect((await rescue.view(id)).tickets).toMatchObject([{ drafts: [{ screenshots: 0 }], missing: [expect.stringMatching(/^screenshot /)] }]);
+  reader.mockRestore();
   vi.spyOn(rescue as unknown as { read: () => Promise<object> }, 'read').mockResolvedValue({
     ...await (rescue as unknown as { read: (project: string) => Promise<object> }).read(id), changes: all.filter(({ change }) => change.kind !== 'draft.save'),
   });

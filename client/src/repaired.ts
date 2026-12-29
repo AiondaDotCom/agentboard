@@ -64,7 +64,8 @@ export function recovering(removed: ReadonlySet<string> = new Set()): typeof app
     const [isLacking, isWithoutHead] = [isIncomplete, isHeadless];
     const { content } = opened;
     const isLost = (blocks: readonly string[]): boolean => !blocks.some((id) => removed.has(id));
-    isHeadless ||= content === 'gone' && isLost(opened.entry.blocks.map(({ id }) => id));
+    // A ticket deleted for good takes its content from the entry. The head only goes with an entry that never counted
+    isHeadless ||= content === 'gone' && isLost(opened.entry.blocks.slice(0, 1).map(({ id }) => id));
     isIncomplete ||= isHeadless || (content !== 'gone' && 'changes' in content && content.changes.some((change) => change.content === null && isLost(change.blocks)));
     // Up to the border nothing is refused: what does not fit is only left out
     if (!isLacking || access.purged || (!next.refused.has(seq) && seq > access.border)) return next;

@@ -104,12 +104,18 @@ export function checkTips(all: readonly Entry[], main: Chain): (entries: readonl
 export async function serverEntries(api: Api, id: string): Promise<{ entries: StoredEntry[]; keys: WrappedKey[] }> {
   const entries: StoredEntry[] = [];
   const keys: WrappedKey[] = [];
+  const heads: ChainHead[] = [];
   for (;;) {
     const { entries: given, keys: more, head } = await api.call<{ entries: unknown[]; keys: WrappedKey[]; head: ChainHead }>('GET', route`/projects/${id}/entries?after=${entries.length}`);
     keys.push(...more);
     entries.push(...given.map(parseStored));
+    heads.push(head);
     const last = entries.at(-1);
-    if (entries.length === head.seq && (last === undefined ? '' : entryHash(last.entry)) === head.hash) return { entries, keys };
+    if (entries.length === head.seq && (last === undefined ? '' : entryHash(last.entry)) === head.hash) {
+      // Every page counts: a later one must not name less
+      if (heads.every(({ seq, hash }) => seq === 0 || (seq <= entries.length && entryHash((entries[seq - 1] as StoredEntry).entry) === hash))) return { entries, keys };
+      throw new TamperError(HOLDS_BACK);
+    }
     if (given.length === 0 || entries.length >= head.seq) throw new TamperError(HOLDS_BACK);
   }
 }
@@ -152,7 +158,7 @@ export class Past {
   private name(kind: 'known' | 'keys' | 'aside'): string { return projectPath(this.id, `${kind}.json`); }
   private get known(): Known { return (this.store.read(this.name('known')) ?? {}) as Known; }
   /** Undefined removes. */
-  private note(change: (known: Known) => { readonly [K in keyof Known]: Known[K] | undefined }): void { this.store.update(this.id, this.name('known'), (known) => ({ ...known as Known | undefined, ...change((known ?? {}) as Known) })); }
+  private note(change: (known: Known) => { readonly [K in keyof Known]: Known[K] | undefined }, isDurable = true): void { this.store.update(this.id, this.name('known'), (known) => ({ ...known as Known | undefined, ...change((known ?? {}) as Known) }), isDurable); }
 
   keys(): WrappedKey[] { return (this.store.read(this.name('keys')) ?? []) as WrappedKey[]; }
   /** Their blocks are where those of all entries are. */
@@ -216,18 +222,19 @@ export class Past {
 
   get isNamed(): boolean { return (this.known.named ?? []).length > 0; }
 
-  /** Loading ended before this entry arrived. */
+  /** Said before the entry is here, whatever happens then. Without waiting for the disk: only if the whole computer stops, it can be forgotten. */
   named(head: ChainHead): void {
     const isIn = ({ named = [] }: Known): boolean => named.some(({ seq, hash }) => seq === head.seq && hash === head.hash);
-    if (!isIn(this.known)) this.note((known) => ({ named: isIn(known) ? known.named : [...known.named ?? [], { seq: head.seq, hash: head.hash }] }));
+    if (!isIn(this.known)) this.note((known) => ({ named: isIn(known) ? known.named : [...known.named ?? [], { seq: head.seq, hash: head.hash }] }), false);
   }
 
   /** The person has read number and hash from the display of the owner. */
   confirm(head: ChainHead): void { this.note(() => ({ confirmed: head })); }
 
-  /** Throws if a history does not have what the server has named before. */
-  checkNamed({ states, entries }: Pick<Chain, 'states' | 'entries'>): void {
-    const { named = [], awaited, confirmed } = this.known;
+  /** Throws if a history does not have what the server has named before. Returns what was looked for, see `settleNamed`. */
+  checkNamed({ states, entries }: Pick<Chain, 'states' | 'entries'>): Known {
+    const { known } = this;
+    const { named = [], awaited, confirmed } = known;
     const closings = entries.filter(({ admin }) => admin?.close !== undefined);
     const last = closings.at(-1);
     const isHere = ({ seq, hash }: ChainHead): boolean => states[seq - 1]?.head.hash === hash;
@@ -240,12 +247,18 @@ export class Past {
     if (missing !== undefined && !(last !== undefined && confirmed?.seq === last.seq - 1 && confirmed.hash === last.prev)) {
       throw new TamperError(`it named entry ${String(missing.seq)} of project ${this.id} before and does not have it any more. If the owner has restored a backup, a person runs "agentboard-client confirm-restore ${this.id}" in a terminal and compares the accepted entry with the owner`);
     }
+    return known;
   }
 
-  /** Everything `checkNamed` has looked for is in the copy now. */
-  settleNamed(): void {
-    const { named, awaited, confirmed } = this.known;
-    if (named !== undefined || awaited !== undefined || confirmed !== undefined) this.note(() => ({ named: undefined, awaited: undefined, confirmed: undefined }));
+  /** Everything `checkNamed` has looked for is in the copy now. What another program has added since stays. */
+  settleNamed(checked: Known): void {
+    const { named = [], awaited, confirmed } = checked;
+    if (named.length === 0 && awaited === undefined && confirmed === undefined) return;
+    const left = <T extends ChainHead>(head: T | undefined, done: ChainHead | undefined): T | undefined => (head?.hash === done?.hash ? undefined : head);
+    this.note((known) => {
+      const others = (known.named ?? []).filter(({ hash }) => !named.some((head) => head.hash === hash));
+      return { named: others.length === 0 ? undefined : others, awaited: left(known.awaited, awaited), confirmed: left(known.confirmed, confirmed) };
+    }, false);
   }
 
   /** This copy is about to give up its own history for the one of the server. If that never arrives, it still knows why. */
@@ -259,12 +272,16 @@ export class Past {
   /** The signed entries of the server, without their blocks. For this, check access is enough. */
   async serverChain(): Promise<Chain> {
     let chain = Chain.start(this.id, this.identity);
+    const heads: ChainHead[] = [];
     for (;;) {
       const { entries, head } = await this.api.call<{ entries: unknown[]; head: ChainHead }>('GET', route`/restore/projects/${this.id}/chain?after=${chain.head.seq}`);
       chain = chain.with(entries.map(parseEntry));
+      heads.push(head);
       if (chain.head.seq === head.seq && chain.head.hash === head.hash) break;
       if (entries.length === 0 || chain.head.seq >= head.seq) throw new TamperError(HOLDS_BACK);
     }
+    // Not remembered: until the owner has decided, this history can still be given up
+    if (heads.some(({ seq, hash }) => seq > 0 && chain.states[seq - 1]?.head.hash !== hash)) throw new TamperError(HOLDS_BACK);
     // Entries of a former key count only up to the transition to the current one
     if (chain.isOutdated) throw new TamperError('it shows a history that still belongs to earlier keys of the owner');
     return chain;
