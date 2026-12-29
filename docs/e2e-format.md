@@ -193,7 +193,7 @@ Each entry: `{format, projectId, seq, prev, epoch, time, operationId, author, bl
 | `owner` | `true`: new owner keys, see [Change of the owner](#change-of-the-owner) |
 | `close` | `{number, set, dropped, lost}`, see [Restoring a backup](#restoring-a-backup) |
 | `lostEpochs` | epochs whose project key is gone everywhere, only with `owner` or `close` |
-| `rules` | the number of the board rules from the next entry on |
+| `rules` | the number of the board rules from the next entry on. A client that knows fewer writes nothing any more from this entry on |
 
 Each is an entry of its own. Together may appear: `card` and `access` with `takeover: start` in the first entry; `owner` with `card`, `access`, `lostEpochs` and `remove`; `close` with `access`, `lostEpochs`, `remove` and `project: purge`. Blocks are only allowed with the first entry, `remove`, `close`, and with `owner` if it has `lostEpochs`.
 
@@ -256,7 +256,7 @@ Each created object has the encrypted text `origin`, a JSON object. It is a stat
 
 A ticket that was changed before also has the encrypted text `history`, a JSON array with the oldest change first: `{author, time, field, before, after}`. `author` is a name, or null for a person. Agents and columns appear by name, taken over tickets by their new id. Like `origin` it is a statement of the owner that nobody else signed, and only allowed in a takeover. Clients mark each of these changes as taken over.
 
-`origin` exists exactly in what a takeover brought; it can have up to 128 KiB. A client shows it outside of the content, so that typed text cannot look like it.
+`origin` exists exactly in what a takeover brought; that of a draft, screenshot or diagram can have up to 128 KiB. A client shows it outside of the content, so that typed text cannot look like it.
 
 New ids are the first 16 bytes of `HMAC-SHA-256(seed, "<ticket|comment|column|draft|screenshot|diagram>:<old id>")`, written as UUID version 4. Column ids are `c` and the first 24 hex digits. `seed` is 32 random bytes in hex. A repeated run therefore finds what it has written, and the server cannot connect old and new ids.
 

@@ -160,12 +160,14 @@ export function stateChanges({ projectId, columns, texts, usedIds, tickets }: Bo
   ];
 }
 
-const has = (value: unknown, fields: Readonly<Record<string, 'string' | 'number' | 'text' | 'object' | 'list'>>): boolean => {
-  if (typeof value !== 'object' || value === null) return false;
+/** Exactly these fields, as everywhere else in an entry. */
+const has = (value: unknown, fields: Readonly<Record<string, 'string' | 'number' | 'text' | 'object' | 'list' | 'any'>>): boolean => {
+  if (typeof value !== 'object' || value === null || !Object.keys(value).every((field) => Object.hasOwn(fields, field))) return false;
   return Object.entries(fields).every(([field, type]) => {
     const each = (value as Record<string, unknown>)[field];
     if (type === 'text') return each === null || typeof each === 'string';
     if (type === 'list') return Array.isArray(each);
+    if (type === 'any') return each !== undefined;
     return type === 'object' ? typeof each === 'object' && each !== null : typeof each === type;
   });
 };
@@ -173,7 +175,8 @@ const every = (value: unknown, check: (item: unknown) => boolean): boolean => (v
 const isText = (value: unknown): boolean => value === null || typeof value === 'string';
 const isTexts = (value: unknown): boolean => every(Object.values(value as object), isText);
 const isFile = (value: unknown): boolean => has(value, { seq: 'number', epoch: 'number', length: 'number', blocks: 'list' }) && every((value as { blocks: unknown }).blocks, isBlockId);
-const isVersion = (value: unknown): boolean => has(value, { seq: 'number', hash: 'string', author: 'string', time: 'number', texts: 'object' }) && isTexts((value as { texts: unknown }).texts);
+const VERSION = { seq: 'number', hash: 'string', author: 'string', time: 'number', texts: 'object' } as const;
+const isVersion = (value: unknown, more: Parameters<typeof has>[1] = {}): boolean => has(value, { ...VERSION, ...more }) && isTexts((value as { texts: unknown }).texts);
 const isMarkOrNull = (value: unknown): boolean => value === null || has(value, { seq: 'number', hash: 'string', author: 'string', time: 'number' });
 
 const isDecided = ({ approvedAt, review }: { readonly approvedAt: unknown; readonly review: unknown }): boolean =>
@@ -181,20 +184,20 @@ const isDecided = ({ approvedAt, review }: { readonly approvedAt: unknown; reado
 
 /** Complete enough that no client stumbles over it. The owner answers for what it says. */
 function isTicketState(value: unknown): value is Omit<BoardTicket, 'id' | 'incomplete'> {
-  if (!has(value, { author: 'string', createdAt: 'number', updatedAt: 'number', column: 'string', priority: 'string', workType: 'text', group: 'text', assignee: 'text', dependsOn: 'list', texts: 'object', comments: 'list', drafts: 'list', diagrams: 'list', revisions: 'list' })) return false;
+  if (!has(value, { author: 'string', createdAt: 'number', updatedAt: 'number', column: 'string', priority: 'string', workType: 'text', group: 'text', assignee: 'text', dependsOn: 'list', texts: 'object', comments: 'list', drafts: 'list', diagrams: 'list', revisions: 'list', deleted: 'any' })) return false;
   const { texts, comments, drafts, diagrams, revisions, deleted } = value as BoardTicket;
-  const isDraftVersion = (version: unknown): boolean => isVersion(version) && has(version, { file: 'object', screenshots: 'list' }) && isDecided(version as DraftVersion) && isFile((version as { file: unknown }).file)
+  const isDraftVersion = (version: unknown): boolean => isVersion(version, { file: 'object', screenshots: 'list', approvedAt: 'any', review: 'any' }) && isDecided(version as DraftVersion) && isFile((version as { file: unknown }).file)
     && every((version as { screenshots: unknown }).screenshots, (shot) => has(shot, { id: 'string', author: 'string', time: 'number', info: 'text', origin: 'text', file: 'object' }) && isFile((shot as { file: unknown }).file));
-  const isItem = (check: (version: unknown) => boolean) => (item: unknown): boolean => has(item, { id: 'string', versions: 'list' }) && (item as { versions: unknown[] }).versions.length > 0 && every((item as { versions: unknown }).versions, check);
+  const isItem = (check: (version: unknown) => boolean, more: Parameters<typeof has>[1] = {}) => (item: unknown): boolean => has(item, { id: 'string', versions: 'list', ...more }) && (item as { versions: unknown[] }).versions.length > 0 && every((item as { versions: unknown }).versions, check);
   return isTexts(texts) && every(comments, (comment) => has(comment, { id: 'string', author: 'string', time: 'number', body: 'text', origin: 'text' }))
-    && every(drafts, isItem(isDraftVersion)) && every(diagrams, (item) => isItem(isVersion)(item) && isMarkOrNull((item as { deleted: unknown }).deleted))
-    && every(revisions, (each) => has(each, { seq: 'number', time: 'number', author: 'string', field: 'string' })) && isMarkOrNull(deleted);
+    && every(drafts, isItem(isDraftVersion)) && every(diagrams, (item) => isItem((version) => isVersion(version), { deleted: 'any' })(item) && isMarkOrNull((item as { deleted: unknown }).deleted))
+    && every(revisions, (each) => has(each, { seq: 'number', time: 'number', author: 'string', field: 'string', before: 'any', after: 'any' })) && isMarkOrNull(deleted);
 }
 
 function applyState(before: BoardState, changes: readonly Change[], mark: Mark): BoardState {
   const [project, ...tickets] = changes;
   const { columns, texts, usedIds } = { ...project?.content };
-  rule(project?.kind === PROJECT_STATE && project.objectId === before.projectId && Array.isArray(usedIds) && usedIds.every((id) => typeof id === 'string'), 'invalid', 'The state of the board is incomplete');
+  rule(project?.kind === PROJECT_STATE && project.objectId === before.projectId && has(project.content, { columns: 'list', texts: 'object', usedIds: 'list' }) && Array.isArray(usedIds) && usedIds.every((id) => typeof id === 'string'), 'invalid', 'The state of the board is incomplete');
   const draft: Draft = { ...before, columns: [], texts: {}, tickets: new Map(), usedIds: new Set([before.projectId]), pending: [], refused: refusedIn(before), gaps: new Set(), since: mark.seq, stuck: null };
   // The same rules as for any project
   applyChange({ draft, change: { kind: 'project.update', objectId: before.projectId, content: { columns, ...(texts as object) } }, mark, isTakenOver: true }, true);
@@ -223,6 +226,7 @@ function applyState(before: BoardState, changes: readonly Change[], mark: Mark):
 
 // ---- Entries ----
 
+const NEWER = 'This project uses newer rules. Update agentboard-client';
 const NOTED = 'The owner noted that this entry does not count';
 /** What is still known about the entries before a written down board, the same for old and new copies. */
 const refusedIn = ({ rejected }: AccessState): Map<number, string> => new Map([...rejected].map((seq) => [seq, NOTED]));
@@ -240,7 +244,10 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   if (access.purged) return { ...emptyBoard(state.projectId, state.owner), ...access };
   if (state.stuck !== null && !isBoardWritten(entry)) return before;
   // Rules this version does not know could mean anything. Members and deletions still count
-  if (state.rules > RULES) return { ...before, stuck: 'This project uses newer rules. Update agentboard-client' };
+  if (state.rules > RULES) {
+    if (isOwn && entry.blocks.length > 0) throw new BoardRuleError('invalid', NEWER);
+    return { ...before, stuck: NEWER };
+  }
   const isOwner = access.authors.get(entry.author)?.agentId === null;
   const isSettled = seq <= access.border;
   const isRunning = state.takeover?.status === 'running' || (seq === 1 && access.takeover !== null);
@@ -259,6 +266,8 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
     // Whatever goes wrong here goes wrong for everyone, and one member must not stop the others
     next = { ...before, refused: new Map([...before.refused, [seq, (error as Error).message]]), ...(isBoardWritten(entry) ? { stuck: `The state of the board in entry ${String(seq)} cannot be used. The owner has to write it down again. ${(error as Error).message}` } : {}) };
   }
+  // From here on nobody with this version may write, before anything else follows
+  if (access.rules > RULES) next = { ...next, stuck: NEWER };
   const { removed = [], members = [] } = admin.access ?? {};
   // A computer of the owner cannot have tickets, also if it was an agent before
   const gone = new Set([...removed, ...members.filter(({ computer }) => computer === true).map(({ agentId }) => agentId)]);

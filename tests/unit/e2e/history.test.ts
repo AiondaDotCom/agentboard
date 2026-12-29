@@ -310,6 +310,8 @@ describe('the board as the owner writes it down', () => {
       withTicket({ diagrams: [{ id: 'x', versions: [{}] }] }), withTicket({ revisions: [1] }), withTicket({ deleted: { seq: 1, hash: 'x', time: 1, author: 'x' } }),
       withTicket({ priority: 'urgent' }), withTicket({ workType: 'x' }), withTicket({ group: ' ' }), withTicket({ texts: { title: '' } }), withTicket({ texts: { title: 'x', note: 'x' } }), withTicket({ dependsOn: [1] }),
       withTicket({ drafts: [{ ...draft, versions: [{ ...version, approvedAt: 'x' }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, review: 1 }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, blocks: ['x'] } }] }] }),
+      // Whatever nobody knows could mean something to another version
+      [{ ...project, content: { ...project.content, more: 1 } }, first], withTicket({ more: 1 }), withTicket({ comments: [{ ...content.comments[0], more: 1 }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, more: 1 } }] }] }),
       // An id that is somewhere inside belongs to that, for good
       withTicket({ comments: [...content.comments, ...content.comments] }), withTicket({ comments: [{ ...content.comments[0], id: 'X' }] }),
     ];
@@ -378,9 +380,13 @@ describe('newer rules', () => {
   it('stop the board, but not deletions and members', () => {
     const world = new World(owner).start(MEMBERS);
     world.write(hermes, { changes: [ticket(T1)] });
+    const before = world.board;
     world.write(owner, { admin: { rules: 2 } });
-    expect(world.board.stuck).toBeNull();
-    world.write(hermes, { changes: [ticket(T2)] });
+    // At once, or something would be written that does not count
+    expect(world.board.stuck).toMatch(/Update agentboard-client/);
+    const own = world.write(hermes, { changes: [ticket(T2)] });
+    const opened = openEntry(world.stored.at(-1) as StoredEntry, world.keys.get(own.epoch));
+    expect(() => applyEntry({ ...before, rules: 2 }, world.access, opened, true)).toThrow(/Update agentboard-client/);
     world.write(owner, { admin: { project: { step: 'delete' } } });
     expect(world.board).toMatchObject({ stuck: expect.stringMatching(/Update agentboard-client/) as string, deleted: { seq: 5 } });
     expect(world.board.tickets.size).toBe(1);
