@@ -219,6 +219,13 @@ function ticketFrom(id: string, changes: readonly Read[], load: (file: FileRef |
       return false;
     }
   };
+  // Everything in a takeover has a place, and nothing else could be written until its end
+  const taken = Math.max(0, ...changes.filter(({ values: { order } }) => order !== undefined).map(({ seq }) => seq));
+  /** A screenshot in a takeover names only the draft, and can come before it. It shows the one version the takeover has brought. */
+  const broughtOf = (draftId: string): Read | undefined => {
+    const saves = changes.filter(({ change }) => change.kind === 'draft.save' && change.objectId === draftId);
+    return saves.find(({ values: { order }, unreadable }) => order !== undefined || unreadable) ?? saves.find(({ seq }) => seq <= taken);
+  };
   const drafts: SourceDraft[] = [];
   for (const draftId of new Set(changes.filter(({ change }) => change.kind === 'draft.save').map(({ change }) => change.objectId))) {
     const versions = changes.filter(({ change }) => change.kind === 'draft.save' && change.objectId === draftId);
@@ -228,9 +235,8 @@ function ticketFrom(id: string, changes: readonly Read[], load: (file: FileRef |
     const name = saved.texts['title'] ?? draftId;
     if (!isThere(`${draftId}/${String(versions.length)}`, `HTML draft "${name}"`, saved.change.file, (content) => text(content.toString('utf8'), 'html', 512 * 1024))) continue;
     const screenshots: DraftScreenshot[] = [];
-    const shots = changes.filter(({ change, values: { draft }, seq }) => change.kind === 'draft.screenshot' && (draft === undefined || draft === draftId)
-      // A takeover names only the draft: the version is the one it has brought
-      && (change.refers === undefined ? draft === draftId && versions.filter((version) => version.seq <= seq).at(-1) === saved : change.refers.hash === hash));
+    const shots = changes.filter(({ change, values: { draft } }) => change.kind === 'draft.screenshot' && (draft === undefined || draft === draftId)
+      && (change.refers === undefined ? draft === draftId && broughtOf(draftId) === saved : change.refers.hash === hash));
     for (const shot of shots) {
       const { objectId } = shot.change;
       const view = attempt(() => checkViewport(JSON.parse(shot.texts['info'] ?? 'null') as DraftScreenshot | null));
@@ -248,9 +254,10 @@ function ticketFrom(id: string, changes: readonly Read[], load: (file: FileRef |
       approvedAt: ofVersion('draft.approve').find(({ change }) => change.objectId === draftId)?.time ?? null,
     });
   }
-  const versionsOf = new Map(changes.filter(({ change }) => change.kind === 'draft.save').flatMap((each) => [[each.hash, each] as const, [each.change.objectId, each] as const]));
+  const versionHashes = new Set(changes.filter(({ change }) => change.kind === 'draft.save').map(({ hash }) => hash));
   for (const { change, values: { draft } } of changes) {
-    if (change.kind === 'draft.screenshot' && !versionsOf.has(change.refers?.hash ?? String(draft))) missing.add(`screenshot ${change.objectId} of an HTML draft that is not there`);
+    const isKnown = change.refers === undefined ? broughtOf(String(draft)) !== undefined : versionHashes.has(change.refers.hash);
+    if (change.kind === 'draft.screenshot' && !isKnown) missing.add(`screenshot ${change.objectId} of an HTML draft that is not there`);
   }
   const diagrams: SourceDiagram[] = [];
   const removed = new Set(changes.filter(({ change }) => change.kind === 'diagram.delete').map(({ change }) => change.objectId));

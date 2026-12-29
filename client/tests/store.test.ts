@@ -2,12 +2,12 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { blockHash, SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
 import { entryHash, signEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
-import { OtherCopyError, Store } from '../src/store.js';
+import { lockContent, OtherCopyError, Store } from '../src/store.js';
 
 const ID = 'project-0001';
 const keys = generateKeyPair();
@@ -182,4 +182,48 @@ describe('blocks', () => {
     expect(store.entries(ID)).toHaveLength(3);
     store.removeAllBlocks(ID);
   });
+});
+
+describe('a lock', () => {
+  const lock = (): string => path.join(directory, 'projects', `${ID}.chain.lock`);
+  beforeEach(() => { vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out'); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('of a program that is still running is never taken over, and whoever waits says so in the end', async () => {
+    const mine = lockContent();
+    fs.writeFileSync(lock(), mine);
+    expect(() => { store.append(ID, [first]); }).toThrow(new RegExp(`process ${String(process.pid)}.* is busy`));
+    expect(fs.readFileSync(lock(), 'utf8')).toBe(mine);
+    expect(store.entries(ID)).toEqual([]);
+    fs.writeFileSync(path.join(directory, 'x.lock'), mine);
+    await expect(new Store(directory, 1).exclusively('x', () => Promise.resolve())).rejects.toThrow(/is busy/);
+    fs.rmSync(lock());
+    store.append(ID, [first]);
+    expect(store.entries(ID)).toEqual([first.entry]);
+  });
+
+  it('of a program that has ended does not count, also if another one has its number now', () => {
+    const [pid, host, start, nonce] = lockContent().split(' ') as [string, string, string, string];
+    expect(start).toMatch(/^@./);
+    fs.writeFileSync(lock(), [pid, host, '@earlier', nonce].join(' '));
+    const wait = vi.mocked(Atomics.wait);
+    wait.mockClear();
+    store.append(ID, [first]);
+    expect(wait.mock.calls.length).toBeLessThan(3);
+    expect(store.entries(ID)).toEqual([first.entry]);
+  });
+
+  it('is not removed next to a program that is just doing that', () => {
+    fs.writeFileSync(lock(), `1 other-container x`);
+    fs.writeFileSync(`${lock()}.cleaning`, lockContent());
+    expect(() => { store.append(ID, [first]); }).toThrow(/is busy/);
+    expect(fs.existsSync(lock())).toBe(true);
+  });
+});
+
+it('says so if the copy does not end where the caller thinks', () => {
+  store.append(ID, [first, second], headOf(second));
+  for (const added of [[], [first]]) expect(() => { store.append(ID, added, headOf(first)); }).toThrow(OtherCopyError);
+  store.append(ID, [], headOf(second));
+  store.append(ID, [second, third], headOf(third));
 });

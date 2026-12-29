@@ -273,6 +273,12 @@ describe('what changes between looking and signing', () => {
     const chosen = { set, head: head?.hash ?? '' };
     await expect(restore().choose(id, hash, [], { ...chosen, set: 'another backup' })).rejects.toThrow(/was changed since/);
     await expect(restore().choose(id, hash, [], { ...chosen, head: 'a'.repeat(64) })).rejects.toThrow(/was changed since/);
+    // The project goes on right after the first answer
+    const all = server.db.e2e.entries(id, 0).map(({ entry }) => entry);
+    const before = { seq: all.length - 1, hash: entryHash(all.at(-2) as Entry) };
+    server.tamper = (req, answer): unknown => (req.path.endsWith('/restore') && req.method === 'GET' ? { ...answer, projects: answer.projects.map((each: object) => ({ ...each, head: before })) } : answer);
+    await expect(restore().choose(id, hash, [], { set, head: before.hash })).rejects.toThrow(/was changed since/);
+    server.tamper = undefined;
     await restore().choose(id, hash, [], chosen);
   });
 });

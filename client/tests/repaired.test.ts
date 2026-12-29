@@ -20,7 +20,7 @@ const here = (): number => project.state.head.seq;
 /** What the owner can still save if nobody can read these entries any more. */
 const without = (...lost: readonly number[]): BoardState => {
   const { steps } = project as unknown as { steps: readonly Step[] };
-  return buildBoard(project.id, owner.identity.owner, steps.map((step) => (lost.includes(step.entry.seq) ? { ...step, content: 'gone' } : step)), recovering());
+  return buildBoard(project.id, owner.identity.owner, steps.map((step) => (lost.includes(step.entry.seq) ? { ...step, content: 'gone' } : step)), recovering(project.state.removed));
 };
 const written = (board: BoardState): BoardState => repaired(board, board.members, new Set(), owner.identity.keys);
 
@@ -79,4 +79,16 @@ describe('what is saved behind a loss', () => {
     expect(board.tickets.get(kept)?.comments).toHaveLength(1);
     expect(board.usedIds.has(ticket)).toBe(true);
   });
+});
+
+it('a ticket stays although another one from the same lost entry was deleted for good', async () => {
+  await project.together(async (staged) => { for (const title of ['Gone', 'Kept']) await staged.createTicket({ title }); });
+  const [gone, kept] = [...project.state.tickets.keys()] as [string, string];
+  const lost = here();
+  await project.deleteTicket(gone);
+  await project.purgeTicket(gone, project.state.head);
+  await project.updateTicket(kept, { title: 'New title' });
+  const board = without(lost);
+  expect([...board.tickets.values()].map(({ id, texts }) => [id, texts['title']])).toEqual([[kept, 'New title']]);
+  expect(board.usedIds.has(gone)).toBe(true);
 });
