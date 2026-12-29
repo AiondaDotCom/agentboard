@@ -20,7 +20,7 @@ const SEEN: readonly string[] = ['add_draft_screenshot', 'review_html_draft'];
 export function plainOperation(op: string, tool: Tool, args: Operation['args']): Operation {
   const checked = tool.check(args);
   if (checked['expected_version'] !== undefined && SEEN.includes(op)) throw new Error('This project has no encryption, so expected_version cannot be checked here. Nothing was changed. Leave it out: `version` names the draft version');
-  if (checked['expected_version'] !== undefined && !VERSIONED.includes(op)) throw new Error('Tickets of projects without encryption have no version, so expected_version cannot be checked. Nothing was changed. Leave it out: the last write wins there');
+  if (checked['expected_version'] !== undefined && !VERSIONED.includes(op)) throw new Error('Projects without encryption and their tickets have no version, so expected_version cannot be checked. Nothing was changed. Leave it out: the last write wins there');
   if (typeof checked['expected_version'] === 'string') throw new Error('This project has no encryption, so expected_version is the whole number `version` of what you have read. Nothing was changed');
   if (op === 'delete_process_diagram' && checked['expected_version'] === undefined) throw new Error(`${CONFLICT}expected_version is missing. Nothing was removed. Read the diagram with list_process_diagrams and name its newest version`);
   return { op, args: Object.fromEntries(Object.entries(checked).filter(([name]) => name !== 'encrypted')) };

@@ -456,12 +456,14 @@ describe('a call that is repeated because its answer got lost', () => {
       ['save_html_draft', { title: 'Screen', html: 'x' }, { title: 'Screen', version: 1 }],
       ['save_process_diagram', { title: 'Flow', ...FLOW }, { title: 'Flow', version: 1 }],
       ['add_comment', { body: 'Once' }, { body: 'Once' }],
-      ['update_project', { name: 'Renamed' }, { name: 'Renamed' }],
     ];
     for (const [tool, args, result] of calls) {
       await loseAnswers(() => asHermes(tool, args));
       expect(await asHermes(tool, args)).toMatchObject({ result: { ...result, id: expect.any(String) }, repeated: true });
     }
+    const rename = { name: 'Renamed', expected_version: (await asHermes('get_project')).version_id as string };
+    await loseAnswers(() => asHermes('update_project', rename));
+    expect(await asHermes('update_project', rename)).toMatchObject({ result: { name: 'Renamed', id: project.id, version_id: expect.any(String) }, repeated: true });
     expect((await asHermes('list_tickets')).total).toBe(2);
     expect((await asHermes('get_ticket')).commentCount).toBe(1);
     const lost: [string, Args][] = [['create_ticket', { title: 'A' }], ['create_ticket', { title: 'B' }], ['get_ticket', {}]];

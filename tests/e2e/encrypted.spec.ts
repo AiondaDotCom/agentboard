@@ -308,6 +308,20 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
   await expect(page.locator('#modal-title')).toHaveText('Secret-Frontend, typed here');
   await expect(hermes('update_ticket', { ...target, title: 'x', expected_version: version })).rejects.toThrow(/version_conflict.*typed here/s);
 
+  // After a restored backup nobody has seen what would be deleted: only reading it again helps
+  const ticketRoute = `**/api/projects/${projectId}/tickets/${target.ticket_id}`;
+  await page.route(ticketRoute, async (route) => {
+    if (route.request().method() !== 'DELETE') { await route.fallback(); return; }
+    await route.fulfill({ status: 409, json: { code: 'version_conflict', error: 'x', present: { ticket: { title: 'Secret-restored', version_id: 'x' } } } });
+  });
+  await page.click('#local-delete');
+  await page.click('.edit-ticket [type=submit]');
+  await expect(page.locator('.edit-ticket-present')).toContainText('no longer exists');
+  await expect(page.locator('.edit-ticket [type=submit]')).toBeHidden();
+  await page.click('.edit-ticket .dialog-actions button');
+  await expect(page.locator('.edit-ticket')).toHaveCount(0);
+  await page.unroute(ticketRoute);
+
   await page.click('#local-delete');
   await iris('add_comment', { ...target, body: 'Secret-do not delete this yet' });
   await expect(page.locator('#modal-comments')).toContainText('Secret-do not delete this yet');
@@ -321,9 +335,9 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
   await expect(page.locator('.ticket-card', { hasText: 'typed here' })).toHaveCount(0);
   await expect(iris('get_ticket', target)).rejects.toThrow(/not found/);
 
-  const { columns } = await hermes('get_project', { project_id: projectId });
+  const { columns, version_id: projectVersion } = await hermes('get_project', { project_id: projectId });
   await page.click('#edit-columns-btn');
-  await hermes('update_project', { project_id: projectId, columns: [...columns.slice(0, 1), { id: 'late', title: 'Secret-late' }, ...columns.slice(1)] });
+  await hermes('update_project', { project_id: projectId, expected_version: projectVersion, columns: [...columns.slice(0, 1), { id: 'late', title: 'Secret-late' }, ...columns.slice(1)] });
   await page.locator('.columns-editor-title').first().fill('Secret-first');
   await page.locator('[data-action=save-columns]').click();
   await expect(page.locator('#columns-error')).toContainText('Secret-late');

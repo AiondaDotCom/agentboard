@@ -7,7 +7,7 @@ import { PREVIEW_CSP, previewPage } from '../../src/services/html-drafts.js';
 import { htmlOf, pngOf } from './attachment-view.js';
 import type { Project } from './project.js';
 
-interface Place { readonly project: Project; readonly ticketId: string; readonly draftId: string; readonly version: number }
+interface Place { readonly project: Project; readonly ticketId: string; readonly draftId: string; readonly version: number; /** Of the entry that saved this version. */ readonly hash: string }
 
 const INVALID_HTML = '<p>This draft cannot be shown, because its content is not valid.</p>';
 /** Browsers show an image even with an error status, so the person sees why it is missing. */
@@ -16,14 +16,15 @@ const INVALID_IMAGE = '<svg xmlns="http://www.w3.org/2000/svg" width="390" heigh
 /**
  * Shows drafts without the token of the local board: images, frames and new tabs
  * cannot send it, and a draft must never get hold of it. Every version has a
- * random address of its own that opens nothing else and ends with this program.
+ * random address of its own that opens nothing else and ends with this program. After
+ * a restored backup the same number can stand for other content: that gets another address.
  */
 export class Previews {
   private readonly addresses = new Map<string, string>();
   private readonly places = new Map<string, Place>();
 
   pathOf(place: Place): string {
-    const key = [place.project.id, place.ticketId, place.draftId, place.version].join('/');
+    const key = [place.project.id, place.ticketId, place.draftId, place.version, place.hash].join('/');
     const known = this.addresses.get(key);
     const secret = known ?? randomBytes(32).toString('base64url');
     this.addresses.set(key, secret);
@@ -73,9 +74,10 @@ export class Previews {
 const notFound = (res: Response): void => { res.status(404).type('text').send('This preview no longer exists'); };
 
 /** Looked up each time: an address must not outlive its ticket. */
-function versionOf({ project, ticketId, draftId, version }: Place): DraftVersion | undefined {
+function versionOf({ project, ticketId, draftId, version, hash }: Place): DraftVersion | undefined {
   const ticket: BoardTicket | undefined = project.state.deleted === null ? project.state.tickets.get(ticketId) : undefined;
-  return ticket?.deleted === null ? ticket.drafts.find(({ id }) => id === draftId)?.versions[version - 1] : undefined;
+  const found = ticket?.deleted === null ? ticket.drafts.find(({ id }) => id === draftId)?.versions[version - 1] : undefined;
+  return found?.hash === project.hashOf(hash) ? found : undefined;
 }
 
 /** For agents, which have no local board: only previews, only on this computer. */

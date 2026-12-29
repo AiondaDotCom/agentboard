@@ -5,13 +5,13 @@ import { entryHash, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import type { ColumnDef, Ticket } from '../../src/types.js';
 import { attachmentDetail } from './attachment-view.js';
 import type { Project, TicketUpdate } from './project.js';
-import { agentOf, commentViews, projectView, revisionViews, ticketView } from './view.js';
+import { activityViews, agentOf, commentViews, projectView, revisionViews, ticketView } from './view.js';
 
 /**
  * Nobody overwrites or deletes what they have not read. The client cannot know what an
  * agent or person has read, because it follows the server in the background. So every
  * answer that shows something completely (a list does not) names a `version_id`, and the call that builds on it names it again: number and
- * the beginning of a hash over the entry and the object. For a ticket that is the last entry of the chain at
+ * the beginning of a hash over the entry and the object. For a ticket or project that is the last entry of the chain at
  * that time, for a draft or process diagram the one that saved the version. The number
  * alone would not do: after a restored backup it can belong to other content.
  */
@@ -23,7 +23,7 @@ const UNKNOWN = 'The version you name does not exist here. Perhaps a backup was 
 
 /** Characters of the hash. Nobody can bring about the same ones by chance or on purpose. */
 const HASH_LENGTH = 16;
-type ObjectType = 'ticket' | 'draft' | 'diagram';
+type ObjectType = 'project' | 'ticket' | 'draft' | 'diagram';
 export const versionIdOf = ({ seq, hash }: ChainHead, type: ObjectType, id: string): string =>
   `${String(seq)}-${createHash('sha256').update(JSON.stringify([hash, type, id])).digest('hex').slice(0, HASH_LENGTH)}`;
 
@@ -34,11 +34,11 @@ type Problem = typeof CHANGED | typeof MISSING | typeof UNKNOWN;
 const FORMAT = /^(\d{1,15})-[0-9a-f]{16}$/;
 
 /** The number of the entry, or what is wrong. */
-function entryOf(project: Project, ticketId: string, expected: Expected): number | Problem {
+function entryOf(project: Project, type: ObjectType, id: string, expected: Expected): number | Problem {
   const seq = Number(FORMAT.exec(String(expected))?.[1]);
   if (Number.isNaN(seq)) return MISSING;
   const entry = project.saved.entries[seq - 1];
-  return entry !== undefined && versionIdOf({ seq, hash: entryHash(entry) }, 'ticket', ticketId) === expected ? seq : UNKNOWN;
+  return entry !== undefined && versionIdOf({ seq, hash: entryHash(entry) }, type, id) === expected ? seq : UNKNOWN;
 }
 
 /** Refused, because the present state is not the one it was decided on. */
@@ -56,6 +56,8 @@ interface Versioned { readonly version_id: string }
 
 /** The answer about a ticket. The version belongs to exactly this state. */
 export const withVersion = <T extends { readonly id: string }>(project: Project, view: T): T & Versioned => ({ ...view, version_id: versionIdOf(project.state.head, 'ticket', view.id) });
+/** The same about the project itself: its name, description and columns. */
+export const withProjectVersion = <T extends { readonly id: string }>(project: Project, view: T): T & Versioned => ({ ...view, version_id: versionIdOf(project.state.head, 'project', view.id) });
 
 const CHANGED_LATER = 'A later step of the same batch has changed this. Read it again before you build on it';
 
@@ -68,8 +70,8 @@ export function withSavedVersions<T>(answer: T, entry: Entry, changes: readonly 
   const head = { seq: entry.seq, hash: entryHash(entry) };
   const later = changes.slice(done);
   /** Tickets have no `ticketId`. A draft or diagram is only one part of its ticket. */
-  const isChanged = ({ id, ticketId, dependsOn }: { id?: unknown; ticketId?: unknown; dependsOn?: unknown }): boolean => later.some((change) =>
-    (ticketId === undefined ? ticketIdOf(change) === id : change.objectId === id || (change.kind === 'draft.screenshot' && ticketIdOf(change) === ticketId))
+  const isChanged = ({ id, ticketId, dependsOn, columns }: { id?: unknown; ticketId?: unknown; dependsOn?: unknown; columns?: unknown }): boolean => later.some((change) =>
+    (columns !== undefined ? change.kind.startsWith('project.') : ticketId === undefined ? ticketIdOf(change) === id : change.objectId === id || (change.kind === 'draft.screenshot' && change.content?.['draft'] === id))
     || (change.kind === 'ticket.delete' && Array.isArray(dependsOn) && dependsOn.includes(change.objectId)));
   const replace = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(replace);
@@ -78,7 +80,7 @@ export function withSavedVersions<T>(answer: T, entry: Entry, changes: readonly 
     if (typeof version !== 'string') return rest;
     if (isChanged(rest)) return { ...rest, version_note: CHANGED_LATER };
     const { id, ticketId } = rest as { id?: unknown; ticketId?: unknown };
-    const type = ticketId === undefined ? 'ticket' : 'nodes' in rest ? 'diagram' : 'draft';
+    const type = 'columns' in rest ? 'project' : ticketId === undefined ? 'ticket' : 'nodes' in rest ? 'diagram' : 'draft';
     return { ...rest, version_id: version.startsWith(`${String(entry.seq)}-`) ? versionIdOf(head, type, String(id)) : version };
   };
   return replace(answer) as T;
@@ -95,7 +97,7 @@ const isCreatedHere = (project: Project, id: string): boolean => !project.saved.
 
 /** Like `entryOf`. Before the ticket was created nobody can have read it. */
 function readAt(project: Project, id: string, expected: Expected): number | Problem {
-  const known = entryOf(project, id, expected);
+  const known = entryOf(project, 'ticket', id, expected);
   if (typeof known === 'string') return known;
   const { saved } = project;
   // The owner has written the board down after a loss: whatever was read before may be something else now
@@ -149,25 +151,65 @@ export function checkTicket(project: Project, expected: Expected, { isOptional }
   };
 }
 
-/** One thing that happened to a ticket. `field` is `comment` or `attachment` for what is not a field. */
+/** One thing that happened to a ticket. `field` is `comment`, `attachment` or `deletion` for what is not a field. */
 export interface TicketChange { readonly field: string; readonly value: string; readonly agentId: string | null }
 
-/** Everything entries after `seq` have done to this ticket. A dependency that ended because another ticket was deleted does not count. */
+const DELETIONS: Readonly<Record<string, string>> = { 'ticket.delete': 'deleted', 'ticket.restore': 'restored' };
+
+/** Everything entries after `seq` have done to this ticket, also if they were about something else: a deleted dependency, or a removed agent. */
 export function changesSince(project: Project, ticket: BoardTicket, seq: number): TicketChange[] {
   const revisions = revisionViews(project, ticket).reverse();
   const comments = commentViews(project, ticket);
   return project.entries.slice(seq).flatMap((entry) => {
     const agentId = agentOf(project, entry.author);
     const own = project.changesAt(entry.seq).filter((change) => ticketIdOf(change) === ticket.id);
-    const fields = own.some(({ kind }) => kind === 'ticket.update' || kind === 'ticket.restore') ? revisions.filter(({ id }) => id.startsWith(`${String(entry.seq)}-`)) : [];
+    const fields = revisions.filter(({ id }) => id.startsWith(`${String(entry.seq)}-`));
     return [
       ...fields.map(({ field, newValue }) => ({ field, value: newValue, agentId })),
       ...own.flatMap((change): TicketChange[] => {
         if (change.kind === 'comment.create') return [{ field: 'comment', value: comments.find(({ id }) => id === change.objectId)?.body ?? '', agentId }];
+        const deletion = DELETIONS[change.kind];
+        if (deletion !== undefined) return [{ field: 'deletion', value: deletion, agentId }];
         return isAttachment(change.kind) ? [{ field: 'attachment', value: attachmentDetail(ticket, change, entry.seq), agentId }] : [];
       }),
     ];
   });
+}
+
+/** What a project says about itself, with its version. */
+const presentProject = ({ saved }: Project): ReturnType<typeof projectView> & Versioned => withProjectVersion(saved, projectView(saved));
+
+/** Since when the caller knows the project, or what is wrong. */
+function projectReadAt(project: Project, expected: Expected): number | Problem {
+  const known = entryOf(project, 'project', project.id, expected);
+  return typeof known === 'number' && known < project.saved.state.since ? UNKNOWN : known;
+}
+
+/** For `Project.updateProject`, which passes only the fields that really change, such as `name` or `instruction:<column>`. */
+export function checkProjectFields(project: Project, expected: Expected): (fields: readonly string[]) => void {
+  return (fields) => {
+    if (fields.length === 0) return;
+    const known = projectReadAt(project, expected);
+    const changed = typeof known === 'string' ? undefined : new Set(project.saved.entries.slice(known).flatMap(({ seq }) => project.saved.changesAt(seq).filter(({ kind }) => kind === 'project.update').flatMap(({ content }) => Object.keys(content ?? {}))));
+    const outdated = changed === undefined ? fields : fields.filter((field) => changed.has(field));
+    if (outdated.length === 0) return;
+    const present = presentProject(project);
+    throw new ConflictError(typeof known === 'string' ? known : CHANGED, { fields: outdated, project: present }, present.version_id);
+  };
+}
+
+/** How many of the latest changes are named. */
+const MOST_CHANGES = 20;
+
+/** Before a project is deleted with everything in it: nothing at all may have happened there. */
+export function checkProject(project: Project, expected: Expected): () => void {
+  return () => {
+    const known = projectReadAt(project, expected);
+    const changes = typeof known === 'string' ? undefined : project.saved.entries.slice(known).flatMap((entry) => activityViews(project.saved, entry)).map(({ ticketId, agentId, details }) => ({ ticketId, agentId, details }));
+    if (changes?.length === 0) return;
+    const present = presentProject(project);
+    throw new ConflictError(typeof known === 'string' ? known : CHANGED, { project: present, ...(changes === undefined ? {} : { changes: changes.slice(-MOST_CHANGES) }) }, present.version_id);
+  };
 }
 
 /** For the columns of the local board, which sends those it has shown. */
@@ -193,7 +235,7 @@ interface Attachment { readonly id: string; readonly versions: readonly Attachme
 const typeOf = (item: Attachment): ObjectType => (item.deleted === undefined ? 'draft' : 'diagram');
 
 /** The number of the version with this id, 0 if there is none. */
-export const numberOf = (item: Attachment | undefined, expected: Expected): number => (item?.versions.findIndex((version) => versionIdOf(version, typeOf(item), item.id) === expected) ?? -1) + 1;
+const numberOf = (item: Attachment | undefined, expected: Expected): number => (item?.versions.findIndex((version) => versionIdOf(version, typeOf(item), item.id) === expected) ?? -1) + 1;
 
 /** Runs a change of a draft or process diagram that builds on version `expected`. `show` gives the answer about one version. */
 export async function onVersion<T, S extends Versioned>(project: Project, item: () => Attachment | undefined, expected: Expected, show: (version: number) => S | Promise<S>, run: (expected: number) => Promise<T>): Promise<T> {

@@ -39,7 +39,10 @@ export function projectView(project: Project): ProjectView & { readonly takenFro
   };
 }
 
-export function ticketView(project: Project, ticket: BoardTicket, position = 0): Ticket {
+const listed = (project: Project): BoardTicket[] => [...project.state.tickets.values()].filter((ticket) => ticket.deleted === null);
+
+/** `position`: the place among all tickets. A deleted one has none. */
+export function ticketView(project: Project, ticket: BoardTicket, position = Math.max(0, listed(project).findIndex(({ id }) => id === ticket.id))): Ticket {
   const text = (field: string): string => textOf(ticket.texts[field]);
   const blockedReason = text('blockedReason');
   return {
@@ -51,12 +54,12 @@ export function ticketView(project: Project, ticket: BoardTicket, position = 0):
 }
 
 export function ticketViews(project: Project): Ticket[] {
-  return [...project.state.tickets.values()].filter((ticket) => ticket.deleted === null).map((ticket, index) => ticketView(project, ticket, index));
+  return listed(project).map((ticket, index) => ticketView(project, ticket, index));
 }
 
 export function deletedTicketViews(project: Project): DeletedTicket[] {
   return [...project.state.tickets.values()].flatMap((ticket) => (ticket.deleted === null ? [] : [{
-    ...ticketView(project, ticket),
+    ...ticketView(project, ticket, 0),
     deletedAt: iso(ticket.deleted.time), deletedBy: agentOf(project, ticket.deleted.author), deletionId: `${String(ticket.deleted.seq)}:${ticket.deleted.hash}`,
   }]));
 }
@@ -100,7 +103,7 @@ const ACTIONS: Readonly<Record<string, ActivityAction>> = {
   'comment.create': 'comment_added', 'project.update': 'project_updated', 'project.delete': 'project_deleted', 'project.restore': 'project_restored',
 };
 
-/** What an entry did, readable for people. Titles are the current ones. */
+/** What an entry did, readable for people. Titles are the current ones. `id` ends with the place of the change, see `changeOf`. */
 export function activityViews(project: Project, entry: Entry): Activity[] {
   const step = entry.admin?.project?.step;
   // Only the server has to know about these, so they are not among the encrypted changes
@@ -119,6 +122,9 @@ export function activityViews(project: Project, entry: Entry): Activity[] {
     return [{ id: `${String(entry.seq)}-${String(index)}`, agentId: agentOf(project, entry.author), ticketId, action, details: `${verb} ${title}`.trim(), timestamp: iso(entry.time) }];
   });
 }
+
+/** The change of the entry this activity is about: one entry can have several of the same kind. */
+export const changeOf = (project: Project, entry: Entry, { id }: Activity): Change | undefined => project.changesAt(entry.seq)[Number(id.split('-')[1])];
 
 /** Somebody has signed these entries, but they break a rule or cannot be read. They change nothing for anyone. */
 export interface RefusedView { readonly seq: number; readonly timestamp: string; readonly agentId: string | null; readonly author: string; readonly reason: string }

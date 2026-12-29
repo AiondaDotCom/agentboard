@@ -79,7 +79,7 @@ export function draftView(project: Project, ticket: BoardTicket, draft: BoardDra
   const review = reviewOf(project, found, valid, problems);
   const title = attempt('The title', problems, () => text(titleOf(found), 'title', 200)) ?? '';
   const html = withHtml ? attempt('The HTML', problems, () => htmlOf(project, found)) : undefined;
-  const previewPath = previews.pathOf({ project, ticketId: ticket.id, draftId: draft.id, version });
+  const previewPath = previews.pathOf({ project, ticketId: ticket.id, draftId: draft.id, version, hash: found.hash });
   const previewUrl = origin + previewPath;
   const takenOver = version === 1 ? originOfDraft(found) : null;
   return {
