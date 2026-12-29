@@ -71,7 +71,7 @@ it('a signature for one purpose is worthless for another', () => {
 });
 
 describe('fixed vectors', () => {
-  type Statement = { value: Encodable; signature: Signature };
+  interface Statement { value: Encodable; signature: Signature }
   const vectors = JSON.parse(fs.readFileSync(new URL('../../fixtures/e2e-vectors.json', import.meta.url), 'utf8')) as {
     owner: KeyPair; agent: KeyPair; projectKey: string; wrapped: WrappedKey; wrappedHash: string;
     ownerChange: { before: PublicKeys; after: PublicKeys; line: unknown; approval: Signature };
