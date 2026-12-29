@@ -3,23 +3,36 @@ import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_COLUMNS } from '../../src/types.js';
+import { idsOf, SealedForge, type StoredEntry, type Submission } from '../../tests/unit/e2e/sealed-forge.js';
+import { Api } from '../src/api.js';
 import { Connection, ConnectionError, parseFingerprint } from '../src/connection.js';
 import { Live } from '../src/live.js';
 import { OwnerDoor } from '../src/owner.js';
-import { Workspace, type Project } from '../src/project.js';
+import type { Workspace } from '../src/project.js';
 import { ADMIN_KEY, TestServer } from './server.js';
 
 const PACE = { heartbeat: 100, retry: 20, longest: 200 };
-const titles = (project: Project): string[] => [...project.state.tickets.values()].map((ticket) => project.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'));
 
 let server: TestServer;
 let owner: Workspace;
-let project: Project;
+let api: Api;
+let forge: SealedForge;
+const entries = (after?: number): string => `/projects/${forge.projectId}/entries${after === undefined ? '' : `?after=${String(after)}`}`;
+/** Writes as another client of the owner. */
+const write = async (count = 2, by = api): Promise<Submission> => {
+  const submission = forge.sign(owner.identity.keys, { text: 'Unique content', count });
+  expect(await by.call('POST', entries(), submission)).toMatchObject({ seq: submission.entry.seq });
+  forge.accept(submission);
+  return submission;
+};
 beforeEach(async () => {
   server = await new TestServer().start();
   owner = await server.owner();
-  project = await owner.create('Secret', 'About', DEFAULT_COLUMNS);
+  ({ api } = owner);
+  forge = new SealedForge(owner.identity.keys);
+  const creation = forge.creation();
+  await api.call('POST', '/projects', creation);
+  forge.accept(creation);
 });
 afterEach(async () => { await server.stop(); });
 
@@ -31,7 +44,7 @@ class Proxy {
   /** Like `answer`, but only after the server has executed the request. */
   afterwards: ((path: string) => { status: number; body: string } | undefined) | undefined;
   connected: () => void = () => undefined;
-  change: ((text: string) => string | null) = (text) => text;
+  change: ((data: Buffer) => Buffer | null) = (data) => data;
   private readonly http: Server;
   private readonly sockets = new WebSocketServer({ noServer: true });
 
@@ -40,16 +53,16 @@ class Proxy {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
-        const body = Buffer.concat(chunks).toString();
-        this.seen.push(`${String(req.method)} ${String(req.url)} ${JSON.stringify(req.headers)} ${body}`);
+        const body = Buffer.concat(chunks);
+        this.seen.push(`${String(req.method)} ${String(req.url)} ${JSON.stringify(req.headers)} ${body.toString('latin1')}`);
         const forged = this.answer?.(String(req.url));
         if (forged !== undefined) { res.writeHead(forged.status).end(forged.body); return; }
-        fetch(this.target + String(req.url), { method: 'POST', headers: { 'Content-Type': 'application/json', 'Agentboard-Session': String(req.headers['agentboard-session']) }, body }).then(async (response) => {
-          const text = await response.text();
-          this.seen.push(text);
+        fetch(this.target + String(req.url), { method: 'POST', headers: { 'Content-Type': String(req.headers['content-type']), 'Agentboard-Session': String(req.headers['agentboard-session']) }, body }).then(async (response) => {
+          const answer = Buffer.from(await response.arrayBuffer());
+          this.seen.push(answer.toString('latin1'));
           const lie = this.afterwards?.(String(req.url));
           if (lie !== undefined) { res.writeHead(lie.status).end(lie.body); return; }
-          res.writeHead(response.status, { 'Content-Type': 'application/json' }).end(text);
+          res.writeHead(response.status).end(answer);
         }, () => { res.destroy(); });
       });
     });
@@ -59,10 +72,10 @@ class Proxy {
       this.sockets.handleUpgrade(req, socket, head, (near) => {
         this.connected();
         const far = new WebSocket(this.target.replace('http', 'ws') + String(req.url));
-        const early: string[] = [];
-        near.on('message', (data: Buffer) => { this.seen.push(data.toString()); if (far.readyState === WebSocket.OPEN) far.send(data.toString()); else early.push(data.toString()); });
-        far.on('open', () => { for (const text of early) far.send(text); });
-        far.on('message', (data: Buffer) => { this.seen.push(data.toString()); const text = this.change(data.toString()); if (text !== null) near.send(text); });
+        const early: Buffer[] = [];
+        near.on('message', (data: Buffer) => { this.seen.push(data.toString('latin1')); if (far.readyState === WebSocket.OPEN) far.send(data); else early.push(data); });
+        far.on('open', () => { for (const data of early) far.send(data); });
+        far.on('message', (data: Buffer) => { this.seen.push(data.toString('latin1')); const changed = this.change(data); if (changed !== null) near.send(changed); });
         for (const [one, other] of [[near, far], [far, near]] as const) { one.on('close', () => { other.terminate(); }); one.on('error', () => undefined); }
       });
     });
@@ -87,8 +100,8 @@ class Proxy {
 
 describe('requests', () => {
   it('use nothing but the encrypted way', async () => {
-    const agent = await server.agent(owner, 'Hermes', [project.id]);
-    await (await agent.open(project.id)).createTicket({ title: 'Quiet' });
+    const { entry, blocks } = await write();
+    expect(await api.call('GET', entries(1))).toMatchObject({ entries: [{ entry, blocks }], head: forge.state.head });
     expect(server.readable).toEqual([]);
     expect(new Set(server.outer)).toEqual(new Set(['POST /e/handshake', 'POST /e']));
   });
@@ -108,18 +121,17 @@ describe('requests', () => {
   });
 
   it('read again when the line breaks once, but do not repeat changes on their own', async () => {
-    const api = owner.api;
     const broken = (times: number): void => {
       let left = times;
       server.tamper = (_, answer): unknown => (left-- > 0 ? null : answer);
     };
     broken(1);
-    expect(await api.call('GET', `/projects/${project.id}/entries?after=0`)).toHaveProperty('head');
+    expect(await api.call('GET', entries(0))).toHaveProperty('head');
     broken(2);
-    await expect(api.call('GET', `/projects/${project.id}/entries?after=0`)).rejects.toThrow(/fetch failed/);
+    await expect(api.call('GET', entries(0))).rejects.toThrow(/fetch failed/);
     broken(1);
     const before = server.requests.length;
-    await expect(api.call('POST', `/projects/${project.id}/entries`, {})).rejects.toThrow();
+    await expect(api.call('POST', entries(), {})).rejects.toThrow();
     expect(server.requests.length).toBe(before + 1);
   });
 
@@ -136,9 +148,41 @@ describe('requests', () => {
     await expect(new Connection(server.address, owner.identity.serverKey).serverKey()).rejects.toThrow(/status 429/);
     server.forgetConnections();
     // The owner, somebody with a pairing code, and an agent
-    const hermes = await server.agent(owner, 'Hermes', [project.id]);
+    const hermes = await server.agent(owner, 'Hermes', []);
     server.forgetConnections();
-    expect((await hermes.open(project.id)).state.tickets.size).toBe(0);
+    expect(await hermes.api.call('GET', '/projects')).toEqual([]);
+  });
+
+  it('carry the largest entry in parts, in both directions', async () => {
+    const { entry, blocks } = await write(4096);
+    const read = await api.call<{ entries: StoredEntry[] }>('GET', entries(1));
+    expect(read.entries).toHaveLength(1);
+    expect(read.entries[0]?.entry).toEqual(entry);
+    expect(blocks.every((block, index) => read.entries[0]?.blocks[index]?.equals(block))).toBe(true);
+  });
+
+  it('pass on the reasons of the server, and take JSON as before', async () => {
+    const stale = forge.sign(owner.identity.keys);
+    await write();
+    await expect(api.call('POST', entries(), stale)).rejects.toMatchObject({ status: 409, code: 'version_conflict' });
+    await expect(api.call('POST', entries(), { ...forge.sign(owner.identity.keys), blocks: [] })).rejects.toMatchObject({ status: 400 });
+    expect(await api.call('GET', '/projects')).toMatchObject([{ id: forge.projectId, format: 2 }]);
+  });
+
+  it('say when one side is too old', async () => {
+    const ask = (code: string, status = 426): Promise<unknown> => {
+      const http = createServer((_req, res) => { res.writeHead(status).end(JSON.stringify({ code, error: 'Send me your key' })); });
+      return new Promise<unknown>((resolve) => {
+        http.listen(0, '127.0.0.1', () => {
+          const { port } = http.address() as AddressInfo;
+          new Connection(`http://127.0.0.1:${String(port)}`, owner.identity.serverKey).serverKey().catch((error: unknown) => { http.close(); resolve(error); });
+        });
+      });
+    };
+    expect(await ask('client_outdated')).toMatchObject({ code: 'client_outdated', message: expect.stringMatching(/Update agentboard-client/) as string });
+    expect(await ask('server_outdated')).toMatchObject({ code: 'server_outdated' });
+    // Nothing else of what it says is shown
+    expect(await ask('something')).toMatchObject({ code: 'server_outdated', message: expect.not.stringContaining('Send me') as string });
   });
 
   it('send large requests also as the first one of a connection, and only with valid credentials', async () => {
@@ -163,21 +207,25 @@ describe('behind a proxy that reads everything', () => {
   let address: string;
   beforeEach(async () => { proxy = new Proxy(server.address); address = await proxy.start(); });
   afterEach(async () => { await proxy.stop(); });
-  const workspace = (): Workspace => new Workspace({ ...owner.identity, server: address }, server.store('owner'));
+  const throughIt = (): Api => new Api(address, owner.identity.serverKey, { Cookie: `agentboard_session=${owner.identity.credential}` });
 
   it('shows neither keys nor paths nor content, not even live', async () => {
-    const theirs = await workspace().open(project.id);
-    const stop = theirs.follow(() => undefined);
-    await expect.poll(() => proxy.seen.some((line) => line.startsWith('WS /e '))).toBe(true);
-    await theirs.createTicket({ title: 'Unique title' });
-    await project.sync();
-    await project.createTicket({ title: 'Second title' });
-    await expect.poll(() => titles(theirs), { timeout: 5000 }).toEqual(['Unique title', 'Second title']);
+    const theirs = throughIt();
+    const arrived: (StoredEntry | undefined)[] = [];
+    let ready = false;
+    const stop = theirs.follow(forge.projectId, (entry) => { arrived.push(entry); }, () => { ready = true; });
+    await expect.poll(() => ready).toBe(true);
+    expect(proxy.seen.some((line) => line.startsWith('WS /e '))).toBe(true);
+    const own = await write(2, theirs);
+    const other = await write();
+    // Too large for a live message
+    await write(64);
+    await expect.poll(() => arrived, { timeout: 5000 }).toEqual([...[own, other].map(({ entry, blocks }) => ({ entry, blocks })), undefined]);
     stop();
     const everything = proxy.seen.join('\n');
-    // Long enough, or with characters that Base64 does not have: "/api" alone also turns up in ciphertext by chance
-    for (const secret of [owner.identity.credential, project.id, '/api/e2e', 'graphql', 'encryptedEntryAdded', 'Unique title', 'Second title']) expect(everything).not.toContain(secret);
-    expect(everything).not.toMatch(/title\\?"/);
+    // Neither the content nor what the server itself sees
+    for (const secret of [owner.identity.credential, forge.projectId, '/api/e2e', 'graphql', 'encryptedEntryAdded', ...idsOf(own), ...own.blocks.map((block) => block.toString('latin1'))]) expect(everything).not.toContain(secret);
+    expect(everything).not.toMatch(/"(entry|blocks|stored)"/);
   });
 
   it('is noticed when it answers itself', async () => {
@@ -203,7 +251,7 @@ describe('behind a proxy that reads everything', () => {
 
   const follow = (events: string[]): (() => void) => {
     const live = new Live(new Connection(address, owner.identity.serverKey), { Cookie: `agentboard_session=${owner.identity.credential}` }, PACE);
-    const stops = [live.follow(project.id, ({ entry }) => { events.push(`entry ${String(entry.seq)}`); }, () => { events.push('load'); })];
+    const stops = [live.follow(forge.projectId, (stored) => { events.push(`entry ${String(stored?.entry.seq)}`); }, () => { events.push('load'); })];
     stops.push(live.follow('unknown', () => { events.push('wrong'); }, () => undefined));
     return () => { for (const stop of [...stops, ...stops]) stop(); };
   };
@@ -213,19 +261,19 @@ describe('behind a proxy that reads everything', () => {
     const stop = follow(events);
     await expect.poll(() => events).toEqual(['load']);
     let dropped = 0;
-    for (const interfere of [(): null => null, (text: string): string => text.replace('"ct":"', '"ct":"AAAA')]) {
+    for (const interfere of [(): null => null, (data: Buffer): Buffer => { const changed = Buffer.from(data); changed.writeUInt8(changed.readUInt8(20) ^ 1, 20); return changed; }]) {
       const before = events.length;
-      proxy.change = (text): string | null => (dropped++ < 1 ? interfere(text) : text);
+      proxy.change = (data): Buffer | null => (dropped++ < 1 ? interfere(data) : data);
       dropped = 0;
-      await project.createTicket({ title: 'Dropped' });
+      await write();
       await expect.poll(() => events.slice(before), { timeout: 4000 }).toContain('load');
-      proxy.change = (text): string => text;
+      proxy.change = (data): Buffer => data;
     }
     // Nothing arrives any more, and the connection still looks open
     const before = events.length;
     proxy.change = (): null => null;
     await new Promise((resolve) => setTimeout(resolve, 3 * PACE.heartbeat));
-    proxy.change = (text): string => text;
+    proxy.change = (data): Buffer => data;
     await expect.poll(() => events.length, { timeout: 4000 }).toBeGreaterThan(before);
     stop();
     expect(events).not.toContain('wrong');
@@ -247,32 +295,36 @@ describe('behind a proxy that reads everything', () => {
     let messages = 0;
     proxy.connected = (): void => { messages = 0; };
     // Lets through "open" and the acknowledgement, nothing after that
-    proxy.change = (text): string | null => (++messages <= 2 ? text : (proxy.cut(), null));
+    proxy.change = (data): Buffer | null => (++messages <= 2 ? data : (proxy.cut(), null));
     const stop = follow(events);
     await expect.poll(() => events.length, { timeout: 4000 }).toBeGreaterThan(2);
     stop();
   });
 
   it('writes once when it hides that the entry was accepted', async () => {
-    const theirs = await workspace().open(project.id);
+    const theirs = throughIt();
+    await theirs.serverKey();
     let lies = 0;
     proxy.afterwards = (path): { status: number; body: string } | undefined => {
       if (path === '/e' && lies === 0 && server.requests.at(-1)?.startsWith('POST') === true) { lies = 1; return { status: 401, body: '{}' }; }
       if (path === '/e/handshake' && lies === 1) { lies = 2; return { status: 400, body: '{"error":"no"}' }; }
       return undefined;
     };
-    await theirs.createTicket({ title: 'Once' });
+    const submission = forge.sign(owner.identity.keys);
+    await expect(theirs.call('POST', entries(), submission)).rejects.toThrow(/status 400/);
     expect(lies).toBe(2);
-    expect(titles(await workspace().open(project.id))).toEqual(['Once']);
+    // The same operation again: the server only says where it is
+    expect(await theirs.call('POST', entries(), submission)).toEqual(forge.accept(submission).head);
+    expect((await api.call<{ entries: unknown[] }>('GET', entries(0))).entries).toHaveLength(2);
   });
 
   it('leaves no connection open after a stop and an immediate new start', async () => {
     const live = new Live(new Connection(address, owner.identity.serverKey), { Cookie: `agentboard_session=${owner.identity.credential}` }, PACE);
     const loads: string[] = [];
-    const once1 = live.follow(project.id, () => undefined, () => { loads.push('first'); });
+    const once1 = live.follow(forge.projectId, () => undefined, () => { loads.push('first'); });
     await expect.poll(() => loads).toEqual(['first']);
     once1();
-    const again = live.follow(project.id, () => undefined, () => { loads.push('second'); });
+    const again = live.follow(forge.projectId, () => undefined, () => { loads.push('second'); });
     await expect.poll(() => loads).toEqual(['first', 'second']);
     await new Promise((resolve) => setTimeout(resolve, 5 * PACE.retry));
     expect(proxy.open).toBe(1);

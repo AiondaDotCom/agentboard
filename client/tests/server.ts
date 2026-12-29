@@ -20,6 +20,7 @@ import { AgentboardDB } from '../../src/db/database.js';
 import { createResolvers } from '../../src/graphql/resolvers.js';
 import { typeDefs } from '../../src/graphql/schema.js';
 import { fingerprint, generateKeyPair, keyId, type KeyPair } from '../../src/e2e/keys.js';
+import { BODY_TYPE, decodeBody, encodeBody } from '../../src/e2e/wire.js';
 import { BoardService } from '../../src/services/board.service.js';
 import { Api } from '../src/api.js';
 import { Invitation, pairAgent } from '../src/pairing.js';
@@ -101,6 +102,13 @@ export class TestServer {
         if (changed !== null) return json(changed);
         this.connection?.destroy();
         return json(answer);
+      };
+      const bytes = res.send.bind(res);
+      res.send = (answer: unknown): Response => {
+        if (this.tamper === undefined || !Buffer.isBuffer(answer) || res.getHeader('Content-Type') !== BODY_TYPE) return bytes(answer);
+        const changed = this.tamper(req, decodeBody(answer));
+        if (changed === null) this.connection?.destroy();
+        return bytes(changed === null ? answer : encodeBody(changed));
       };
       next();
     });
