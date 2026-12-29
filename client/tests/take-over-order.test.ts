@@ -29,3 +29,26 @@ it('a takeover keeps the order of the old board, and its first entry tells nothi
   expect(deletions).toHaveLength(1);
   expect(deletions[0]?.content).toBeUndefined();
 });
+
+it('a takeover reads nothing of the old project between the first and the last part', async () => {
+  const { service } = server;
+  const { id } = service.createProject('Old project', 'About');
+  const agent = service.createAgent('Hermes').id;
+  for (let number = 0; number < 6; number++) {
+    const ticket = service.createTicket(id, `Ticket ${String(number)}`, 'x'.repeat(200_000)).id;
+    service.htmlDrafts.save(id, ticket, 'Screen', `<p>${'y'.repeat(200_000)}</p>`, agent);
+  }
+  const requests: string[] = [];
+  server.tamper = (req, answer): unknown => {
+    if (req.method === 'POST' && (req.body as { entry?: unknown }).entry !== undefined) requests.push(((req.body as { entry?: { admin?: { takeover?: { step: string } } } }).entry?.admin?.takeover?.step) ?? 'part');
+    else if (req.originalUrl.includes(id)) requests.push('read');
+    return answer;
+  };
+  await new TakeOver(owner, id, answering([])).run();
+  // The time between two requests would say which of the files is in which entry
+  expect(requests.filter((each) => each === 'part').length).toBeGreaterThan(1);
+  const parts = requests.slice(requests.indexOf('part'), requests.lastIndexOf('part') + 1);
+  expect(new Set(parts)).toEqual(new Set(['part']));
+  // Once it is locked, everything is read first
+  expect(requests.slice(requests.indexOf('start'), requests.indexOf('part'))).toContain('read');
+});
