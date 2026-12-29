@@ -42,5 +42,8 @@ summary { cursor: pointer; font-weight: 600; }
   #sheet, #sheet * { visibility: visible; color: #000; }
   #sheet { position: absolute; inset: 0 auto auto 0; }
 }
+.door-command { display: grid; justify-items: start; gap: 8px; margin-top: 12px; padding: 12px; border: 1px solid var(--border-light); border-radius: var(--radius-sm); }
+.door-command strong { font-size: 13px; }
+.door-command code { min-width: 0; font-size: 13px; }
 .door-check { display: flex; align-items: center; gap: 8px; }
 .door-check input { width: auto; margin: 0; }

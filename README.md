@@ -510,7 +510,8 @@ The page that opens asks for a password and a passkey and shows a recovery phras
 3. Compare the number and click **Allow**. The agent then adds the MCP server:
 
 ```bash
-claude mcp add agentboard-encrypted -- node /path/to/agentboard/client/dist/cli.js mcp
+claude mcp add -s user agentboard-encrypted -- node /path/to/agentboard/client/dist/cli.js mcp
+codex mcp add agentboard-encrypted -- node /path/to/agentboard/client/dist/cli.js mcp
 ```
 
 The tools have the same names as on the server. `agentboard-client watch` prints checked and decrypted events. A second setup on the same computer needs its own directory in `AGENTBOARD_CLIENT_HOME`. Each container needs its own directory and its own agent as well. Never copy that directory to another computer: the server notices two copies of an agent and blocks both. Then remove the agent and set it up again with a new code. The API key of such an agent only works together with its key pair, also for an agent that used `/mcp` before.

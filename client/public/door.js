@@ -114,6 +114,12 @@
     $('sheet-server-fingerprint').textContent = sheet.serverFingerprint;
     $('sheet-owner-fingerprint').textContent = sheet.ownerFingerprint;
     $('sheet-date').textContent = sheet.date;
+    const isFirst = state.mode === 'setup';
+    $('intro').hidden = $('connect').hidden = !isFirst;
+    if (isFirst) {
+      $('connect-claude').textContent = `claude mcp add -s user agentboard-encrypted -- ${state.start} mcp`;
+      $('connect-codex').textContent = `codex mcp add agentboard-encrypted -- ${state.start} mcp`;
+    }
     const firstKey = isChange ? undefined : state.firstAdminKey;
     $('first-key-field').hidden = firstKey === undefined;
     $('first-key-saved').required = firstKey !== undefined;
@@ -134,10 +140,12 @@
     $('new-password').value = $('repeat-password').value = state.offer.password;
   });
   onClick('create-passkey', createPasskey);
-  onClick('copy-first-key', async () => {
-    await navigator.clipboard.writeText($('first-key').textContent);
-    write($('copy-first-key'), () => t('Copied to the clipboard'));
-  });
+  for (const [button, source] of [['copy-first-key', 'first-key'], ['copy-claude', 'connect-claude'], ['copy-codex', 'connect-codex']]) {
+    onClick(button, async () => {
+      await navigator.clipboard.writeText($(source).textContent);
+      write($(button), () => t('Copied to the clipboard'));
+    });
+  }
   onClick('print', () => { window.print(); });
   onClick('saved', () => { showWords(false); $('new-phrase').focus(); });
   onClick('show-again', () => { showWords(true); });

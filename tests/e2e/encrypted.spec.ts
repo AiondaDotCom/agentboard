@@ -606,6 +606,10 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await addAuthenticator(page);
   await page.goto(/http\S+token=\S+/.exec(output)?.[0] ?? '');
   await expect(page.locator('#first-key')).toHaveText(key);
+  await expect(page.locator('#intro')).toContainText('post-quantum');
+  await page.selectOption('[data-language-select]', 'de');
+  await expect(page.locator('#intro')).toContainText('Ende-zu-Ende');
+  await page.screenshot({ path: test.info().outputPath('intro.png') });
   await page.fill('#new-password', PASSWORD);
   await page.fill('#repeat-password', PASSWORD);
   await page.click('#create-passkey');
@@ -621,6 +625,17 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.click('#setup-form [type=submit]');
   await expect(page.locator('#done')).toBeVisible();
   await expect(page.locator('#first-key')).toHaveText('');
+  await expect(page.locator('#connect-claude')).toHaveText(/^claude mcp add -s user agentboard-encrypted -- npx -y @aiondadotcom\/agentboard-client@\S+ mcp$/);
+  await expect(page.locator('#connect-codex')).toHaveText(/^codex mcp add agentboard-encrypted -- npx -y \S+ mcp$/);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.click('#copy-codex');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await page.locator('#connect-codex').textContent());
+  await page.screenshot({ path: test.info().outputPath('done.png'), fullPage: true });
+  await page.setViewportSize({ width: 360, height: 740 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.screenshot({ path: test.info().outputPath('done-small.png'), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.selectOption('[data-language-select]', 'en');
   expect(fs.readdirSync(setup)).toEqual([]);
 
   // The state comes from the project, and the name only from the person

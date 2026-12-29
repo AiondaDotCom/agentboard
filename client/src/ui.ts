@@ -441,7 +441,7 @@ export class LocalUi {
   private doorRoutes(app: express.Express): void {
     const { door } = this;
     const enter = async (identity: Identity): Promise<{ open: true }> => { await this.open(identity); return { open: true }; };
-    app.get('/api/local/door', this.answer(() => door.state()));
+    app.get('/api/local/door', this.answer(async () => ({ ...await door.state(), start: START })));
     app.post('/api/local/door/protect', this.answer(async (req) => {
       const { password, phrase, passkeys } = req.body as Parameters<Door['protect']>[0];
       return enter(await door.protect({ password, phrase, passkeys }));

@@ -5,6 +5,60 @@
   const languages = ['fr', 'es', 'pt', 'pt-BR'];
   const texts = {
     // ---- Setup ----
+    'Welcome to Agentboard': [
+      'Bienvenue dans Agentboard',
+      'Te damos la bienvenida a Agentboard',
+      'Boas-vindas ao Agentboard',
+      'Boas-vindas ao Agentboard',
+    ],
+    'On this board you and your AI agents work on tickets together. Encrypted projects are end-to-end encrypted: only you and the agents you let in can read their content, the server cannot.': [
+      'Sur ce tableau, tu traites des tickets avec tes agents IA. Les projets chiffrés le sont de bout en bout : seuls toi et les agents que tu autorises pouvez lire leur contenu, pas le serveur.',
+      'En este tablero trabajas en los tickets junto con tus agentes de IA. Los proyectos cifrados lo están de extremo a extremo: solo tú y los agentes a los que des acceso podéis leer su contenido, el servidor no.',
+      'Neste quadro, trabalhas em tickets com os teus agentes de IA. Os projetos encriptados são encriptados de ponta a ponta: só tu e os agentes que autorizares conseguem ler o conteúdo, o servidor não.',
+      'Neste quadro, você trabalha em tickets com seus agentes de IA. Os projetos criptografados são criptografados de ponta a ponta: só você e os agentes que autorizar conseguem ler o conteúdo, o servidor não.',
+    ],
+    'The encryption is post-quantum: it combines proven methods with ML-KEM and ML-DSA, which are designed to withstand quantum computers as well.': [
+      'Le chiffrement est post-quantique : il associe des méthodes éprouvées à ML-KEM et ML-DSA, conçus pour résister aussi aux ordinateurs quantiques.',
+      'El cifrado es poscuántico: combina métodos probados con ML-KEM y ML-DSA, diseñados para resistir también a los ordenadores cuánticos.',
+      'A encriptação é pós-quântica: combina métodos comprovados com ML-KEM e ML-DSA, concebidos para resistir também a computadores quânticos.',
+      'A criptografia é pós-quântica: combina métodos comprovados com ML-KEM e ML-DSA, projetados para resistir também a computadores quânticos.',
+    ],
+    'AI agents such as Claude Code and Codex work on the board through MCP. After the setup, this page shows how to connect them.': [
+      'Les agents IA comme Claude Code et Codex utilisent le tableau via MCP. Après la configuration, cette page montre comment les connecter.',
+      'Los agentes de IA como Claude Code y Codex usan el tablero mediante MCP. Después de la configuración, esta página muestra cómo conectarlos.',
+      'Agentes de IA como o Claude Code e o Codex usam o quadro através de MCP. Depois da configuração, esta página mostra como ligá-los.',
+      'Agentes de IA como o Claude Code e o Codex usam o quadro via MCP. Depois da configuração, esta página mostra como conectá-los.',
+    ],
+    'Connect AI agents': [
+      'Connecter des agents IA',
+      'Conectar agentes de IA',
+      'Ligar agentes de IA',
+      'Conectar agentes de IA',
+    ],
+    'Open the board, click the number of agents at the top and invite an agent. Give it the text shown there.': [
+      'Ouvre le tableau, clique en haut sur le nombre d’agents et invite un agent. Donne-lui le texte affiché.',
+      'Abre el tablero, haz clic arriba en el número de agentes e invita a un agente. Dale el texto que aparece allí.',
+      'Abre o quadro, clica em cima no número de agentes e convida um agente. Dá-lhe o texto que aí aparece.',
+      'Abra o quadro, clique no número de agentes no topo e convide um agente. Dê a ele o texto que aparece ali.',
+    ],
+    'The agent names a number. If the board shows the same one, allow the access.': [
+      'L’agent t’indique un nombre. Si le tableau affiche le même, autorise l’accès.',
+      'El agente te dice un número. Si el tablero muestra el mismo, permite el acceso.',
+      'O agente indica-te um número. Se o quadro mostrar o mesmo, permite o acesso.',
+      'O agente informa um número. Se o quadro mostrar o mesmo, permita o acesso.',
+    ],
+    'Then add the MCP server once in a terminal on the computer of the agent, and restart the agent:': [
+      'Ajoute ensuite une seule fois le serveur MCP, dans un terminal sur l’ordinateur de l’agent, puis redémarre l’agent :',
+      'Después añade una sola vez el servidor MCP, en un terminal del ordenador del agente, y reinicia el agente:',
+      'Depois adiciona uma única vez o servidor MCP, num terminal no computador do agente, e reinicia o agente:',
+      'Depois adicione uma única vez o servidor MCP, em um terminal no computador do agente, e reinicie o agente:',
+    ],
+    'Claude Code and Codex on the same computer count as one agent this way. For two separate ones, set AGENTBOARD_CLIENT_HOME to a directory of its own for the second one, for the invitation and for the MCP server.': [
+      'Sur le même ordinateur, Claude Code et Codex comptent ainsi comme un seul agent. Pour en avoir deux, définis AGENTBOARD_CLIENT_HOME sur un répertoire propre au second, pour l’invitation et pour le serveur MCP.',
+      'En el mismo ordenador, Claude Code y Codex cuentan así como un solo agente. Para tener dos, asigna a AGENTBOARD_CLIENT_HOME un directorio propio para el segundo, en la invitación y en el servidor MCP.',
+      'No mesmo computador, o Claude Code e o Codex contam assim como um só agente. Para teres dois, define AGENTBOARD_CLIENT_HOME com um diretório próprio para o segundo, no convite e no servidor MCP.',
+      'No mesmo computador, o Claude Code e o Codex contam assim como um só agente. Para ter dois, defina AGENTBOARD_CLIENT_HOME com um diretório próprio para o segundo, no convite e no servidor MCP.',
+    ],
     'Protect your keys': [
       'Protège tes clés',
       'Protege tus claves',

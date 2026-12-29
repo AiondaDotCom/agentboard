@@ -19,6 +19,12 @@
     <p id="warning" class="door-warning" role="alert" hidden></p>
 
     <section id="setup" hidden>
+      <div id="intro" hidden>
+        <h1 data-i18n="Welcome to Agentboard"></h1>
+        <p data-i18n="On this board you and your AI agents work on tickets together. Encrypted projects are end-to-end encrypted: only you and the agents you let in can read their content, the server cannot."></p>
+        <p data-i18n="The encryption is post-quantum: it combines proven methods with ML-KEM and ML-DSA, which are designed to withstand quantum computers as well."></p>
+        <p data-i18n="AI agents such as Claude Code and Codex work on the board through MCP. After the setup, this page shows how to connect them."></p>
+      </div>
       <h1 id="setup-title" data-i18n="Protect your keys"></h1>
       <p id="change-note" class="door-warning" data-i18n="This creates new owner keys. Use only factors that nobody can know: a new password, a new passkey and the new words below. The old sheet and recovery file no longer work afterwards." hidden></p>
       <p data-i18n="Password, passkey and recovery phrase protect the keys to all encrypted projects. Any two of them open everything. With only one left, the content is lost."></p>
@@ -99,6 +105,18 @@
       <h1 data-i18n="Your keys are protected"></h1>
       <p data-i18n="Also keep the recovery file, for example on a USB stick, but not together with the sheet. It helps if the server and this computer are lost."></p>
       <div class="door-row"><button type="button" id="download" class="plain" data-i18n="Save recovery file"></button><button type="button" id="continue" data-i18n="Open the board"></button></div>
+      <div id="connect" hidden>
+        <h2 data-i18n="Connect AI agents"></h2>
+        <ol class="door-list">
+          <li data-i18n="Open the board, click the number of agents at the top and invite an agent. Give it the text shown there."></li>
+          <li data-i18n="The agent names a number. If the board shows the same one, allow the access."></li>
+          <li><span data-i18n="Then add the MCP server once in a terminal on the computer of the agent, and restart the agent:"></span>
+            <div class="door-command"><strong>Claude Code</strong><code id="connect-claude"></code><button type="button" id="copy-claude" class="plain" data-i18n="Copy"></button></div>
+            <div class="door-command"><strong>Codex</strong><code id="connect-codex"></code><button type="button" id="copy-codex" class="plain" data-i18n="Copy"></button></div>
+          </li>
+        </ol>
+        <p data-i18n="Claude Code and Codex on the same computer count as one agent this way. For two separate ones, set AGENTBOARD_CLIENT_HOME to a directory of its own for the second one, for the invitation and for the MCP server."></p>
+      </div>
     </section>
 
     <section id="locked" hidden>
