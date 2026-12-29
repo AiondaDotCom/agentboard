@@ -2439,7 +2439,7 @@ body:has(.modal-overlay:not(.hidden)) { overflow: hidden; }
 .settings-heading h2 { font-size: 20px; }
 .settings-dialog label { display: block; margin-bottom: 8px; font-size: 13px; color: var(--text-dim); }
 .settings-dialog #ui-language, .settings-dialog #ui-theme { display: block; width: 100%; margin: 0 0 18px; }
-.settings-dialog .settings-logout { display: block; width: 100%; margin-top: 6px; }
+.settings-dialog .btn-logout { display: block; width: 100%; margin: 10px 0 0; }
 .notification-bell { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 36px; flex-shrink: 0; }
 .notification-count { position: absolute; top: -7px; right: -7px; min-width: 19px; height: 19px; padding: 0 4px; border-radius: 10px; background: var(--red); color: var(--on-accent); font-size: 10px; line-height: 19px; font-weight: 700; }
 .notifications-panel { position: fixed; right: 16px; z-index: 110; width: min(460px, calc(100vw - 24px)); max-height: min(640px, calc(100dvh - 140px)); background: var(--surface-solid); border: 1px solid var(--border-light); border-radius: var(--radius); box-shadow: var(--shadow-hover); display: flex; flex-direction: column; overflow: hidden; }

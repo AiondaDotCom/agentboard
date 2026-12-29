@@ -648,6 +648,15 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.click('#rename-form [type=submit]');
   await expect(page.locator('.board-project-title')).toHaveText('Plans');
   await expect(page.locator('#rename-dialog')).toBeHidden();
+  // All buttons of the settings have the same width and distance
+  await page.click('#settings-toggle');
+  const boxes = await page.locator('#settings-dialog .btn-logout').filter({ visible: true }).evaluateAll((buttons) => buttons.map((button) => { const { left, width, top, bottom } = button.getBoundingClientRect(); return { left, width, top, bottom }; }));
+  await page.locator('#settings-dialog').screenshot({ path: test.info().outputPath('settings.png') });
+  expect(boxes).toHaveLength(2);
+  const [upper, lower] = boxes as [typeof boxes[0], typeof boxes[0]];
+  expect([lower?.left, lower?.width]).toEqual([upper?.left, upper?.width]);
+  expect((lower?.top ?? 0) - (upper?.bottom ?? 0)).toBeCloseTo(10, 0);
+  await page.click('#settings-close');
   const other = await browser.newContext();
   expect((await other.request.post(`${address}/api/auth/login`, { data: { key } })).status()).toBe(200);
   await other.close();
