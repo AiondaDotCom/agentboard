@@ -582,7 +582,7 @@ test('the owner changes the owner keys after a theft, and everyone follows', asy
   expect(errors).toEqual([]);
 });
 
-test('a first setup on the computer of the server shows the admin key, and projects say that they are encrypted', async ({ page, browser }) => {
+test('a first setup on the computer of the server shows the admin key, and encrypted projects have no tag', async ({ page, browser }) => {
   test.setTimeout(60_000);
   const free = createServer().listen(0, '127.0.0.1');
   await once(free, 'listening');
@@ -633,9 +633,11 @@ test('a first setup on the computer of the server shows the admin key, and proje
   const id = await create('Plans (not encrypted)');
   await create('Second');
   await page.goto(`${origin}/`);
-  await expect(page.locator('#overview-tbody .encryption-tag')).toHaveText(['Encrypted', 'Encrypted']);
+  await expect(page.locator('#overview-tbody tr')).toHaveCount(2);
+  await expect(page.locator('.encryption-tag')).toHaveCount(0);
   await page.goto(`${origin}/projects/${id}`);
-  await expect(page.locator('.board-project-heading .encryption-tag')).toHaveText('Encrypted');
+  await expect(page.locator('.board-project-title')).toHaveText('Plans (not encrypted)');
+  await expect(page.locator('.encryption-tag')).toHaveCount(0);
   if (await page.locator('#language-welcome').isVisible()) await page.click('#language-continue');
   await page.click('.board-project-rename');
   // Somebody else is faster

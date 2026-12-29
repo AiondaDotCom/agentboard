@@ -848,7 +848,6 @@
     "Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.": "Kopiere einen API-Schlüssel für den Agenten. Er authentifiziert sich damit über den X-Api-Key-Header.",
     "Sign in": "Anmelden",
     "Enter your admin key to access the board": "Gib deinen Admin-Key ein, um das Board zu öffnen.",
-    "Encrypted": "Verschlüsselt",
     "Rename": "Umbenennen",
     "Rename project": "Projekt umbenennen",
     "Project name": "Projektname",
