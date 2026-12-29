@@ -16,7 +16,7 @@ interface Known {
   /** The server has named these entries, but they never arrived here. */
   readonly named?: readonly ChainHead[];
   /** The closing entry for which this copy has given up its own history, until it is here. */
-  readonly awaited?: ChainHead & { readonly number: number };
+  readonly awaited?: ChainHead & { readonly number: number; readonly first: string };
   /** A person has compared this entry with the display of the owner. */
   readonly confirmed?: ChainHead;
   /** What was sent last, to do it once. */
@@ -190,6 +190,7 @@ export class Past {
   /**
    * The blocks with content of one ticket in other histories, `given` by the server. Only entries of the
    * owner or of somebody the owner has made a member there: anybody can write one that names foreign blocks.
+   * A member can do that as well, so what another entry has for anything else stays.
    */
   blocksOfTicket(id: string, given: readonly StoredEntry[], keys: readonly WrappedKey[], { authors }: Pick<AccessState, 'authors'>): string[] {
     const owners = [this.identity.owner, ...[...authors.values()].filter(({ agentId }) => agentId === null).map((author) => author.keys)];
@@ -198,8 +199,17 @@ export class Past {
     const isGenuine = ({ entry }: StoredEntry): boolean => { const writer = writers.get(entry.author); return writer !== undefined && isEntrySigned(entry, writer); };
     const every = openKeys(this.id, [...keys, ...this.keys()], this.identity);
     const there = new Set(given.map(({ entry }) => entryHash(entry)));
-    return [...given, ...this.aside().filter((entry) => there.has(entryHash(entry))).map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].filter(isGenuine).flatMap((stored) => blocksOfTickets(openAny(stored, every))
-      .flatMap(([block, ticket]) => (ticket === id ? [block] : [])));
+    const own = this.aside().map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }));
+    // The server and this copy can each have other parts of the same entry
+    const blocksIn = new Map<string, { readonly all: readonly string[]; readonly ofTicket: Set<string> }>();
+    for (const stored of [...given, ...own].filter(isGenuine)) {
+      const hash = entryHash(stored.entry);
+      const { ofTicket } = blocksIn.get(hash) ?? { ofTicket: new Set<string>() };
+      for (const [block, ticket] of blocksOfTickets(openAny(stored, every))) if (ticket === id) ofTicket.add(block);
+      blocksIn.set(hash, { all: stored.entry.blocks.map((block) => block.id), ofTicket });
+    }
+    const needed = new Set([...blocksIn.values()].flatMap(({ all, ofTicket }) => all.filter((block) => !ofTicket.has(block))));
+    return [...blocksIn].flatMap(([hash, { ofTicket }]) => (there.has(hash) ? [...ofTicket].filter((block) => !needed.has(block)) : []));
   }
 
   // ---- A state that was only named ----
@@ -221,10 +231,10 @@ export class Past {
     const closings = entries.filter(({ admin }) => admin?.close !== undefined);
     const last = closings.at(-1);
     const isHere = ({ seq, hash }: ChainHead): boolean => states[seq - 1]?.head.hash === hash;
-    // The owner may have decided again since
-    const isReplaced = ({ hash, number }: NonNullable<typeof awaited>): boolean => closings.some(({ admin }) => {
+    // The owner may have decided again since. A history with another beginning cannot name this one
+    const isReplaced = ({ hash, number, first }: NonNullable<typeof awaited>): boolean => closings.some(({ admin }) => {
       const close = admin?.close;
-      return close !== undefined && close.number > number && close.dropped.some((other) => other.hash === hash && other.number === number);
+      return close !== undefined && close.number > number && (first !== entryHash(entries[0] as Entry) || close.dropped.some((other) => other.hash === hash && other.number === number));
     });
     const missing = named.find((head) => !isHere(head)) ?? (awaited === undefined || isHere(awaited) || isReplaced(awaited) ? undefined : awaited);
     if (missing !== undefined && !(last !== undefined && confirmed?.seq === last.seq - 1 && confirmed.hash === last.prev)) {
@@ -241,7 +251,7 @@ export class Past {
   /** This copy is about to give up its own history for the one of the server. If that never arrives, it still knows why. */
   awaitDecision({ entries }: Chain): void {
     const closing = entries.filter(({ admin }) => admin?.close !== undefined).at(-1);
-    if (closing !== undefined) this.note(() => ({ awaited: { seq: closing.seq, hash: entryHash(closing), number: closing.admin?.close?.number as number } }));
+    if (closing !== undefined) this.note(() => ({ awaited: { seq: closing.seq, hash: entryHash(closing), number: closing.admin?.close?.number as number, first: entryHash(entries[0] as Entry) } }));
   }
 
   // ---- Another history on the server ----

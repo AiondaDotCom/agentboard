@@ -15,7 +15,7 @@ import { OwnCopy } from '../src/own-copy.js';
 import { isDecided, Past } from '../src/past.js';
 import { LOST, TamperError, Workspace, type Project } from '../src/project.js';
 import { forgottenAgents, Restore, type ProjectRestore } from '../src/restore.js';
-import { forged, submit } from './forge.js';
+import { forged, keyOf, submit } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
 import { TestServer } from './server.js';
 
@@ -93,6 +93,32 @@ describe('removing for good', () => {
     expect(onServer(aside)).toEqual([]);
     // Whoever never saw that history accepts the order as well
     expect((await new Workspace(owner.identity, server.store('new')).open(id)).state.tickets.size).toBe(0);
+  });
+
+  it('leaves blocks that an entry of another history needs, whatever a member says about them', async () => {
+    const hermes = await server.agent(owner, 'Hermes', [id]);
+    const project = await owner.open(id);
+    const theirs = await hermes.open(id);
+    const spam = await theirs.createTicket({ title: 'Spam' });
+    const fork = project.state.head;
+    await project.sync();
+    // Only there, and the owner could still bring it over
+    const precious = forged(owner, project, { head: fork, changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title: 'Precious', column: 'backlog' } }] });
+    const own = pack([{ head: { kind: 'comment.create', objectId: randomUUID(), parentId: spam }, content: { body: 'x' } }], { projectId: id, epoch: 1 }, keyOf(project));
+    const other = forged(hermes, theirs, { head: fork, changes: [{ head: { kind: 'comment.create', objectId: randomUUID(), parentId: spam }, content: { body: 'Its own' } }] });
+    // Its first block says what is in the entry. Without that nobody could read the rest
+    const claims = precious.entry.blocks.map((block): StoredEntry => ({
+      entry: signEntry(fork, { projectId: id, epoch: 1, time: 1, operationId: randomUUID(), blocks: own.map(({ id: each, data }, index) => ({ id: index === 0 ? each : block.id, hash: blockHash(data) })) }, hermes.identity.keys),
+      blocks: [own[0]?.data as Buffer, null],
+    }));
+    server.tamper = (req, answer): unknown => (req.path.endsWith('/aside') ? { ...answer as object, next: null, entries: [...claims, precious, other], keys: [] } : answer);
+    await project.deleteTicket(spam);
+    const sent = vi.spyOn(owner.api, 'call');
+    // The server does not really have that history, so it refuses. What counts is what the owner has signed
+    await expect(project.purgeTicket(spam, project.state.tickets.get(spam)?.deleted as never)).rejects.toThrow();
+    const removed = sent.mock.calls.flatMap(([, , body]) => (body as { entry?: Entry } | undefined)?.entry?.admin?.remove?.blocks ?? []);
+    for (const { id: block } of precious.entry.blocks) expect(removed).not.toContain(block);
+    expect(removed).toContain(other.entry.blocks[1]?.id);
   });
 
   it('never believes the server which blocks belong to the ticket', async () => {

@@ -132,7 +132,10 @@ describe('an interruption', () => {
     past.awaitDecision(chainOf(first, one));
     expect(() => { past.checkNamed(chainOf(first, one)); }).not.toThrow();
     expect(() => { past.checkNamed(chainOf(first, closing(2, [one]))); }).not.toThrow();
-    for (const other of [chainOf(first), chainOf(first, closing(2)), chainOf(first, closing(1, [one]))]) expect(() => { past.checkNamed(other); }).toThrow(/named entry 2/);
+    // With another beginning nothing in common can be named, see `dropped`
+    const start = { ...first, time: 5 };
+    expect(() => { past.checkNamed(chainOf(start, closing(2))); }).not.toThrow();
+    for (const other of [chainOf(start), chainOf(start, closing(1, [one])), chainOf(first), chainOf(first, closing(2)), chainOf(first, closing(1, [one]))]) expect(() => { past.checkNamed(other); }).toThrow(/named entry 2/);
     // A person has compared it with the owner
     past.confirm(headAt([first], 1));
     expect(() => { past.checkNamed(chainOf(first, { ...closing(2), prev: entryHash(first) })); }).not.toThrow();
