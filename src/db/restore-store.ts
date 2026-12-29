@@ -23,10 +23,13 @@ export class RestoreStore {
     this.db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(SET, randomUUID());
   }
 
-  /** From the signed project directory. */
-  decided(id: string): Decided | undefined { return this.directory()?.decided?.[id]; }
+  /** From the signed project directory, only if this key has signed it: whoever stole an earlier one could have decided anything. */
+  decided(id: string, owner: string): Decided | undefined {
+    const directory = this.directory();
+    return directory?.owner === owner ? directory.decided?.[id] : undefined;
+  }
 
-  /** The owner has signed that this id belongs to an encrypted project, also if this server has lost it. */
+  /** The owner has signed that this id belongs to an encrypted project, also if this server has lost it. That stays with new keys. */
   isEncrypted(id: string): boolean { return this.directory()?.projects[id] === 'encrypted'; }
 
   private directory(): ProjectDirectory | undefined {

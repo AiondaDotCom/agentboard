@@ -107,7 +107,7 @@ describe('Zwei Verläufe', () => {
     expect(server.db.getProject(source)).toBeUndefined();
     const { onlyHere } = await choose(id, 'rejected');
     expect(onlyHere).toMatchObject({ isOldThere: false });
-    expect(accountOf(onlyHere)).toEqual(['New work: the whole ticket', 'Readable: the whole ticket']);
+    expect(accountOf(onlyHere)).toEqual(['New work: the whole ticket', 'Old: name, description or columns of the project', 'Readable: the whole ticket']);
     await expect(close(id)).rejects.toThrow(/no release of the takeover/);
     const rescue = new Rescue(owner);
     const { tickets } = await rescue.view(id);
@@ -320,7 +320,7 @@ describe('a rejected takeover deleted for good', () => {
     server.service.deleteProject(source);
     const { message, found } = await refusal();
     expect(message).toMatch(/does not exist any more/);
-    expect(accountOf(found)).toEqual(['Readable: the whole ticket']);
+    expect(accountOf(found)).toEqual(['Old: name, description or columns of the project', 'Readable: the whole ticket']);
     await purge(found.digest);
   });
 

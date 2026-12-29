@@ -1,9 +1,10 @@
 import { HISTORY, ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
 import { E2eError } from '../../src/e2e/encoding.js';
+import type { ChainHead } from '../../src/e2e/entry.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { message, MessageError, type Message } from './message.js';
 import { textOf, type Project, type Workspace } from './project.js';
-import { begunCopy, isSaved, NO_SEED, seedOf } from './save-copy.js';
+import { copyFor, isSaved, NO_SEED, seedOf, type Wanted } from './save-copy.js';
 import { FormerNames } from './take-over-names.js';
 import { filesIn, loadFiles, originOfDiagram, originOfDraft, originOfScreenshot, parse, takenFile, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { blockers, describeHistory, describeOrigin, historyOf, inParts, originOfComment, originOfProject, originOfTicket, isSameColumns, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
@@ -40,7 +41,7 @@ export async function findRest(project: Project, source: TakeoverSource, files: 
   }
   const released = atRelease(project);
   const plan = new TakeoverPlan(source, originOfProject(project), new Set());
-  const names = new FormerNames(source);
+  const names = new FormerNames(plan);
   const tickets: { ticket: SourceTicket; messages: Message[] }[] = [];
   for (const [index, ticket] of source.tickets.entries()) {
     files.progress(index, source.tickets.length);
@@ -86,7 +87,9 @@ function changedFields(taken: BoardTicket, ticket: SourceTicket, { texts = {}, v
     ...Object.entries(values).filter(([field, value]) => field !== 'assignee' && sorted(taken[field as keyof BoardTicket]) !== sorted(value)).map(([field]) => field),
     // The new project may have released it. What counts is who it was in the old one
     ...((origin?.assignee?.id ?? null) === ticket.assigneeId ? [] : ['assignee']),
-    ...((taken.deleted !== null) === (ticket.deletion !== null) && names.isSameOrigin(origin?.deletion ?? null, wanted?.deletion ?? null) ? [] : ['deletion']),
+    ...((taken.deleted !== null) === (ticket.deletion !== null) && names.isSameDeletion(origin?.deletion ?? null, wanted?.deletion ?? null) ? [] : ['deletion']),
+    // The time of the last change alone says nothing: whatever changes the content is in the history as well
+    ...(names.isSameStart(origin, wanted) ? [] : ['original author and times']),
   ];
   // Every other change is in the history as well
   return fields.length > 0 || (then.length === now.length && names.isContinued(then, now)) ? fields : ['history'];
@@ -140,30 +143,34 @@ async function itemChange(released: Project, taken: BoardTicket, { drafts }: Sou
 
 // ---- Saving ----
 
+export interface Saved { readonly id: string; readonly head: ChainHead }
+
 /**
  * Copies these tickets into a new encrypted project. It is no takeover: the old project
  * already has one. Only the owner is a member. The list of the project that was taken over
  * can name somebody who was removed since, or whom a thief of earlier keys has added, and a
  * member could write there before everything is saved. All ids follow from the content, so a
  * repeated attempt continues where it was interrupted. `notes` are added to what is said about a ticket, by its old id.
+ * Returns the state that was checked.
  */
-export async function saveRest(workspace: Workspace, source: TakeoverSource, files: Files, notes: ReadonlyMap<string, string> = new Map()): Promise<Project> {
+export async function saveRest(workspace: Workspace, source: TakeoverSource, files: Files, notes: ReadonlyMap<string, string> = new Map()): Promise<Saved> {
   const { read, digests } = await loadFiles(filesIn(source.tickets), (file) => files.read(file));
   const plan = planOf(source, seedOf(workspace, source, [itemsOf(planOf(source, NO_SEED), notes), digests]));
   const problems = blockers(plan.source);
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
   // Next to the project that was taken over, so not with the same name
-  const target = await begunCopy(workspace, plan) ?? await workspace.create(`${source.project.name} (2)`, source.project.description, plan.columns());
   const items = itemsOf(plan, notes);
+  const wanted: Wanted = { name: `${source.project.name} (2)`, description: source.project.description, columns: plan.columns(), items, read };
+  const target = await copyFor(workspace, wanted);
   const parts = inParts(target.notTaken(items));
   for (const [index, part] of parts.entries()) {
     files.progress(index, parts.length);
     await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await read(item.source) }))));
   }
   // From the server and not from memory: this is what will be left
-  const isComplete = await workspace.readAgain(target.id, (project) => isSaved(project, items, read));
-  if (!isComplete) throw new MessageError(message('Project {id} does not contain everything that was to be saved. The old project was not deleted', { id: target.id }));
-  return target;
+  const head = await workspace.readAgain(target.id, async (project) => (await isSaved(project, wanted) ? project.state.head : null));
+  if (head === null) throw new MessageError(message('Project {id} does not contain everything that was to be saved. The old project was not deleted', { id: target.id }));
+  return { id: target.id, head };
 }
 
 function planOf(source: TakeoverSource, seed: string): TakeoverPlan {

@@ -2,8 +2,9 @@ import { createHmac } from 'node:crypto';
 import { HISTORY, ORIGIN, type Change, type FileRef } from '../../src/e2e/board.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
+import type { ColumnDef } from '../../src/types.js';
 import { message, MessageError } from './message.js';
-import type { Project, Workspace } from './project.js';
+import { startOf, type Project, type Workspace } from './project.js';
 import { filesIn, loadFiles, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { blockers, describeHistory, inParts, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
 
@@ -29,10 +30,26 @@ export const NO_SEED = '00';
 /** Tickets it depends on that are not copied with it. */
 export const leftOut = ({ tickets }: TakeoverSource, { dependsOn }: SourceTicket): string[] => dependsOn.filter((id) => !tickets.some((ticket) => ticket.id === id));
 
-/** What an earlier attempt has begun. Never a project that somebody else can read. */
-export async function begunCopy(workspace: Workspace, plan: TakeoverPlan): Promise<Project | undefined> {
-  const [first] = plan.columns();
-  return (await workspace.refresh()).find(({ state }) => state.deleted === null && state.members.every(({ computer }) => computer === true) && state.columns.includes(first?.id ?? ''));
+/** Everything a copy has to contain. */
+export interface Wanted {
+  readonly name: string; readonly description: string; readonly columns: readonly ColumnDef[];
+  readonly items: readonly PlannedItem[];
+  readonly read: (file: SourceFile) => Promise<Buffer>;
+}
+
+/**
+ * What an earlier attempt has begun, or a new project. Never one that somebody else can read, and
+ * none that can no longer become complete: an id is used only once, also if its ticket was deleted for good.
+ */
+export async function copyFor(workspace: Workspace, wanted: Wanted): Promise<Project> {
+  const { name, description, columns, items } = wanted;
+  for (const project of await workspace.refresh()) {
+    const { deleted, members, columns: present } = project.state;
+    if (deleted !== null || !members.every(({ computer }) => computer === true) || !present.includes(columns[0]?.id ?? '')) continue;
+    const missing = new Set(project.notTaken(items));
+    if (await isSaved(project, { ...wanted, items: items.filter((item) => !missing.has(item)) })) return project;
+  }
+  return workspace.create(name, description, columns);
 }
 
 /**
@@ -45,22 +62,25 @@ export async function saveCopy(workspace: Workspace, from: CopySource): Promise<
   const plan = planOf(from, seedOf(workspace, from.source, [itemsOf(planOf(from, NO_SEED), from), digests]));
   const problems = blockers(plan.source);
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
-  const target = await begunCopy(workspace, plan) ?? await workspace.create(from.source.project.name, from.source.project.description, plan.columns());
   const items = itemsOf(plan, from);
+  const wanted: Wanted = { ...from.source.project, columns: plan.columns(), items, read };
+  const target = await copyFor(workspace, wanted);
   for (const part of inParts(target.notTaken(items))) {
     await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await read(item.source) }))));
   }
   // From the server and not from memory: this is what will be left
-  if (!await workspace.readAgain(target.id, (project) => isSaved(project, items, read))) throw new MessageError(message('Project {id} does not contain everything that was to be saved. Try again', { id: target.id }));
+  if (!await workspace.readAgain(target.id, (project) => isSaved(project, wanted))) throw new MessageError(message('Project {id} does not contain everything that was to be saved. Try again', { id: target.id }));
   return target;
 }
 
 /** Whether all of this was written, exactly so, and nothing of it was removed for good. Work since then may have changed it: the history still has it. */
-export async function isSaved(project: Project, items: readonly PlannedItem[], read: (file: SourceFile) => Promise<Buffer>): Promise<boolean> {
+export async function isSaved(project: Project, { name, description, columns, items, read }: Wanted): Promise<boolean> {
   const nameOf = ({ kind, objectId }: Pick<Change, 'kind' | 'objectId'>): string => `${kind}/${objectId}`;
   const written = new Map<string, Change>();
   for (const { seq } of project.entries) for (const change of project.changesAt(seq)) if (!written.has(nameOf(change))) written.set(nameOf(change), change);
   const inOrder = (content: object): string => JSON.stringify(Object.entries(content).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const start = written.get(nameOf({ kind: 'project.create', objectId: project.id }));
+  if (inOrder(start?.content ?? {}) !== inOrder(startOf(name.trim(), description, columns))) return false;
   for (const item of items) {
     const { objectId, parentId = objectId, texts, values, source } = item;
     const change = written.get(nameOf(item));

@@ -215,7 +215,7 @@ describe('deleting the old project', () => {
     expect(isThere()).toBe(false);
   });
 
-  it('continues a saving that was interrupted, and deletes nothing if the server lost some of it', async () => {
+  it('continues a saving that was interrupted, and begins a new one if some of it was deleted for good', async () => {
     work(() => { for (let number = 0; number < 12; number++) server.service.createTicket(old.id, `Late ${String(number)}`); });
     const append = server.service.e2e.append.bind(server.service.e2e);
     let count = 0;
@@ -236,8 +236,9 @@ describe('deleting the old project', () => {
     const { id } = ticketViews(project)[0] ?? { id: '' };
     await project.deleteTicket(id);
     await project.purgeTicket(id, project.state.tickets.get(id)?.deleted ?? { seq: 0, hash: '' });
-    await expect(remove(['save'])).rejects.toThrow(/does not contain everything/);
-    expect(isThere()).toBe(true);
+    await remove(['save']);
+    expect(isThere()).toBe(false);
+    expect((await owner.refresh()).filter(({ state }) => state.takeover === null && state.deleted === null).map((each) => ticketViews(each).length).sort()).toEqual([11, 12]);
   });
 
   it('stops if somebody changes the old project while the owner decides', async () => {

@@ -176,15 +176,84 @@ describe('deleting the old project', () => {
     expect(said()).toMatch(new RegExp(`depend on tickets that were not saved with them.*${ids.one} "One" → ${ids.two} "Two"`));
   });
 
-  it('makes sure that what was saved is still there', async () => {
+  const copies = async (): Promise<Project[]> => (await again().refresh()).filter(({ state }) => state.texts['name'] === 'Old project (2)');
+  const purgeLate = async (): Promise<void> => { const [saved] = await copies() as [Project]; await purge(saved, copyOf(saved, 'Late')); };
+  /** Runs once, right before the server is asked to delete. */
+  const beforeDeletion = (change: () => Promise<void>): void => {
+    const { deleteSource } = Project.prototype;
+    vi.spyOn(Project.prototype, 'deleteSource').mockImplementationOnce(async function late(this: Project, ...args) {
+      await change();
+      return deleteSource.apply(this, args);
+    });
+  };
+
+  it.each(['while the owner is asked', 'right before the deletion'])('makes sure that what was saved is still there, and saves it again: %s', async (moment) => {
     await run();
     work(() => { server.service.createTicket(old.id, 'Late'); });
-    const savedIn = async (workspace: Workspace): Promise<Project> => (await workspace.refresh()).find(({ state }) => state.texts['name'] === 'Old project (2)') as Project;
-    await expect(remove('save', async () => {
-      const saved = await savedIn(again());
-      await purge(saved, copyOf(saved, 'Late'));
-    })).rejects.toThrow(/does not contain everything/);
+    if (moment === 'right before the deletion') beforeDeletion(purgeLate);
+    await remove('save', moment === 'right before the deletion' ? undefined : purgeLate);
+    expect(isThere()).toBe(false);
+    const all = await copies();
+    expect(all.map((project) => ticketViews(project).map(({ title }) => title)).sort()).toEqual([[], ['Late']]);
+    // The owner knows where it is now
+    expect(shown.filter((line) => line.startsWith('Saved in the new encrypted project'))).toHaveLength(2);
+    expect(shown.filter((line) => line.startsWith('Saved in the new encrypted project')).at(-1)).toContain(all.find((project) => ticketViews(project).length > 0)?.id);
+  });
+
+  it('may go on in the copy meanwhile, also if this was decided before and an answer was lost', async () => {
+    await run();
+    const deletion = vi.spyOn(server.db, 'deleteProject').mockReturnValue(undefined as never);
+    await remove();
+    deletion.mockRestore();
+    work(() => { server.service.createTicket(old.id, 'Late'); });
+    beforeDeletion(async () => { await (await copies())[0]?.createTicket({ title: 'Work goes on' }); });
+    await remove('save');
+    expect(isThere()).toBe(false);
+    expect((await copies()).map((project) => ticketViews(project).map(({ title }) => title).sort())).toEqual([['Late', 'Work goes on']]);
+  });
+
+  it('gives up with the reason if the copy changes all the time', async () => {
+    await run();
+    work(() => { server.service.createTicket(old.id, 'Late'); });
+    const { deleteSource } = Project.prototype;
+    vi.spyOn(Project.prototype, 'deleteSource').mockImplementation(async function late(this: Project, ...args) {
+      await (await copies())[0]?.createTicket({ title: 'Work goes on' });
+      return deleteSource.apply(this, args);
+    });
+    await expect(remove('save')).rejects.toThrow(/saved from the old project was changed/);
     expect(isThere()).toBe(true);
+  });
+
+  it('counts the saved name, description and columns as well', async () => {
+    await run();
+    work(() => { server.service.updateProject(old.id, { description: 'Late' }); });
+    const { create } = Workspace.prototype;
+    vi.spyOn(Workspace.prototype, 'create').mockImplementationOnce(function other(this: Workspace, name, _description, ...rest) { return create.call(this, name, 'Other', ...rest); });
+    await expect(remove('save')).rejects.toThrow(/does not contain everything/);
+    expect(isThere()).toBe(true);
+    await remove('save');
+    expect(isThere()).toBe(false);
+    expect((await copies()).map(({ state }) => state.texts['description']).sort()).toEqual(['Late', 'Other']);
+  });
+
+  it('names another author or time of creation of a ticket, but not a dependency that was deleted for good', async () => {
+    const four = server.service.createTicket(old.id, 'Four', '', undefined, null, undefined, null, [ids.two]).id;
+    server.service.deleteTicket(old.id, four);
+    await run();
+    for (const change of [{ agentId: null }, { createdAt: '2020-01-01 00:00:00' }]) {
+      shown = [];
+      showing((source) => { Object.assign(ticketIn(source, ids.one) ?? {}, change); });
+      await remove('stop');
+      expect(said()).toMatch(/Changed: ticket \S+ "One": original author and times/);
+    }
+    // Neither the order in a column nor a ticket that is gone is work that could be lost
+    shown = [];
+    showing((source) => {
+      Object.assign(ticketIn(source, ids.one) ?? {}, { updatedAt: '2099-01-01 00:00:00' });
+      Object.assign(source, { tickets: source.tickets.filter(({ id }) => id !== ids.two) });
+    });
+    await remove(undefined, undefined, /Delete the old project/);
+    expect(said()).not.toContain('Changed');
   });
 
   it('goes to the project the owner has chosen after a takeover was released twice', async () => {
@@ -228,6 +297,23 @@ describe('a saved copy', () => {
     expect([htmlOf(first), htmlOf(second)]).toEqual(['old', 'new']);
     expect((await saveCopy(owner, copy('new'))).id).toBe(second.id);
     expect(commentViews(second, ticketOf(second)).map(({ body }) => body).join('\n')).toContain('ticket-two');
+  });
+
+  it('has the name, description and columns it should have', async () => {
+    const { create } = Workspace.prototype;
+    vi.spyOn(Workspace.prototype, 'create').mockImplementationOnce(function other(this: Workspace, name, description, columns, ...rest) { return create.call(this, name, description, columns.map((column) => ({ ...column, title: 'Other' })), ...rest); });
+    await expect(saveCopy(owner, copy('old'))).rejects.toThrow(/does not contain everything/);
+    const { id } = await saveCopy(owner, copy('old'));
+    expect((await saveCopy(owner, copy('old'))).id).toBe(id);
+  });
+
+  it('is begun again if something of it was deleted for good', async () => {
+    const first = await saveCopy(owner, copy('old'));
+    await purge(first, ticketOf(first).id);
+    const second = await saveCopy(owner, copy('old'));
+    expect(second.id).not.toBe(first.id);
+    expect(htmlOf(second)).toBe('old');
+    expect((await saveCopy(owner, copy('old'))).id).toBe(second.id);
   });
 
   it('counts as complete only with exactly this content, also if work has gone on there', async () => {
@@ -301,10 +387,16 @@ describe('a rejected takeover', () => {
     service.htmlDrafts.review(old.id, ids.one, ids.draft, 1, 'needs_changes', 'Button', [service.htmlDrafts.get(old.id, ids.one, ids.draft, 1).screenshots[0]?.id ?? ''], true, hermes);
     service.htmlDrafts.approve(old.id, ids.one, ids.draft, 1);
     service.assignTicket(old.id, ids.two, hermes);
-    const three = service.createTicket(old.id, 'Three').id;
+    const three = service.createTicket(old.id, 'Three', '', undefined, null, undefined, null, [ids.one]).id;
     service.deleteTicket(old.id, three);
     const project = await rejected();
     expect(await partsOf(project)).toEqual({});
+    const later = (field: string): object => ({ agentId: null, field, oldValue: '', newValue: 'Later', createdAt: '2099-01-01 00:00:00' });
+    /** Whatever it says about the time: only an entry in the history shows that the old ticket went on. */
+    const changed = (id: string, change: object, field?: string) => (source: TakeoverSource): void => {
+      const found = ticketIn(source, id);
+      Object.assign(found ?? {}, change, { updatedAt: '2099-01-01 00:00:00', revisions: [...found?.revisions ?? [], ...(field === undefined ? [] : [later(field)])] });
+    };
     const cases: [(source: TakeoverSource) => void, Record<string, string[]>][] = [
       [(source): void => { Object.assign(source.project, { name: 'Another name' }); }, { 'Old project': ['name, description or columns of the project'] }],
       [(source): void => { Object.assign(source.project.columns[0] ?? {}, { instruction: 'Other' }); }, { 'Old project': ['name, description or columns of the project'] }],
@@ -316,7 +408,26 @@ describe('a rejected takeover', () => {
       [(source): void => { Object.assign(ticketIn(source, ids.two) ?? {}, { revisions: [], updatedAt: '2099-01-01 00:00:00' }); }, { Two: ['history'] }],
       [(source): void => { Object.assign(ticketIn(source, three)?.deletion ?? {}, { time: '2020-01-01 00:00:00' }); }, { Three: ['deletion'] }],
       [(source): void => { Object.assign(ticketIn(source, three) ?? {}, { deletion: null }); }, { Three: ['deletion'] }],
+      [(source): void => { Object.assign(ticketIn(source, three)?.deletion ?? {}, { dependsOn: [] }); }, { Three: ['deletion'] }],
+      [(source): void => { Object.assign(ticketIn(source, three)?.deletion ?? {}, { neededBy: [ids.two] }); }, { Three: ['deletion'] }],
+      [changed(ids.one, { title: 'Other' }), { One: ['fields'] }],
+      [changed(ids.one, { title: 'Other' }, 'priority'), { One: ['fields'] }],
+      [changed(ids.one, { priority: 'high' }, 'title'), { One: ['fields'] }],
+      [changed(ids.one, { assigneeId: hermes }), { One: ['fields'] }],
+      [changed(ids.one, { agentId: null }), { One: ['fields'] }],
+      [changed(ids.one, { createdAt: '2020-01-01 00:00:00' }, 'title'), { One: ['fields'] }],
+      [changed(three, { deletion: null }, 'title'), { Three: ['deletion'] }],
     ];
+    for (const change of [
+      changed(ids.one, {}), changed(ids.one, { title: 'Later' }, 'title'), changed(ids.one, { priority: 'high' }, 'priority'), changed(ids.one, { blockedReason: 'Later' }, 'blocked_reason'),
+      changed(ids.one, { assigneeId: hermes }, 'assigneeId'), changed(ids.one, { agentId: null }, 'agentId'), changed(three, { deletion: null }, 'deleted'),
+    ]) {
+      showing(change);
+      expect(await partsOf(project)).toEqual({});
+    }
+    // What the deleted ticket had depended on is gone from the list, but still named
+    showing((source) => { Object.assign(source, { tickets: source.tickets.filter(({ id }) => id !== ids.one) }); });
+    expect(await partsOf(project)).toEqual({ One: ['the whole ticket'] });
     const digests = new Set<string>();
     for (const [change, expected] of cases) {
       showing(change);
@@ -324,8 +435,15 @@ describe('a rejected takeover', () => {
       digests.add((await onlyThere(again(), project.id, old.id)).digest);
     }
     // The same words can stand for different content
-    expect(digests.size).toBeGreaterThanOrEqual(cases.length - 3);
+    expect(digests.size).toBeGreaterThanOrEqual(9);
     await expect(purgeProject(owner, await taken(), project.state.deleted as never, undefined)).rejects.toThrow(/deletion/);
+  });
+
+  it('has everything only there if the old project is gone, also its name and columns', async () => {
+    const project = await rejected();
+    const { tickets, isOldThere } = await onlyThere(again(), project.id, 'gone');
+    expect(isOldThere).toBe(false);
+    expect(tickets.map(({ title, parts }) => [title, parts])).toEqual([['Old project', ['name, description or columns of the project']], ['One', ['the whole ticket']], ['Two', ['the whole ticket']]]);
   });
 
   it.each([['the draft', /\/drafts\/[^/]+\/1$/, 'drafts'], ['the screenshot', /\/screenshots\//, 'screenshots']])('compares the bytes of %s', async (_what, route, part) => {

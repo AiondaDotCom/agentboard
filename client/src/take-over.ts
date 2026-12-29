@@ -5,6 +5,7 @@ import { BoardRuleError, ORIGIN } from '../../src/e2e/board.js';
 import type { Decided } from '../../src/e2e/directory.js';
 import type { ChainHead, Member } from '../../src/e2e/entry.js';
 import { releaseTakeover } from '../../src/e2e/history.js';
+import { ServerError } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import { readIfThere, readSource } from './only-there.js';
 import { listOf } from './owner-projects.js';
@@ -13,7 +14,7 @@ import { textOf, type Project, type Workspace } from './project.js';
 import { leftOut } from './save-copy.js';
 import { attachmentIds, filesIn, isSameFile, loadFiles, parse, readFile, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { countFor, mixed } from './take-over-parts.js';
-import { findRest, saveRest, type Files, type Rest } from './take-over-rest.js';
+import { findRest, saveRest, type Files, type Rest, type Saved } from './take-over-rest.js';
 import { blockers, commentIds, contestedGroups, holderOf, newId, originOfProject, TakeoverPlan, type ProjectOrigin } from './take-over-plan.js';
 
 /** `label`: the name is a text of the program, which the board translates. */
@@ -52,7 +53,7 @@ function missingAgents({ state: { authors, members: present } }: Project): Messa
 export class TakeOver {
   private projects: Project[] = [];
   /** Checks what was saved from the old project once more, and adds what is missing. */
-  private saveAgain: (() => Promise<Project>) | undefined;
+  private saveAgain: (() => Promise<Saved>) | undefined;
 
   constructor(private readonly workspace: Workspace, private readonly sourceId: string, private readonly dialog: Dialog) {}
 
@@ -132,11 +133,13 @@ export class TakeOver {
       const now = await this.compare(project);
       requireVisible(project);
       if (now.digest !== digest) throw new MessageError(message('One of the two projects was changed since the comparison. Nothing was deleted. Start again to compare them once more.'));
-      await this.saveAgain?.();
+      // The server deletes only if both projects are still as they were checked here
+      const saved = await this.saveAgain?.();
       try {
-        return await project.deleteSource(adminKey, now.head);
+        return await project.deleteSource(adminKey, now.head, saved);
       } catch (error) {
-        if (!(error instanceof BoardRuleError) || error.code !== 'changed' || attempt === 5) throw error;
+        const isChanged = error instanceof BoardRuleError ? error.code === 'changed' : error instanceof ServerError && error.code === 'saved_copy_changed';
+        if (!isChanged || attempt === 5) throw error;
       }
     }
   }
@@ -160,10 +163,16 @@ export class TakeOver {
     const kept = choice === 'save' ? all : choice === 'each' ? await this.chooseKept(all) : [];
     if (choice === 'save' || kept.length > 0) {
       const { notes, pairs } = this.dependenciesOf(project, source, kept);
-      this.saveAgain = (): Promise<Project> => saveRest(this.workspace, { ...source, tickets: kept }, files, notes);
-      const saved = await this.saveAgain();
-      this.dialog.say(message('Saved in the new encrypted project {id}. Only you have access to it. Add the agents that are to work there', { id: saved.id }),
-        ...(pairs.length === 0 ? [] : [message('Some of these tickets depend on tickets that were not saved with them. A comment there names them: {pairs}', { pairs: pairs.join(', ') })]));
+      let place: string | undefined;
+      this.saveAgain = async (): Promise<Saved> => {
+        const saved = await saveRest(this.workspace, { ...source, tickets: kept }, files, notes);
+        // Another one if something was deleted for good in the first
+        if (saved.id !== place) this.dialog.say(message('Saved in the new encrypted project {id}. Only you have access to it. Add the agents that are to work there', { id: saved.id }));
+        place = saved.id;
+        return saved;
+      };
+      await this.saveAgain();
+      this.dialog.say(...(pairs.length === 0 ? [] : [message('Some of these tickets depend on tickets that were not saved with them. A comment there names them: {pairs}', { pairs: pairs.join(', ') })]));
       if (kept.length === all.length) return true;
     }
     const lost = all.filter((ticket) => !kept.includes(ticket));
