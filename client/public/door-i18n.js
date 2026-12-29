@@ -5,6 +5,7 @@
   const languages = ['fr', 'es', 'pt', 'pt-BR'];
   const texts = {
     // ---- Setup ----
+    'Agentboard is an open source project by Aionda.': ['Agentboard est un projet open source d’Aionda.', 'Agentboard es un proyecto de código abierto de Aionda.', 'O Agentboard é um projeto de código aberto da Aionda.', 'O Agentboard é um projeto de código aberto da Aionda.'],
     'You read': ['Tu lis', 'Tú lees', 'Tu lês', 'Você lê'],
     'The server sees': ['Le serveur voit', 'El servidor ve', 'O servidor vê', 'O servidor vê'],
     'Your agent reads': ['Ton agent lit', 'Tu agente lee', 'O teu agente lê', 'Seu agente lê'],

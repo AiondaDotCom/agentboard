@@ -614,6 +614,8 @@ test('a first setup on the computer of the server shows the admin key, and encry
   const home = page.getByRole('link', { name: 'aionda.com' });
   await expect(home).toHaveAttribute('href', 'https://aionda.com');
   await expect(home).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(page.locator('.door-footer p')).toHaveText('Agentboard is an open source project by Aionda.');
+  await expect(page.getByRole('link', { name: 'GitHub' })).toHaveAttribute('href', 'https://github.com/AiondaDotCom/agentboard');
   for (const [colorScheme, width] of [['dark', 1280], ['light', 1280], ['light', 390], ['dark', 390]] as const) {
     await page.emulateMedia({ colorScheme });
     await page.setViewportSize({ width, height: 800 });
@@ -621,6 +623,7 @@ test('a first setup on the computer of the server shows the admin key, and encry
     const selection = page.locator('.door header select');
     expect((await selection.boundingBox())?.y).toBeLessThan(((await logo.boundingBox())?.y ?? 0) + 20);
     await page.screenshot({ path: test.info().outputPath(`setup-${colorScheme}-${String(width)}.png`) });
+    await page.locator('.door-footer').screenshot({ path: test.info().outputPath(`footer-${colorScheme}-${String(width)}.png`) });
   }
   await page.emulateMedia({ media: 'print' });
   await expect(page.locator('#sheet')).toBeVisible();
@@ -630,6 +633,7 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.selectOption('[data-language-select]', 'de');
   await expect(page.locator('#intro')).toContainText('Ende-zu-Ende');
+  await expect(page.locator('.door-footer p')).toHaveText('Agentboard ist ein Open-Source-Projekt von Aionda.');
   await page.screenshot({ path: test.info().outputPath('intro.png') });
   await page.fill('#new-password', PASSWORD);
   await page.fill('#repeat-password', PASSWORD);
@@ -646,6 +650,7 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.click('#setup-form [type=submit]');
   await expect(page.locator('#done')).toBeVisible();
   await expect(page.locator('#first-key')).toHaveText('');
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
   await expect(page.locator('#connect-claude')).toHaveText(/^claude mcp add -s user agentboard-encrypted -- npx -y @aiondadotcom\/agentboard-client@\S+ mcp$/);
   await expect(page.locator('#connect-codex')).toHaveText(/^codex mcp add agentboard-encrypted -- npx -y \S+ mcp$/);
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);

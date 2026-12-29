@@ -573,6 +573,7 @@
     "The server sees": "Der Server sieht",
     "Your agent reads": "Dein Agent liest",
     "Fix the login on phones": "Login auf dem Handy reparieren",
+    "Agentboard is an open source project by Aionda.": "Agentboard ist ein Open-Source-Projekt von Aionda.",
     "Protect your keys": "Schütze deine Schlüssel",
     "Enter the code that the terminal with agentboard-client shows now. All three are replaced together.": "Gib den Code ein, den das Terminal mit agentboard-client jetzt zeigt. Alle drei werden zusammen ersetzt.",
     "Code": "Code",

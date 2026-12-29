@@ -180,6 +180,8 @@
       $('words').replaceChildren();
       $('first-key').textContent = '';
       show('done');
+      // The button was at the end of a long form
+      window.scrollTo(0, 0);
     });
   });
   $('change-form').addEventListener('submit', (event) => {
