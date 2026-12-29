@@ -20,13 +20,21 @@ export interface PackedChange {
   readonly file?: Uint8Array;
 }
 
-/** A change as read back. `content` and `file` are null if their blocks are gone. */
+/** A file is opened when it is needed: it is large, and nothing on the board depends on what is in it. */
+export interface PlacedFile { readonly blocks: readonly string[]; readonly length: number }
+
+/** A change as read back. `content` is null if its blocks are gone. */
 export interface OpenedChange {
   readonly head: Readonly<Record<string, unknown>>;
   readonly content?: Readonly<Record<string, unknown>> | null;
-  readonly file?: Buffer | null;
+  readonly file?: PlacedFile;
   /** Ids of all blocks with content of this change. */
   readonly blocks: readonly string[];
+}
+
+/** Without its head, nobody can say what an entry was about. */
+export class MissingHeadError extends E2eError {
+  constructor() { super('The head of the entry is missing'); }
 }
 
 const COUNT_BYTES = 2;
@@ -98,33 +106,46 @@ export function unpack(ids: readonly string[], blocks: readonly (Buffer | null)[
     return data === null ? null : openBlock({ id, data }, context, projectKey);
   };
   const first = open(0);
-  if (first === null || first.length < COUNT_BYTES) throw new E2eError('The head of the entry is missing');
+  if (first === null) throw new MissingHeadError();
+  if (first.length < COUNT_BYTES) throw new E2eError('Malformed head');
   const size = first.readUInt16BE();
   if (size === 0 || size > ids.length) throw new E2eError('Malformed head');
   const parts = [first.subarray(COUNT_BYTES), ...Array.from({ length: size - 1 }, (_, index) => open(index + 1))];
-  if (parts.includes(null)) throw new E2eError('The head of the entry is missing');
+  if (parts.includes(null)) throw new MissingHeadError();
   const { changes } = fromBytes(Buffer.concat(parts as Buffer[]));
   if (!Array.isArray(changes) || !changes.every(isRecord)) throw new E2eError('Malformed head');
 
   const used = new Set<number>();
-  const read = ({ blocks: indexes, length }: Place): Buffer | null => {
-    for (const index of indexes) {
+  const take = (value: unknown): Place & { readonly ids: readonly string[] } => {
+    const place = parsePlace(value);
+    const named = place.blocks.map((index) => {
+      const id = ids[index];
+      if (id === undefined) throw new E2eError('Content names a block that is not in its entry');
       if (index < size || used.has(index)) throw new E2eError('A block is used twice');
       used.add(index);
-    }
-    const pieces = indexes.map(open);
-    if (pieces.includes(null)) return null;
-    const bytes = Buffer.concat(pieces as Buffer[]);
-    if (bytes.length !== length) throw new E2eError('Content has another length than its head says');
-    return bytes;
+      return id;
+    });
+    return { ...place, ids: named };
   };
   return changes.map(({ content, file, ...head }): OpenedChange => {
-    const places = [content, file].map((place) => (place === undefined ? undefined : parsePlace(place)));
-    const [contentBytes, fileBytes] = places.map((place) => (place === undefined ? undefined : read(place)));
+    const [text, large] = [content, file].map((place) => (place === undefined ? undefined : take(place)));
+    const bytes = text === undefined ? null : join(text.blocks.map(open), text.length);
     return {
-      head, blocks: places.flatMap((place) => place?.blocks ?? []).map((index) => ids[index] as string),
-      ...(contentBytes === undefined ? {} : { content: contentBytes === null ? null : fromBytes(contentBytes) }),
-      ...(fileBytes === undefined ? {} : { file: fileBytes }),
+      head, blocks: [...text?.ids ?? [], ...large?.ids ?? []],
+      ...(text === undefined ? {} : { content: bytes === null ? null : fromBytes(bytes) }),
+      ...(large === undefined ? {} : { file: { blocks: large.ids, length: large.length } }),
     };
   });
+}
+
+function join(pieces: readonly (Buffer | null)[], length: number): Buffer | null {
+  if (pieces.includes(null)) return null;
+  const bytes = Buffer.concat(pieces as Buffer[]);
+  if (bytes.length !== length) throw new E2eError('Content has another length than its head says');
+  return bytes;
+}
+
+/** The content of a file, or null if a block is gone. `blockOf` finds the blocks of the project by their id. */
+export function openFile({ blocks, length }: PlacedFile, blockOf: (id: string) => Buffer | null, context: BlockContext, projectKey: Uint8Array): Buffer | null {
+  return join(blocks.map((id) => { const data = blockOf(id); return data === null ? null : openBlock({ id, data }, context, projectKey); }), length);
 }

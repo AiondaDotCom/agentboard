@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { BLOCK_CAPACITY, BLOCK_SIZE, blockHash, isBlockId, isPaddedCount, openBlock, paddedCount, sealBlock, SEALED_BLOCK_SIZE, type Block } from '../../../src/e2e/block.js';
 import { deriveKey, encrypt } from '../../../src/e2e/cipher.js';
-import { pack, unpack, type OpenedChange, type PackedChange } from '../../../src/e2e/payload.js';
+import { openFile, pack, unpack, type OpenedChange, type PackedChange, type PlacedFile } from '../../../src/e2e/payload.js';
 
 const key = randomBytes(32);
 const context = { projectId: 'project-1', epoch: 1 };
@@ -65,9 +65,12 @@ describe('content of an entry', () => {
     const blocks = pack(changes, context, key, 60);
     expect(blocks).toHaveLength(64);
     const [first, second] = read(blocks);
-    expect(first?.file?.equals(file)).toBe(true);
+    const blockOf = (id: string): Buffer | null => blocks.find((block) => block.id === id)?.data ?? null;
+    expect(openFile(first?.file as PlacedFile, blockOf, context, key)?.equals(file)).toBe(true);
+    expect(openFile(first?.file as PlacedFile, () => null, context, key)).toBeNull();
+    expect(() => openFile({ blocks: first?.file?.blocks ?? [], length: 5 }, blockOf, context, key)).toThrow('another length');
     expect(first?.blocks).toHaveLength(5);
-    expect(second?.file).toHaveLength(0);
+    expect(second?.file).toMatchObject({ length: 0, blocks: [expect.any(String)] });
   });
 
   it('may need several blocks for its head', () => {
@@ -78,7 +81,7 @@ describe('content of an entry', () => {
 
   it('is null where blocks were removed for good. The head stays', () => {
     const blocks = pack([{ head: { objectId: 'a' }, content: { title: 'A' }, file: Buffer.from('f') }, { head: { objectId: 'b' }, content: { title: 'B' } }], context, key);
-    expect(read(blocks, [1, 2])).toMatchObject([{ head: { objectId: 'a' }, content: null, file: null }, { content: { title: 'B' } }]);
+    expect(read(blocks, [1, 2])).toMatchObject([{ head: { objectId: 'a' }, content: null, file: { length: 1 } }, { content: { title: 'B' } }]);
     expect(() => read(blocks, [0])).toThrow('head of the entry is missing');
     const large = pack(Array.from({ length: 400 }, () => ({ head: { kind: 'x'.repeat(50) } })), context, key);
     expect(() => read(large, [1])).toThrow('head of the entry is missing');
@@ -94,7 +97,7 @@ describe('content of an entry', () => {
     for (const wrong of ['no json', '[]', { changes: 1 }, { changes: [1] }]) expect(() => read(forged(wrong))).toThrow('Malformed');
     expect(() => read(forged({ changes: [] }, 1, 0))).toThrow('Malformed head');
     expect(() => read(forged({ changes: [] }, 1, 9))).toThrow('Malformed head');
-    expect(() => read([sealBlock(Buffer.of(1), context, key)])).toThrow('missing');
+    expect(() => read([sealBlock(Buffer.of(1), context, key)])).toThrow('Malformed head');
     expect(() => unpack([], [], context, key)).toThrow('not in its entry');
   });
 

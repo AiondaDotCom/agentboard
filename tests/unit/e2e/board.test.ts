@@ -1,55 +1,63 @@
+import { randomBytes } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { applyEntry, isObjectId, missingContent, ticketIdOf } from '../../../src/e2e/board.js';
-import { parseEntry } from '../../../src/e2e/chain.js';
+import { sealBlock } from '../../../src/e2e/block.js';
+import { filesOf } from '../../../src/e2e/attachments.js';
+import { isObjectId, ticketIdOf } from '../../../src/e2e/board.js';
+import type { Member } from '../../../src/e2e/entry.js';
 import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
-import type { Member } from '../../../src/e2e/membership.js';
-import { Forge, type Wish } from './forge.js';
+import { openFile, type PackedChange } from '../../../src/e2e/payload.js';
+import { change, World } from './world.js';
 
 const owner = generateKeyPair();
-const [hermes, iris, stranger] = [generateKeyPair(), generateKeyPair(), generateKeyPair()];
+const [hermes, iris] = [generateKeyPair(), generateKeyPair()];
 const HERMES: Member = { agentId: 'agent-hermes', name: 'Hermes', keys: hermes.publicKeys };
 const IRIS: Member = { agentId: 'agent-iris', name: 'Iris', keys: iris.publicKeys };
 const [T1, T2, T3] = ['ticket-0001', 'ticket-0002', 'ticket-0003'];
 
-let forge: Forge;
-const ticket = (id: string, values: Wish['values'] = {}): Wish => ({ kind: 'ticket.create', id, texts: { title: id }, values });
-const change = (id: string, values: NonNullable<Wish['values']>): Wish => ({ kind: 'ticket.update', id, values });
-const refused = (author: KeyPair, wishes: Wish[], reason: RegExp, overrides = {}): void => {
-  const before = forge.state;
-  expect(() => forge.accept(forge.sign(author, wishes, overrides))).toThrow(reason);
-  expect(forge.state).toBe(before);
+let world: World;
+const ticket = (id: string, values: Record<string, unknown> = {}): PackedChange => change('ticket.create', id, { title: id, ...values });
+const update = (id: string, values: Record<string, unknown>): PackedChange => change('ticket.update', id, values);
+const comment = (id: string, ticketId: string, content: Record<string, unknown> | undefined = { body: 'Hi' }): PackedChange => change('comment.create', id, content, { parentId: ticketId });
+const project = (content: Record<string, unknown>): PackedChange => change('project.update', world.projectId, content);
+const does = (author: KeyPair, ...changes: PackedChange[]): void => {
+  world.write(author, { changes });
+  expect(world.refusal).toBeUndefined();
+};
+/** Such an entry stays in the chain, changes nothing, and does not stop anybody. */
+const refused = (author: KeyPair, changes: readonly PackedChange[], reason: RegExp): void => {
+  const { tickets, columns, texts, usedIds } = world.board;
+  world.write(author, { changes });
+  expect(world.refusal).toMatch(reason);
+  expect(world.board).toMatchObject({ columns, texts });
+  expect([world.board.tickets, world.board.usedIds]).toEqual([tickets, usedIds]);
 };
 
-beforeEach(() => {
-  forge = new Forge(owner);
-  forge.accept(forge.creation([HERMES, IRIS]));
-});
+beforeEach(() => { world = new World(owner).start([HERMES, IRIS]); });
 
-describe('building the board from signed entries', () => {
+describe('building the board', () => {
   it('starts with the creation by the owner', () => {
-    expect(forge.state).toMatchObject({ epoch: 1, columns: ['todo', 'doing', 'done'], deleted: null });
-    refused(owner, [{ kind: 'project.create', texts: { name: 'x' } }], /starts with its creation/);
-    const fresh = new Forge(owner);
-    expect(() => fresh.accept(fresh.sign(owner, [ticket(T1)]))).toThrow(/starts with its creation/);
-    expect(() => fresh.accept(fresh.sign(owner, [{ kind: 'project.create', texts: { name: 'x', 'column:a': 'a', 'column:b': 'b' }, values: { columns: ['a', 'b'] } }]))).toThrow(/needs a member list/);
-    expect(() => fresh.accept(fresh.sign(owner, [{ kind: 'project.create', texts: { name: 'x', 'column:a': 'a', 'column:b': 'b' }, values: { columns: ['a', 'b'] } }, { kind: 'members.update', members: [] }, { kind: 'project.create' }]))).toThrow(/already exists/);
+    expect(world.board).toMatchObject({ columns: ['todo', 'doing', 'done'], texts: { name: 'Board' }, deleted: null, stuck: null });
+    refused(owner, [change('project.create', world.projectId, {})], /already exists/);
+    const wrong = new World(owner).start([], {}, [ticket(T1)]);
+    expect(wrong.refusal).toMatch(/starts with its creation/);
   });
 
   it('records tickets, changes and comments with their author', () => {
-    forge.do(hermes, ticket(T1, { priority: 'high', workType: 'mechanical', group: 'web', dependsOn: [] }));
-    forge.do(iris, { kind: 'ticket.update', id: T1, texts: { title: 'New', description: 'Text' }, values: { column: 'doing' } });
-    forge.do(iris, { kind: 'comment.create', id: 'comment-01', parentId: T1, texts: { body: 'Hi' } });
-    const saved = forge.state.tickets.get(T1);
-    expect(saved).toMatchObject({ column: 'doing', priority: 'high', workType: 'mechanical', group: 'web', assignee: null });
-    expect(saved?.revisions.map(({ field, before, after }) => [field, field === 'column' ? [before, after] : typeof before])).toEqual([['title', 'object'], ['description', 'object'], ['column', ['todo', 'doing']]]);
-    expect(saved?.comments).toHaveLength(1);
-    expect(forge.state.authors.get(saved?.author ?? '')?.name).toBe('Hermes');
+    does(hermes, ticket(T1, { priority: 'high', workType: 'mechanical', group: 'web', dependsOn: [] }));
+    does(iris, update(T1, { title: 'New', description: 'Text', column: 'doing' }), comment('comment-01', T1));
+    const saved = world.ticket(T1);
+    expect(saved).toMatchObject({ column: 'doing', priority: 'high', workType: 'mechanical', group: 'web', assignee: null, texts: { title: 'New', description: 'Text' }, comments: [{ body: 'Hi', origin: null }] });
+    expect(saved.revisions.map(({ field, before, after }) => [field, before, after])).toEqual([['title', T1, 'New'], ['description', null, 'Text'], ['column', 'todo', 'doing']]);
+    expect(world.board.authors.get(saved.author)?.name).toBe('Hermes');
   });
 
-  it.each<[string, Wish, RegExp]>([
-    ['no title', { kind: 'ticket.create', id: T1, values: { column: 'todo' } }, /needs a title/],
-    ['unknown text field', { kind: 'ticket.create', id: T1, texts: { title: 'x', note: 'x' } }, /Unknown ticket field/],
-    ['unknown value field', ticket(T1, { position: 1 }), /Unknown ticket field/],
+  it.each<[string, PackedChange, RegExp]>([
+    ['no title', change('ticket.create', T1, { column: 'todo' }), /needs a title/],
+    ['an empty title', ticket(T1, { title: '' }), /needs a title/],
+    ['no content', change('ticket.create', T1), /needs content/],
+    ['unknown field', ticket(T1, { position: 1 }), /Unknown ticket field/],
+    ['a text that is none', ticket(T1, { description: 1 }), /Unknown ticket field/],
+    ['an origin outside of a takeover', ticket(T1, { origin: '{}' }), /Unknown ticket field/],
     ['unknown column', ticket(T1, { column: 'nowhere' }), /Unknown column/],
     ['unknown priority', ticket(T1, { priority: 'huge' }), /"priority"/],
     ['unknown work type', ticket(T1, { workType: 'magic' }), /"work_type"/],
@@ -60,253 +68,242 @@ describe('building the board from signed entries', () => {
     ['unknown dependency', ticket(T1, { dependsOn: [T2] }), /another ticket/],
     ['itself as dependency', ticket(T1, { dependsOn: [T1] }), /another ticket/],
     ['bad id', ticket('../x'), /Invalid id/],
-    ['unknown ticket', change(T3, { column: 'done' }), /not found/],
-    ['unknown kind', { kind: 'ticket.explode', id: T1 }, /Unknown kind/],
-    ['another project', { kind: 'project.delete', id: 'other-project' }, /another project/],
-    ['no change at all', { kind: 'ticket.restore', id: T1 }, /Only the owner/],
-  ])('refuses %s', (_name, wish, reason) => { refused(hermes, [wish], reason); });
+    ['unknown ticket', update(T3, { column: 'done' }), /not found/],
+    ['unknown kind', change('ticket.explode', T1), /Unknown kind/],
+    ['another project', change('project.update', 'other-project', {}), /another project/],
+    ['a restore by a member', change('ticket.restore', T1), /Only the owner/],
+    ['an unknown part of the head', change('ticket.create', T1, { title: 'x' }, { extra: 1 }), /Malformed change/],
+    ['a broken reference', change('diagram.delete', T1, undefined, { refers: { seq: 'x' } }), /Malformed change/],
+    ['a kind that is none', change(1 as never, T1), /Malformed change/],
+    ['content where none belongs', change('ticket.delete', T1, { a: 'x' }), /needs content, or has none/],
+    ['a file at a ticket', change('ticket.create', T1, { title: 'x' }, {}, Buffer.from('x')), /Only a comment belongs/],
+  ])('ignores %s', (_name, wish, reason) => { refused(hermes, [wish], reason); });
 
-  it('takes entries without texts and values', () => {
-    refused(hermes, [{ kind: 'ticket.create', id: T1, bare: true }], /needs a title/);
-    forge.do(hermes, ticket(T1), { kind: 'project.update', bare: true });
-    forge.do(hermes, { kind: 'ticket.update', id: T1, bare: true });
-    expect(forge.state.tickets.get(T1)?.revisions).toEqual([]);
+  it('goes on after an entry that cannot be read, and names its author', () => {
+    world.accept(hermes, [randomBytes(10), randomBytes(10)].map((bytes) => sealBlock(bytes, { projectId: world.projectId, epoch: 1 }, world.keys.get(1) as Buffer)));
+    expect(world.refusal).toBeDefined();
+    world.accept(hermes, [randomBytes(10), randomBytes(10)].map((bytes) => sealBlock(bytes, { projectId: world.projectId, epoch: 1 }, randomBytes(32))));
+    expect(world.refusal).toMatch(/changed/);
+    refused(iris, [], /changes nothing/);
+    does(iris, ticket(T1));
+    expect(world.board.refused.size).toBe(3);
+  });
+
+  it('counts an entry as a whole or not at all', () => {
+    refused(hermes, [ticket(T1), ticket(T2, { column: 'nowhere' })], /Unknown column/);
+    does(hermes, ticket(T1));
   });
 
   it('uses every id once', () => {
-    forge.do(hermes, ticket(T1));
+    does(hermes, ticket(T1));
     refused(iris, [ticket(T1)], /already used/);
-    refused(iris, [{ kind: 'comment.create', id: T1, parentId: T1, texts: { body: 'x' } }], /already used/);
+    refused(iris, [comment(T1, T1)], /already used/);
+    refused(iris, [ticket(world.projectId)], /already used/);
+    expect([T3, [T3], undefined, T3.toUpperCase()].map(isObjectId)).toEqual([true, false, false, false]);
   });
 
   it('does not let a change belong to anything but its own item', () => {
-    forge.do(hermes, ticket(T1), ticket(T2));
-    // Removing T2 for good would take the change of T1 with it
-    refused(iris, [{ kind: 'ticket.update', id: T1, parentId: T2, texts: { description: 'x' } }], /Only a comment/);
-    refused(iris, [{ kind: 'ticket.delete', id: T1, refers: forge.state.head }], /refers to a deletion/);
-    refused(iris, [{ kind: 'ticket.delete', id: T1, texts: { note: 'x' } }], /has no content/);
-    refused(iris, [{ kind: 'ticket.create', id: forge.projectId, texts: { title: 'x' } }], /already used/);
-    refused(iris, [ticket(T3.toUpperCase())], /Invalid id/);
-    expect([T3, [T3], undefined].map(isObjectId)).toEqual([true, false, false]);
-    const { entry } = forge.sign(iris, [{ kind: 'ticket.delete', id: T1 }]);
-    const { contents } = forge.sign(iris, [ticket(T3)]);
-    expect(() => forge.accept({ entry, contents })).toThrow(/does not match/);
+    does(hermes, ticket(T1), ticket(T2));
+    refused(iris, [change('ticket.update', T1, { description: 'x' }, { parentId: T2 })], /Only a comment/);
+    refused(iris, [change('ticket.delete', T1, undefined, { refers: world.head })], /must name a version or deletion, or must not/);
+    expect(ticketIdOf({ kind: 'comment.create', objectId: 'comment-01' })).toBeNull();
+    expect([ticketIdOf({ kind: 'ticket.update', objectId: T1 }), ticketIdOf({ kind: 'draft.save', objectId: 'x', parentId: T1 }), ticketIdOf({ kind: 'project.update', objectId: 'x' })]).toEqual([T1, T1, null]);
   });
 
   it('checks comments', () => {
-    forge.do(hermes, ticket(T1));
-    refused(hermes, [{ kind: 'comment.create', id: 'comment-01', parentId: T1, bare: true }], /needs a text/);
-    const comment = (wish: Partial<Wish>): Wish => ({ kind: 'comment.create', id: 'comment-01', parentId: T1, texts: { body: 'x' }, ...wish });
-    refused(hermes, [comment({ parentId: T2 })], /not found/);
-    refused(hermes, [comment({ parentId: undefined })], /not found/);
-    expect(ticketIdOf({ kind: 'comment.create', objectId: 'comment-01' })).toBeNull();
-    refused(hermes, [comment({ texts: { title: 'x' } })], /needs a text/);
-    refused(hermes, [comment({ values: { column: 'x' } })], /needs a text/);
-    refused(hermes, [comment({ texts: undefined })], /needs a text/);
+    does(hermes, ticket(T1));
+    for (const content of [{}, { body: ' ' }, { title: 'x' }, { body: 1 }, { body: 'x', origin: 'x' }]) refused(hermes, [comment('comment-01', T1, content)], /needs a text/);
+    refused(hermes, [comment('comment-01', T2)], /not found/);
+    refused(hermes, [change('comment.create', 'comment-01', { body: 'x' })], /Only a comment/);
   });
 
   it('keeps the dependency rule and refuses circles', () => {
-    forge.do(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }), ticket(T3, { dependsOn: [T1, T2] }));
-    refused(hermes, [change(T2, { column: 'doing' })], /unfinished tickets: ticket-0001/);
-    refused(hermes, [change(T1, { dependsOn: [T3] })], /circle/);
-    forge.do(hermes, change(T1, { column: 'done' }));
-    forge.do(hermes, change(T2, { column: 'doing' }));
-    expect(forge.state.tickets.get(T2)?.column).toBe('doing');
+    does(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }), ticket(T3, { dependsOn: [T1, T2] }));
+    refused(hermes, [update(T2, { column: 'doing' })], /unfinished tickets: ticket-0001/);
+    refused(hermes, [update(T1, { dependsOn: [T3] })], /circle/);
+    does(hermes, update(T1, { column: 'done' }));
+    does(hermes, update(T2, { column: 'doing' }));
   });
 
   it('lets a ticket wait in every column in front of the work', () => {
-    const columns = ['todo', 'idea', 'in_progress', 'done'];
-    forge.do(owner, { kind: 'project.update', id: forge.state.projectId, texts: { 'column:idea': 'Idea', 'column:in_progress': 'Work' }, values: { columns } });
-    forge.do(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }));
-    forge.do(hermes, change(T2, { column: 'idea' }));
-    refused(hermes, [change(T2, { column: 'in_progress' })], /one of these columns: todo, idea/);
+    does(owner, project({ 'column:idea': 'Idea', 'column:in_progress': 'Work', columns: ['todo', 'idea', 'in_progress', 'done'] }));
+    does(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }));
+    does(hermes, update(T2, { column: 'idea' }));
+    refused(hermes, [update(T2, { column: 'in_progress' })], /one of these columns: todo, idea/);
   });
 
   it('gives a group to one agent until its tickets are finished', () => {
-    forge.do(hermes, ticket(T1, { group: 'web', assignee: 'agent-hermes' }), ticket(T2, { group: 'web' }));
-    refused(iris, [change(T2, { assignee: 'agent-iris' })], /already belongs/);
-    forge.do(hermes, change(T2, { assignee: 'agent-hermes' }), change(T1, { column: 'done' }), change(T2, { column: 'done' }));
-    forge.do(iris, ticket(T3, { group: 'web', assignee: 'agent-iris' }));
-    expect(forge.state.tickets.get(T3)?.assignee).toBe('agent-iris');
+    does(hermes, ticket(T1, { group: 'web', assignee: 'agent-hermes' }), ticket(T2, { group: 'web' }));
+    refused(iris, [update(T2, { assignee: 'agent-iris' })], /already belongs/);
+    does(hermes, update(T2, { assignee: 'agent-hermes' }), update(T1, { column: 'done' }), update(T2, { column: 'done' }));
+    does(iris, ticket(T3, { group: 'web', assignee: 'agent-iris' }));
   });
 });
 
 describe('project settings', () => {
-  it('changes names and columns', () => {
-    forge.do(hermes, { kind: 'project.update', texts: { name: 'New', 'column:review': 'Review' }, values: { columns: ['todo', 'review', 'done'] } });
-    expect(forge.state.columns).toEqual(['todo', 'review', 'done']);
-    // Back again: the version of the old title goes on
-    forge.do(hermes, { kind: 'project.update', texts: { 'column:doing': 'Doing' }, values: { columns: ['todo', 'doing', 'done'] } });
-    expect(forge.state.sealed['column:doing']?.version).toBe(2);
+  it('changes names, columns and instructions', () => {
+    does(hermes, project({ name: 'New', 'column:review': 'Review', columns: ['todo', 'review', 'done'] }));
+    expect(world.board.columns).toEqual(['todo', 'review', 'done']);
+    expect(world.board.texts['column:doing']).toBeUndefined();
+    does(hermes, project({ 'instruction:review': 'Read it' }));
+    expect(world.board.texts).toMatchObject({ name: 'New', 'instruction:review': 'Read it' });
   });
 
-  it('keeps an instruction for each column', () => {
-    forge.do(hermes, { kind: 'project.update', texts: { 'instruction:doing': 'Build it' } });
-    expect(forge.state.sealed['instruction:doing']).toMatchObject({ version: 1 });
-  });
-
-  it.each<[string, Wish, RegExp]>([
-    ['one column', { kind: 'project.update', values: { columns: ['todo'] } }, /2 to 20/],
-    ['no list', { kind: 'project.update', values: { columns: 'todo' } }, /2 to 20/],
-    ['a column twice', { kind: 'project.update', values: { columns: ['todo', 'todo'] } }, /2 to 20/],
-    ['a bad column id', { kind: 'project.update', values: { columns: ['todo', 'Not ok'] } }, /2 to 20/],
-    ['an untitled column', { kind: 'project.update', values: { columns: ['todo', 'new'] } }, /name for the project and every column/],
-    ['a title without its column', { kind: 'project.update', texts: { 'column:new': 'New' } }, /Unknown project field/],
-    ['an instruction without its column', { kind: 'project.update', texts: { 'instruction:new': 'x' } }, /Unknown project field/],
-    ['another text', { kind: 'project.update', texts: { secret: 'x' } }, /Unknown project field/],
-    ['another value', { kind: 'project.update', values: { owner: 'x' } }, /Unknown project field/],
-  ])('refuses %s', (_name, wish, reason) => { refused(hermes, [wish], reason); });
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ['one column', { columns: ['todo'] }, /2 to 20/],
+    ['no list', { columns: 'todo' }, /2 to 20/],
+    ['a column twice', { columns: ['todo', 'todo'] }, /2 to 20/],
+    ['a bad column id', { columns: ['todo', 'Not ok'] }, /2 to 20/],
+    ['an untitled column', { columns: ['todo', 'new'] }, /name for the project and every column/],
+    ['no name', { name: '' }, /name for the project and every column/],
+    ['a title without its column', { 'column:new': 'New' }, /Unknown project field/],
+    ['another field', { secret: 'x' }, /Unknown project field/],
+  ])('ignores %s', (_name, content, reason) => { refused(hermes, [project(content)], reason); });
 
   it('keeps columns that contain tickets', () => {
-    forge.do(hermes, ticket(T1, { column: 'doing' }));
-    refused(hermes, [{ kind: 'project.update', values: { columns: ['todo', 'done'] } }], /still contain tickets/);
-    forge.do(hermes, { kind: 'ticket.delete', id: T1 });
-    forge.do(hermes, { kind: 'project.update', values: { columns: ['todo', 'done'] } });
-    forge.do(owner, { kind: 'ticket.restore', id: T1 });
-    expect(forge.state.tickets.get(T1)?.column).toBe('todo');
-  });
-});
-
-describe('deleting', () => {
-  it('hides a ticket, ends its dependencies and restores it unassigned', () => {
-    forge.do(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }));
-    forge.do(hermes, ticket(T3, { assignee: 'agent-hermes' }), { kind: 'ticket.delete', id: T1 }, { kind: 'ticket.delete', id: T2 });
-    expect(forge.state.tickets.get(T2)?.dependsOn).toEqual([]);
-    forge.do(hermes, change(T3, { column: 'doing' }), { kind: 'ticket.delete', id: T3 });
-    refused(hermes, [change(T3, { column: 'todo' })], /is deleted/);
-    refused(hermes, [{ kind: 'ticket.delete', id: T3 }], /already deleted/);
-    refused(hermes, [{ kind: 'comment.create', id: 'comment-01', parentId: T3, texts: { body: 'x' } }], /is deleted/);
-    refused(hermes, [ticket('ticket-0004', { dependsOn: [T3] })], /another ticket/);
-    refused(hermes, [{ kind: 'ticket.restore', id: T3 }], /Only the owner/);
-    forge.do(owner, { kind: 'ticket.restore', id: T3 });
-    expect(forge.state.tickets.get(T3)).toMatchObject({ deleted: null, assignee: null, column: 'todo' });
-    refused(owner, [{ kind: 'ticket.restore', id: T3 }], /not deleted/);
-  });
-
-  it('ends the dependencies of a deleted ticket itself', () => {
-    forge.do(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }));
-    forge.do(hermes, { kind: 'ticket.delete', id: T2 });
-    expect(forge.state.tickets.get(T2)).toMatchObject({ dependsOn: [], revisions: [{ field: 'dependsOn', before: [T1], after: [] }] });
-  });
-
-  it('removes for good only the deletion the owner saw', () => {
-    forge.do(hermes, ticket(T1));
-    refused(owner, [{ kind: 'ticket.purge', id: T1, refers: forge.state.head }], /Only deleted/);
-    forge.do(hermes, { kind: 'ticket.delete', id: T1 });
-    const seen = forge.state.head;
-    refused(hermes, [{ kind: 'ticket.purge', id: T1, refers: seen }], /Only the owner/);
-    refused(owner, [{ kind: 'ticket.purge', id: T1 }], /in the meantime/);
-    forge.do(owner, { kind: 'ticket.restore', id: T1 }, { kind: 'ticket.delete', id: T1 });
-    refused(owner, [{ kind: 'ticket.purge', id: T1, refers: seen }], /in the meantime/);
-    refused(owner, [{ kind: 'ticket.purge', id: T1, refers: { ...forge.state.head, hash: seen.hash } }], /in the meantime/);
-    forge.do(owner, { kind: 'ticket.purge', id: T1, refers: forge.state.head });
-    expect(forge.state.tickets.size).toBe(0);
-    refused(hermes, [ticket(T1)], /already used/);
-  });
-
-  it('freezes a deleted project except for what the owner needs', () => {
-    forge.do(hermes, ticket(T1, { assignee: 'agent-iris' }));
-    refused(owner, [{ kind: 'project.restore' }], /not deleted/);
-    forge.do(hermes, { kind: 'project.delete' });
-    refused(hermes, [ticket(T2)], /project is deleted/);
-    refused(hermes, [change(T1, { assignee: null })], /project is deleted/);
-    refused(owner, [{ kind: 'project.delete' }], /project is deleted/);
-    forge.accept(forge.sign(owner, [{ kind: 'members.update', members: [HERMES] }, change(T1, { assignee: null })], { epoch: 2 }));
-    refused(hermes, [{ kind: 'project.restore' }], /Only the owner/);
-    forge.do(owner, { kind: 'project.restore' });
-    forge.do(hermes, { kind: 'project.delete' });
-    forge.do(owner, { kind: 'project.purge', refers: forge.state.head });
-    expect(forge.state).toMatchObject({ purged: true, sealed: {} });
-    refused(owner, [{ kind: 'project.restore' }], /removed for good/);
+    does(hermes, ticket(T1, { column: 'doing', assignee: 'agent-iris' }));
+    refused(hermes, [project({ columns: ['todo', 'done'] })], /still contain tickets/);
+    does(hermes, change('ticket.delete', T1));
+    does(hermes, project({ columns: ['todo', 'done'] }));
+    does(owner, change('ticket.restore', T1));
+    expect(world.ticket(T1)).toMatchObject({ column: 'todo', assignee: null, deleted: null, revisions: [{ field: 'assignee' }, { field: 'column' }] });
+    refused(owner, [change('ticket.restore', T1)], /not deleted/);
   });
 });
 
 describe('members', () => {
-  it('needs a new key and free tickets when somebody leaves', () => {
-    forge.do(hermes, ticket(T1, { assignee: 'agent-iris' }));
-    refused(owner, [{ kind: 'members.update', members: [HERMES] }], /new epoch/);
-    refused(owner, [{ kind: 'members.update', members: [HERMES] }], /former member/, { epoch: 2 });
-    forge.accept(forge.sign(owner, [{ kind: 'members.update', members: [HERMES] }, change(T1, { assignee: null })], { epoch: 2 }));
-    refused(iris, [ticket(T2)], /unknown member/);
-    refused(hermes, [ticket(T2)], /another epoch/, { epoch: 1 });
-    refused(hermes, [change(T1, { column: 'doing' })], /another epoch/, { epoch: 1 });
-    expect([...forge.state.authors.values()].map((author) => author.name)).toContain('Iris');
+  it('lose their tickets when the owner removes them', () => {
+    does(hermes, ticket(T1, { assignee: 'agent-iris' }), ticket(T2, { assignee: 'agent-hermes' }));
+    world.write(owner, { admin: { access: world.members([HERMES], 2, ['agent-iris']) }, epoch: 2 });
+    expect([T1, T2].map((id) => world.ticket(id).assignee)).toEqual([null, 'agent-hermes']);
+    expect(world.ticket(T1).revisions).toMatchObject([{ field: 'assignee', before: 'agent-iris', after: null, author: world.board.tickets.get(T1)?.revisions[0]?.author }]);
+    refused(hermes, [update(T1, { assignee: 'agent-iris' })], /members of the project/);
   });
 
-  it('is only for the owner', () => {
-    refused(hermes, [{ kind: 'members.update', members: [HERMES] }], /Only the owner/);
-    refused(stranger, [ticket(T1)], /unknown member/);
-    const { entry } = forge.sign(owner, [{ kind: 'members.update', members: [HERMES, IRIS] }]);
-    expect(() => forge.accept({ entry, contents: [{}] })).toThrow(/list is missing/);
-    const other = forge.sign(owner, [{ kind: 'members.update', members: [IRIS, HERMES] }]);
-    expect(() => forge.accept({ entry, contents: other.contents })).toThrow(/list was changed/);
+  it('that are computers of the owner cannot be given a ticket', () => {
+    const laptop: Member = { agentId: 'laptop', name: 'Laptop', keys: generateKeyPair().publicKeys, computer: true };
+    world.write(owner, { admin: { access: world.members([HERMES, IRIS, laptop]) } });
+    refused(hermes, [ticket(T1, { assignee: 'laptop' })], /members of the project/);
   });
 });
 
-describe('content that does not match', () => {
-  it('refuses exchanged, missing and additional content', () => {
-    const { entry, contents } = forge.sign(hermes, [ticket(T1, { column: 'doing' })]);
-    const [content] = contents;
-    const other = forge.sign(hermes, [ticket(T1, { column: 'done' })]).contents[0];
-    for (const [given, reason] of [
-      [{ ...content, sealed: {} }, /does not match/], [{ ...content, plain: undefined }, /does not match/],
-      [{ ...content, plain: other?.plain }, /Value of "column" was changed/], [{ ...content, sealed: other?.sealed }, /Content of "title" was changed/],
-    ] as const) expect(() => applyEntry(forge.state, entry, [given as never], owner.publicKeys)).toThrow(reason);
-    expect(() => applyEntry(forge.state, entry, [], owner.publicKeys)).toThrow(/does not match the signed changes/);
+describe('deleting', () => {
+  it('ends the dependencies in both directions', () => {
+    does(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }), ticket(T3, { dependsOn: [T2] }));
+    does(hermes, change('ticket.delete', T2));
+    expect(world.ticket(T2)).toMatchObject({ dependsOn: [], revisions: [{ field: 'dependsOn', before: [T1], after: [] }] });
+    expect(world.ticket(T3)).toMatchObject({ dependsOn: [], revisions: [{ before: [T2] }] });
+    refused(hermes, [change('ticket.delete', T2)], /already deleted/);
+    refused(hermes, [update(T2, { column: 'done' })], /is deleted/);
+    refused(hermes, [comment('comment-01', T2)], /is deleted/);
+    refused(hermes, [ticket('ticket-0004', { dependsOn: [T2] })], /another ticket/);
   });
 
-  it('refuses content of another author, epoch, place or version', () => {
-    forge.do(hermes, ticket(T1));
-    refused(iris, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' }, textAuthor: hermes }], /Signature of "title"/);
-    refused(iris, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' }, textEpoch: 2 }], /"title" uses the key of another epoch/);
-    // Iris signs an entry around an envelope that Hermes wrote
-    const foreign = forge.sign(hermes, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' } }]);
-    const own = forge.sign(iris, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' } }]);
-    const wrapped = { ...own, entry: { ...own.entry, changes: foreign.entry.changes } };
-    expect(() => forge.accept({ ...wrapped, contents: foreign.contents })).toThrow(/Signature of the entry/);
-    refused(hermes, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' }, versions: { title: 1 } }], /Unexpected version/);
-    refused(hermes, [{ kind: 'ticket.update', id: T1, texts: { title: 'x' }, versions: { title: 3 } }], /Unexpected version/);
+  it('for good is only possible with the list, and for the deletion the owner saw', () => {
+    does(hermes, ticket(T1), ticket(T2));
+    does(hermes, change('ticket.delete', T1));
+    const seen = world.head;
+    const order = [change('ticket.purge', T1, undefined, { refers: seen })];
+    for (const author of [hermes, owner]) refused(author, order, /needs the list/);
+    world.write(owner, { changes: [change('ticket.purge', T2, undefined, { refers: seen })], admin: { remove: { blocks: [], rejected: [4] } } });
+    expect(world.refusal).toMatch(/Only deleted items/);
+    // The list left out entry 5. Without an order, that still removes nothing
+    expect(world.ticket(T1).deleted).not.toBeNull();
+    does(owner, change('ticket.restore', T1), change('ticket.delete', T1));
+    world.write(owner, { changes: order, admin: { remove: { blocks: [], rejected: [world.head.seq - 1] } } });
+    expect(world.refusal).toMatch(/in the meantime/);
+    world.write(owner, { changes: [ticket(T3)], admin: { remove: { blocks: [], rejected: [] } } });
+    expect(world.refusal).toMatch(/entry of its own/);
   });
 
-  it('accepts missing content but names it until it is removed for good', () => {
-    const steps = [
-      forge.do(hermes, ticket(T1, { assignee: 'agent-hermes', group: 'web', column: 'doing' }), ticket(T2, { dependsOn: [] })),
-      forge.do(iris, { kind: 'comment.create', id: 'comment-01', parentId: T1, texts: { body: 'x' } }),
-      forge.do(iris, { kind: 'project.update', texts: { name: 'x' } }),
-      forge.do(hermes, change(T2, { dependsOn: [T1] })),
-      forge.do(hermes, { kind: 'ticket.delete', id: T1 }),
-    ];
-    const reader = new Forge(owner);
-    Object.assign(reader, { projectId: forge.projectId, state: { ...reader.state, projectId: forge.projectId } });
-    reader.accept(firstEntry);
-    reader.accept({ entry: steps[0]?.entry as never, contents: [null, steps[0]?.contents[1] ?? null] });
-    reader.accept({ entry: steps[1]?.entry as never, contents: [null] });
-    reader.accept({ entry: steps[2]?.entry as never, contents: [null] });
-    expect(missingContent(reader.state)).toEqual([forge.projectId, T1]);
-    reader.accept(steps[3] as never);
-    reader.accept(steps[4] as never);
-    reader.accept(forge.do(owner, { kind: 'ticket.purge', id: T1, refers: forge.state.head }));
-    expect(missingContent({ ...reader.state, incomplete: false })).toEqual([]);
-  });
-
-  let firstEntry: ReturnType<Forge['creation']>;
-  beforeEach(() => {
-    forge = new Forge(owner);
-    firstEntry = forge.creation([HERMES, IRIS]);
-    forge.accept(firstEntry);
+  it('freezes a deleted project and empties one that is gone for good', () => {
+    does(hermes, ticket(T1));
+    world.write(hermes, { admin: { project: { step: 'delete' } } });
+    expect(world.board.deleted).toMatchObject({ seq: world.head.seq });
+    expect(world.board.tickets.size).toBe(1);
+    world.write(owner, { admin: { project: { step: 'purge', refers: world.head } } });
+    expect(world.board).toMatchObject({ purged: true, texts: {} });
+    expect(world.board.tickets.size).toBe(0);
   });
 });
 
-describe('entries from outside', () => {
-  it('keeps what belongs to an entry and refuses everything malformed', () => {
-    const { entry } = forge.sign(owner, [{ ...ticket(T1), parentId: 'parent-01', refers: { seq: 1, hash: 'a'.repeat(64) } }, { kind: 'ticket.delete', id: T1 }]);
-    const plainChange = { kind: 'x', objectId: 'y' };
-    expect(parseEntry({ ...entry, extra: 1, changes: [{ ...entry.changes[0], extra: 1 }, entry.changes[1]] })).toEqual(entry);
-    expect(parseEntry({ ...entry, prev: '', changes: [plainChange] }).changes).toEqual([plainChange]);
-    for (const wrong of [
-      null, [], 'x', { ...entry, v: 2 }, { ...entry, projectId: '' }, { ...entry, prev: 'x' }, { ...entry, seq: -1 }, { ...entry, time: 0.5 }, { ...entry, changes: {} }, { ...entry, sig: null },
-      { ...entry, author: 'x' }, { ...entry, sig: { ...entry.sig, ed25519: 'AA==' } }, { ...entry, changes: [null] }, { ...entry, changes: [{ kind: 1 }] }, { ...entry, changes: [{ ...plainChange, parentId: 1 }] },
-      { ...entry, changes: [{ ...plainChange, refers: { seq: 1 } }] }, { ...entry, changes: [{ ...plainChange, sealed: [] }] }, { ...entry, changes: [{ ...plainChange, plain: { a: 'x' } }] },
-    ]) expect(() => parseEntry(wrong)).toThrow();
+describe('drafts and process diagrams', () => {
+  const [DRAFT, SHOT, DIAGRAM] = ['draft-0001', 'shot-00001', 'diagram-0001'];
+  const at = (refers?: { seq: number; hash: string }, parentId = T1): Record<string, unknown> => ({ parentId, ...(refers === undefined ? {} : { refers: { seq: refers.seq, hash: refers.hash } }) });
+  const draft = (id = DRAFT, content: Record<string, unknown> = { title: 'Screen' }, more = at()): PackedChange => change('draft.save', id, content, more, Buffer.from('<p>x</p>'));
+  const shot = (refers: { seq: number; hash: string } | undefined, id = SHOT, draftId = DRAFT): PackedChange => change('draft.screenshot', id, { info: '{}', draft: draftId }, at(refers), Buffer.from('png'));
+  const review = (refers?: { seq: number; hash: string }, id = DRAFT): PackedChange => change('draft.review', id, { review: '{}' }, at(refers));
+  const approve = (refers?: { seq: number; hash: string }): PackedChange => change('draft.approve', DRAFT, undefined, at(refers));
+  const diagram = (id = DIAGRAM): PackedChange => change('diagram.save', id, { title: 'Flow', diagram: '{}' }, at());
+  const removal = (refers?: { seq: number; hash: string }, id = DIAGRAM): PackedChange => change('diagram.delete', id, undefined, at(refers));
+  beforeEach(() => { does(hermes, ticket(T1), ticket(T2)); });
+
+  it('collect versions, screenshots, reviews and one approval of the owner', () => {
+    does(hermes, draft());
+    const first = world.head;
+    does(iris, shot(first));
+    does(hermes, review(first));
+    does(owner, approve(first));
+    const version = world.ticket(T1).drafts[0]?.versions[0];
+    expect(version).toMatchObject({ ...first, texts: { title: 'Screen' }, screenshots: [{ id: SHOT, info: '{}' }], review: { text: '{}' }, approvedAt: expect.any(Number) as number });
+    refused(owner, [approve(first)], /already approved/);
+    const [html] = filesOf(world.ticket(T1));
+    const blockOf = (id: string): Buffer | null => world.stored.flatMap(({ entry, blocks }) => entry.blocks.map((block, index) => [block.id, blocks[index]] as const)).find(([each]) => each === id)?.[1] ?? null;
+    expect(openFile(html as never, blockOf, { projectId: world.projectId, epoch: 1 }, world.keys.get(1) as Buffer)?.toString()).toBe('<p>x</p>');
+
+    does(iris, draft());
+    expect(world.ticket(T1).drafts[0]?.versions[1]).toMatchObject({ review: null, approvedAt: null, screenshots: [] });
+    refused(owner, [approve(first)], /newer version/);
+    refused(hermes, [review(first)], /newer version/);
+    does(hermes, shot(first, 'shot-00002'));
+    expect(world.ticket(T1).drafts[0]?.versions[0]?.screenshots).toHaveLength(2);
+  });
+
+  it('need the right author, place, name, fields and size', () => {
+    does(hermes, draft());
+    const { head } = world;
+    refused(hermes, [approve(head)], /Only the owner/);
+    refused(hermes, [draft(), draft()], /one version only/);
+    refused(hermes, [draft(DRAFT, { title: 'x' }, {} as never)], /Ticket not found/);
+    refused(hermes, [draft(DRAFT, { title: 'x' }, at(undefined, T2))], /already used/);
+    refused(hermes, [change('draft.save', DRAFT, { title: 'x' }, at())], /file is missing/);
+    refused(hermes, [change('draft.save', DRAFT, undefined, at(), Buffer.from('x'))], /Unexpected fields/);
+    refused(hermes, [change('draft.save', DRAFT, { title: 'x' }, at(), Buffer.alloc(512 * 1024 + 1))], /too large/);
+    refused(hermes, [draft(DRAFT, {})], /Unexpected fields/);
+    refused(hermes, [draft(DRAFT, { title: 'x'.repeat(1025) })], /"title" is too large/);
+    refused(hermes, [draft(DRAFT, { title: 'x', approvedAt: 'x' })], /Unexpected fields/);
+    refused(hermes, [review()], /must name a version/);
+    refused(hermes, [review({ ...head, hash: 'a'.repeat(64) })], /does not exist/);
+    refused(hermes, [review(head, 'draft-0009')], /Draft not found/);
+    refused(hermes, [shot(head, SHOT, 'draft-0009')], /Draft not found/);
+    refused(hermes, [shot(head, DRAFT)], /already used/);
+  });
+
+  it('have at most 16 screenshots for each version', () => {
+    does(hermes, draft());
+    const shots = Array.from({ length: 17 }, (_, index) => shot(world.head, `shot-1${String(index).padStart(4, '0')}`));
+    refused(hermes, shots, /At most 16/);
+  });
+
+  it('are deleted only as the version that was read', () => {
+    does(hermes, diagram());
+    const first = world.head;
+    does(iris, diagram());
+    refused(hermes, [removal(first)], /newer version/);
+    does(hermes, diagram('diagram-0002'));
+    const { head } = world;
+    refused(hermes, [removal(head)], /does not exist/);
+    does(hermes, removal(head, 'diagram-0002'));
+    expect(world.ticket(T1).diagrams).toMatchObject([{ deleted: null, versions: [{}, {}] }, { deleted: { seq: world.head.seq } }]);
+    refused(hermes, [diagram('diagram-0002')], /Diagram not found/);
+    refused(hermes, [removal(first, 'diagram-0003')], /Diagram not found/);
+  });
+
+  it('stay with a deleted ticket, and cannot be changed there', () => {
+    does(hermes, draft());
+    const { head } = world;
+    does(hermes, change('ticket.delete', T1));
+    for (const wish of [draft(), shot(head), review(head), diagram()]) refused(hermes, [wish], /ticket is deleted/);
+    expect(filesOf(world.ticket(T1))).toHaveLength(1);
   });
 });
