@@ -6,6 +6,7 @@ import type { RestoreProject } from '../../src/services/restore.js';
 import { Chain } from './chain.js';
 import { Past } from './past.js';
 import type { Workspace } from './project.js';
+import { keysOf, openKeys } from './reading.js';
 
 /** What the server says about a project, together with what this computer has. */
 export interface Combined {
@@ -68,6 +69,17 @@ export class OwnCopy {
     const removed = new Set(orders.flatMap(({ entry }) => entry.admin?.remove?.blocks ?? []));
     const isPurged = orders.some(({ entry }) => entry.admin?.project?.step === 'purge');
     return [...this.own].some(([hash, own]) => isLacking(own, known.get(hash), (id) => isPurged || removed.has(id))) && this.isWhole;
+  }
+
+  /** Whether a key for one of these checked histories is here and opens something that nothing in `given` does. */
+  isKeyLacking(others: readonly Chain[], given: readonly WrappedKey[]): boolean {
+    if (!this.isWhole) return false;
+    const { identity } = this.workspace;
+    const there = openKeys(this.id, given, identity);
+    // Only these are handed over, see `Past.deliver`
+    const listed = new Set([...this.own.values()].flatMap(({ entry }) => Object.values(entry.admin?.access?.keys ?? {})));
+    const own = this.keys.filter((key) => listed.has(wrappedKeyHash(key)));
+    return others.some((chain) => !chain.access.purged && [...keysOf(chain, own, identity)].some(([epoch, keys]) => keys.some((key) => !(there.get(epoch) ?? []).some((other) => Buffer.from(other).equals(key)))));
   }
 
   /** `main` is checked, `others` is what the server keeps aside. */

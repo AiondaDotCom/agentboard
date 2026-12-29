@@ -5,6 +5,7 @@ import type { ColumnDef } from '../../src/types.js';
 import { ownValue } from './own-value.js';
 import { message, type Message } from './message.js';
 import { textOf, type Project } from './project.js';
+import { isTooMuch, MAX_TEXT } from './size.js';
 import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, readOrigin, type Names, type PlannedItem } from './take-over-attachments.js';
 
 /** What a readable project becomes in the encrypted one. Only calculates. */
@@ -38,8 +39,6 @@ export interface CommentOrigin { readonly id: string; readonly author: string; r
 
 const MAX_GROUP = 200;
 const MAX_DEPENDENCIES = 100;
-/** Bytes of one ticket or comment, as much as a project without encryption can take in one request. */
-const MAX_TEXT = 12 * 1024 * 1024;
 const MAX_CHANGES = 10;
 const MAX_ENTRY = 1_000_000;
 
@@ -76,6 +75,7 @@ function inOrder(tickets: readonly SourceTicket[]): SourceTicket[] {
 /** Reasons why this project cannot be taken over. Known before anything is changed. */
 export function blockers(source: TakeoverSource): Message[] {
   const found = source.tickets.flatMap(attachmentBlockers);
+  if (isTooMuch(source.tickets)) found.push(message('It has more than one encrypted project can hold. Delete old tickets for good first'));
   const done = new Set<string>();
   for (const ticket of inOrder(source.tickets)) {
     const add = (text: string, values: Message['values'] = {}): void => { found.push(message(text, { id: ticket.id, title: ticket.title, ...values })); };
@@ -138,7 +138,16 @@ export class TakeoverPlan implements Names {
   items(): PlannedItem[] {
     const live = this.source.tickets.filter((ticket) => ticket.deletion === null);
     const deleted = this.source.tickets.filter((ticket) => ticket.deletion !== null);
-    return [...inOrder(live), ...deleted].flatMap((ticket) => this.itemsOf(ticket)).map((item, order) => ({ ...item, order }));
+    // Written in an order that fits any project. On the board of a takeover, everything has its former place again
+    const places = new Map(this.source.tickets.map((ticket, index) => [ticket, index]));
+    const all = [...inOrder(live), ...deleted].map((ticket) => ({ place: places.get(ticket) ?? 0, items: this.itemsOf(ticket) }));
+    const before = new Map<number, number>();
+    let order = 0;
+    for (const { place, items } of [...all].sort((a, b) => a.place - b.place)) {
+      before.set(place, order);
+      order += items.length;
+    }
+    return all.flatMap(({ place, items }) => items.map((item, index) => ({ ...item, order: (before.get(place) ?? 0) + index })));
   }
 
   /** Tickets that lose their assignee, for the owner to see. */

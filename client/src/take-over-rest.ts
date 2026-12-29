@@ -3,7 +3,7 @@ import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source
 import { message, MessageError, type Message } from './message.js';
 import { textOf, type Project, type Workspace } from './project.js';
 import { begunCopy, seedOf } from './save-copy.js';
-import { isSameFile, originOfDiagram, originOfDraft, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
+import { isSameFile, originOfDiagram, originOfDraft, originOfScreenshot, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { blockers, describeHistory, describeOrigin, historyOf, inParts, originOfProject, originOfTicket, isSameColumns, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
 
 /**
@@ -83,7 +83,7 @@ function changedFields(taken: BoardTicket, ticket: SourceTicket, { texts = {}, v
     ...Object.entries(values).filter(([field, value]) => field !== 'assignee' && sorted(taken[field as keyof BoardTicket]) !== sorted(value)).map(([field]) => field),
     // The new project may have released it. What counts is who it was in the old one
     ...((origin?.assignee?.id ?? null) === ticket.assigneeId ? [] : ['assignee']),
-    ...((taken.deleted !== null) === (ticket.deletion !== null) ? [] : ['deletion']),
+    ...((taken.deleted !== null) === (ticket.deletion !== null) && withoutNames(origin?.deletion) === withoutNames((parse(texts[ORIGIN] ?? 'null') as TicketOrigin | null)?.deletion) ? [] : ['deletion']),
   ];
   // Every other change is in the history as well
   return fields.length > 0 || withoutHistoryNames(historyOf(taken)) === withoutHistoryNames((parse(texts[HISTORY] ?? 'null') as EarlierChange[] | null) ?? []) ? fields : ['history'];
@@ -111,8 +111,8 @@ async function itemChange(released: Project, taken: BoardTicket, { drafts }: Sou
     return message('New or changed: HTML draft "{draft}", version {version}, at ticket {id} "{title}"', { draft: texts['title'] ?? '', version: origin?.version ?? 0 });
   }
   if (kind === 'draft.screenshot') {
-    const isKnown = taken.drafts.some(({ versions }) => versions[0]?.screenshots.some(({ id }) => id === objectId) === true);
-    if (isKnown && await isSame()) return null;
+    const known = taken.drafts.flatMap(({ versions }) => versions[0]?.screenshots ?? []).find(({ id }) => id === objectId);
+    if (known !== undefined && isText(known.info, 'info') && withoutNames(originOfScreenshot(known)) === withoutNames(origin) && await isSame()) return null;
     return message('New or changed: screenshot of the HTML draft "{draft}" at ticket {id} "{title}"', { draft: drafts.find(({ id }) => id === source?.draftId)?.title ?? '' });
   }
   if (kind === 'diagram.save') {

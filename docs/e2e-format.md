@@ -208,7 +208,7 @@ Each is an entry of its own. Together may appear: `card` and `access` with `take
 
 ### Removing for good
 
-The owner deletes a ticket for good with `ticket.purge` and `admin.remove`. `blocks` names all content blocks of the ticket: from the whole chain, from boards written down, from entries that do not count and from other histories. The server deletes exactly these, in the same transaction, and cleans the file. A removed id is never accepted again. Heads stay, except those of entries that do not count.
+The owner deletes a ticket for good with `ticket.purge` and `admin.remove`. `blocks` names all content blocks of the ticket: from the whole chain, from boards written down, from entries that do not count and from other histories. A copy that does not have such another history accepts these ids unseen. The server deletes exactly these, in the same transaction, and cleans the file. A removed id is never accepted again. Heads stay, except those of entries that do not count. The server only knows the first block of a head. A client that still has the entry refuses an order that names any other block than one with content, keeps its copy and reports an alarm.
 
 Whether an entry counts can depend on content that is gone now. So `rejected` holds the verdict of the owner on all entries since the last border. The **border** is the entry before the last removal, or the last board that was written down. Up to there nobody judges again: what is listed is skipped, everything else is applied. After every removal each client computes the board again as a new computer would, so all come to the same result.
 
@@ -224,7 +224,7 @@ From this entry on, the old key signs nothing any more; before it, its entries s
 
 ### The board written down
 
-After a loss nobody can say for sure any more which entries counted. So `close`, and `owner` with `lostEpochs`, contain the whole board, once: a change `state.project` with `columns`, `texts` and all ids ever used, then `state.ticket` for each ticket, also deleted ones, with its values, texts, comments, versions and history. Each ticket has blocks of its own, so that it can still be removed for good alone. Files are not copied: their blocks stay where they are, named with entry and epoch.
+After a loss nobody can say for sure any more which entries counted. So `close`, and `owner` with `lostEpochs`, contain the whole board, once: a change `state.project` with `columns`, `texts` and all ids ever used, then `state.ticket` for each ticket, also deleted ones, with its values, texts, comments, versions and history. Each ticket has blocks of its own, so that it can still be removed for good alone. All of it has to fit into one entry. So clients refuse new content as soon as the board would need more than 7,680 blocks. Moving, assigning and deleting stays possible. Files are not copied: their blocks stay where they are, named with entry and epoch.
 
 - From here on every client continues with this board. Earlier entries stay readable as history and never determine the board again.
 - It has to follow the board rules. If it does not, clients show the state before it and ask the owner to write it down again.
@@ -235,7 +235,7 @@ After a loss nobody can say for sure any more which entries counted. So `close`,
 Copies the current state of a readable project into a new encrypted one. Whether it is running, released or rejected follows from this chain only. The server derives the write protection of the readable project from it.
 
 - The first entry has `takeover: {step: start, source}` in `admin`, with the id of the readable project. At most one takeover of a project is running or released.
-- Until the end, only the owner writes. What these entries contain counts all at once with the release, in the order: tickets, comments, versions of drafts and diagrams, screenshots, deletions. Each of them has a number `order`, its place in the readable project.
+- Until the end, only the owner writes. What these entries contain counts all at once with the release, in the order: tickets, comments, versions of drafts and diagrams, screenshots, deletions. Each of them has a number `order`, its place in the readable project, also a deletion.
 - To the server all entries of a takeover look the same: everything is spread in random order over entries with the same number of blocks. It learns the total size, but not how many tickets there are or which are large.
 - `release` and `reject` are entries of their own. A rejection counts as the deletion of the project and cannot be undone; `project: purge` refers to it.
 - `delete-source` deletes the readable project for good, comes after the release and exists at most once. The server accepts it only as `submission` of `DELETE /api/e2e/takeovers/<old id>` with `X-Admin-Key` and the new id as `project_id`, and deletes in the same transaction. Repeating the request adds nothing. If the readable project exists again after a backup was restored, the same request without `submission` deletes it.
@@ -264,7 +264,7 @@ New ids are the first 16 bytes of `HMAC-SHA-256(seed, "<ticket|comment|column|dr
 
 `npm run keys -- after-restore` gives the server a new random id of its data (`data_set`), ends every access of people, agents and computers, and marks all encrypted projects as open. An open project refuses every entry (409, code `restore_open`) except `owner` and `close`.
 
-**Bringing back.** Clients send what they have to `POST /api/e2e/restore/projects/:id/entries` as `{entries: [{entry, blocks}], keys}`, in any order and more than once, with `null` for blocks they do not have. The answer names the blocks the server still wants. The server adds what continues its chain by the usual rules, without a limit of time, and keeps every other entry aside. Where two different entries would fit, it stops. From an agent it refuses entries that break the rules (their number is `refused` in the answer). What cannot be checked, because something before it is missing, is only kept while a restore is open, up to 20 entries for each agent and project. An agent can have 20 histories put aside for each project. More is an error, and nothing of that request is kept. Removed blocks are never stored again.
+**Bringing back.** Clients send what they have to `POST /api/e2e/restore/projects/:id/entries` as `{entries: [{entry, blocks}], keys}`, in any order and more than once, with `null` for blocks they do not have. The answer names the blocks the server still wants in `wanted`, ordered by id and at most 10,000. With `more: true` there are others: `wantedAfter` in the next request names the last id the client has seen. The server adds what continues its chain by the usual rules, without a limit of time, and keeps every other entry aside. Where two different entries would fit, it stops. From an agent it refuses entries that break the rules (their number is `refused` in the answer). What cannot be checked, because something before it is missing, is only kept while a restore is open, up to 20 entries for each agent and project. An agent can have 20 histories put aside for each project. More is an error, and nothing of that request is kept. Removed blocks are never stored again.
 
 **Check access.** The owner can give an agent check access to single projects (`PUT /restore/checks/:agentId`). The agent then gets the signed entries (`GET /restore/projects/:id/chain`) and may deliver, but it gets no blocks and no project keys, and cannot write. This access ends with the next list of members after the closing entry that leaves the agent out.
 
@@ -275,17 +275,17 @@ close: {number, set, dropped: [{number, hash, common: {seq, hash}}], lost: [bloc
 ```
 
 - The history that goes on is the one the entry continues. `number` is higher than every closing number in it and in `dropped`. `set` is the current id of the data.
-- `lost` names the content blocks that are missing everywhere. They may come back later if they match the signed hash. The server accepts exactly what is missing. Values that are gone are not asked for: the board keeps the last known one, or the default.
+- `lost` names the content blocks that are missing everywhere. They may come back later if they match the signed hash. A client asks for a lost file again, once, after somebody wanted to see it. The server accepts exactly what is missing. Values that are gone are not asked for: the board keeps the last known one, or the default.
 - If the head of an entry is missing everywhere, or the project key of an epoch (`lostEpochs`), all blocks of these entries are in `remove`. Nobody could say later to which ticket they belong. What this computer still has of them is in the new board.
-- `dropped` names every known closing entry of other histories with the last entry both share. If the owner goes back to a common entry, it names those of all histories.
+- `dropped` names every known closing entry of other histories with the last entry both share. If the entries before one are missing, nobody knows the common one. It is not named then, only its number counts, and its clients report an alarm and bring what they have. If the owner goes back to a common entry, it names those of all histories.
 - Removals of other histories stay in force: these tickets are not in the new board, and `remove` names their blocks in all histories. If the project was removed for good in another history, the entry has `project: purge` and no blocks.
 - A takeover that still runs becomes `interrupted` and can only be rejected; the entry then has no blocks. If `dropped` is not empty or the project was removed for good, the entry itself rejects it.
 - If the takeover was released in another history but not in this one, or a rejected takeover is to be removed for good, the client first compares the new project with the readable one and names what only the new one has. The owner confirms exactly this list.
 
-**When a client follows.** Its copy has entries the server lacks. It puts them aside and follows only if the chain of the server has a closing entry with a higher number than all it knows, and
+**When a client follows.** Its copy has entries the server lacks. It puts them aside and follows only if the chain of the server has a closing entry with a higher number than all it knows, also from histories that were given up before, and
 
 - it knows no other closing entry behind the common one, and the first entry of the server there (apart from a change of the owner) is a closing entry, or
-- each closing entry it knows there is named in `dropped` with this common entry.
+- each closing entry it knows there is named in `dropped` with its number and this common entry.
 
 Otherwise it reports an alarm and writes nothing.
 

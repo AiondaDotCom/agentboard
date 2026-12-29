@@ -1,0 +1,201 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FileRef } from '../../src/e2e/board.js';
+import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import { DEFAULT_COLUMNS } from '../../src/types.js';
+import { saveDraft } from '../src/attachments.js';
+import { Chain } from '../src/chain.js';
+import { OwnCopy } from '../src/own-copy.js';
+import { isDecided, Past } from '../src/past.js';
+import { LOST, TamperError, Workspace, type Project } from '../src/project.js';
+import { Restore, type ProjectRestore } from '../src/restore.js';
+import { submit } from './forge.js';
+import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
+import { TestServer } from './server.js';
+
+// Several computers with real keys, next to all other tests
+vi.setConfig({ testTimeout: 60_000 });
+
+let server: TestServer;
+let owner: Workspace;
+let id: string;
+beforeEach(async () => {
+  server = await new TestServer().start();
+  owner = await server.owner();
+  ({ id } = await owner.create('Secret', '', DEFAULT_COLUMNS));
+});
+afterEach(async () => { vi.restoreAllMocks(); await server.stop(); });
+
+const again = (): Workspace => new Workspace(owner.store.requireIdentity(), owner.store);
+const restore = (): Restore => new Restore(owner);
+const projectOf = async (): Promise<ProjectRestore> => (await restore().view()).projects.find((project) => project.id === id) as ProjectRestore;
+const close = async (): Promise<Project> => {
+  const { head, orders } = await projectOf();
+  return restore().close(id, { head: head as never, orders: orders.map(({ hash }) => hash), acceptLost: true, acceptGaps: true });
+};
+/** What the server has of these blocks, in all histories. */
+const onServer = (ids: readonly string[]): string[] => {
+  const empty = new Set(server.db.e2e.emptyBlockIds(id));
+  return ids.filter((block) => !empty.has(block));
+};
+/** The same project with two histories: `extra` is only in the one that does not go on. */
+async function twoHistories(ticket: string): Promise<{ aside: string[] }> {
+  const backup = server.backup();
+  const project = await owner.open(id);
+  await project.addComment(ticket, 'Only in the other history');
+  const aside = contentOf(project, ({ kind }) => kind === 'comment.create');
+  owner = await server.restore(backup, owner);
+  const view = await projectOf();
+  await restore().choose(id, view.histories.find(({ current }) => current)?.common.hash ?? '').catch(() => undefined);
+  return { aside };
+}
+
+describe('removing for good', () => {
+  it('clears the own copy also right after the board was written down', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'Secret' });
+    await project.deleteTicket(ticket);
+    owner = await server.restore(server.backup(), owner);
+    const after = await close();
+    const content = contentOf(after, ({ objectId }) => objectId === ticket);
+    const { deleted } = after.state.tickets.get(ticket) ?? {};
+    await after.purgeTicket(ticket, deleted as never);
+    expect(blocksLeft(owner.store, id, content)).toEqual([]);
+    // Also the state that was written down
+    expect(storedIn(owner.store, id).at(-2)?.blocks.filter((data) => data === null).length).toBeGreaterThan(0);
+    expect((await again().open(id)).state.tickets.size).toBe(0);
+  });
+
+  it('covers what only another history has', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'Secret' });
+    const { head } = project.state;
+    const backup = server.backup();
+    await project.addComment(ticket, 'Only in the other history');
+    const aside = contentOf(project, ({ kind }) => kind === 'comment.create');
+    const other = storedIn(owner.store, id);
+    // Another computer went on from the backup and has finished the restore
+    owner.store.shorten(id, head.seq, () => undefined);
+    owner = await server.restore(backup, owner);
+    await close();
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: other });
+    expect(onServer(aside)).toEqual(aside);
+    const after = await owner.open(id);
+    await after.deleteTicket(ticket);
+    await after.purgeTicket(ticket, after.state.head);
+    expect(onServer(aside)).toEqual([]);
+    // Whoever never saw that history accepts the order as well
+    expect((await new Workspace(owner.identity, server.store('new')).open(id)).state.tickets.size).toBe(0);
+  });
+
+  it('never takes the head of an entry that counts, and the alarm stays', async () => {
+    const hermes = await server.agent(owner, 'Hermes', [id]);
+    const project = await owner.open(id);
+    const kept = await project.createTicket({ title: 'Kept', description: 'x'.repeat(10_000) });
+    const ticket = await project.createTicket({ title: 'Secret' });
+    await project.deleteTicket(ticket);
+    const theirs = await hermes.open(id);
+    const entry = project.entries.find((each) => project.changesAt(each.seq).some(({ objectId, kind }) => objectId === kept && kind === 'ticket.create')) as Entry;
+    const named = contentOf(project, ({ objectId }) => objectId === kept);
+    // The server only knows that the first block is part of the head
+    const blocks = entry.blocks.map((block) => block.id).filter((block, index) => index > 0 && !named.includes(block));
+    expect(blocks).toHaveLength(1);
+    const { deleted } = project.state.tickets.get(ticket) ?? {};
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.purge', objectId: ticket, refers: { seq: deleted?.seq, hash: deleted?.hash } } }], admin: { remove: { blocks, rejected: [] } } });
+    for (let attempt = 0; attempt < 2; attempt++) await expect(theirs.sync()).rejects.toThrow(TamperError);
+    expect(blocksLeft(hermes.store, id, blocks)).toEqual(blocks);
+  });
+});
+
+describe('finishing a restore', () => {
+  it('removes everything of an entry whose head is gone, and does not call it lost as well', async () => {
+    const project = await owner.open(id);
+    await project.createTicket({ title: 'Kept' });
+    await project.createTicket({ title: 'Gone' });
+    const entry = project.entries.at(-1) as Entry;
+    owner = await server.restore(server.backup(), owner);
+    loseBlocks(server, id, entry.blocks.slice(0, 1).map((block) => block.id), owner.store);
+    const after = await close();
+    const { admin } = after.entries.at(-1) as Entry;
+    expect(admin?.close?.lost).toEqual([]);
+    expect(admin?.remove?.blocks).toEqual(expect.arrayContaining(entry.blocks.map((block) => block.id)));
+    expect(after.state.tickets.size).toBe(1);
+  });
+
+  it('tells the server which state was looked at when another history is chosen', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'T' });
+    await twoHistories(ticket);
+    const spy = vi.spyOn(server.service.restore, 'choose');
+    const { histories } = await projectOf();
+    const [{ hash }] = histories as [ProjectRestore['histories'][number]];
+    await restore().choose(id, hash);
+    expect(spy).toHaveBeenCalledWith(id, { hash, head: hash, set: server.db.restores.dataSet() });
+  });
+
+  it('shows a file again that another computer brings back later', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'T' });
+    await saveDraft(project, ticket, { title: 'Draft', html: '<p>Back again</p>' });
+    const { seq, blocks } = project.state.tickets.get(ticket)?.drafts[0]?.versions[0]?.file as FileRef;
+    const whole = storedIn(owner.store, id).slice(seq - 1, seq);
+    owner = await server.restore(server.backup(), owner);
+    loseBlocks(server, id, blocks, owner.store);
+    await close();
+    const after = await owner.open(id);
+    const file = after.state.tickets.get(ticket)?.drafts[0]?.versions[0]?.file as FileRef;
+    expect(() => after.content(file)).toThrow(LOST);
+    await after.sync();
+    expect(() => after.content(file)).toThrow(LOST);
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: whole });
+    const later = await again().open(id);
+    expect(() => later.content(file)).toThrow(LOST);
+    await later.sync();
+    expect(later.content(file).toString()).toBe('<p>Back again</p>');
+  });
+});
+
+describe('handing over a copy', () => {
+  it('goes through all pages of what is wanted, also those it has nothing of', async () => {
+    const project = await owner.open(id);
+    await project.createTicket({ title: 'T' });
+    const own = storedIn(owner.store, id).at(-1);
+    const last = own?.entry.blocks.at(-1)?.id as string;
+    const sent: { wantedAfter?: string; entries: { blocks: (Buffer | null)[] }[] }[] = [];
+    const api = { call: (_method: string, _path: string, body: never) => {
+      sent.push(body);
+      const { wantedAfter } = body as { wantedAfter?: string };
+      return Promise.resolve(wantedAfter === undefined ? { wanted: ['0'.repeat(64)], more: true } : { wanted: [last], more: false });
+    } };
+    await new Past(id, api as never, owner.store, owner.identity).deliver();
+    expect(sent.flatMap(({ wantedAfter }) => wantedAfter ?? [])).toEqual(['0'.repeat(64)]);
+    expect(sent.at(-1)?.entries.flatMap(({ blocks }) => blocks.filter((data) => data !== null))).toEqual([own?.blocks.at(-1)]);
+  });
+
+  it('notices a project key of another history that is not shown', async () => {
+    const project = await owner.open(id);
+    await server.agent(owner, 'Hermes', [id]);
+    await project.sync();
+    await project.setMembers([]);
+    const keys = new Past(id, owner.api, owner.store, owner.identity).keys();
+    expect(new Set(keys.map(({ epoch }) => epoch))).toEqual(new Set([1, 2]));
+    const history = Chain.start(id, owner.identity).with(project.entries);
+    const own = new OwnCopy(owner, id);
+    expect(own.isKeyLacking([history], keys)).toBe(false);
+    expect(own.isKeyLacking([history], keys.filter(({ epoch }) => epoch === 1))).toBe(true);
+    expect(own.isKeyLacking([], [])).toBe(false);
+  });
+});
+
+it('follows only a closing entry that is newer than all it ever knew, and that names the own one completely', async () => {
+  const project = await owner.open(id);
+  await project.createTicket({ title: 'T' });
+  const [first] = project.entries as [Entry];
+  const at = (seq: number, admin?: Entry['admin']): Entry => ({ ...first, seq, ...(admin === undefined ? {} : { admin }) });
+  const closing = (seq: number, number: number, dropped: object[] = []): Entry => at(seq, { close: { number, set: 's', dropped, lost: [] } } as never);
+  expect(isDecided([first, at(2)], [first, closing(2, 2)])).toBe(true);
+  expect(isDecided([first, at(2)], [first, closing(2, 2)], [closing(5, 2)])).toBe(false);
+  const own = closing(2, 1);
+  const common = { seq: 1, hash: entryHash(first) };
+  expect(isDecided([first, own], [first, closing(2, 2, [{ number: 1, hash: entryHash(own), common }])])).toBe(true);
+  expect(isDecided([first, own], [first, closing(2, 2, [{ number: 7, hash: entryHash(own), common }])])).toBe(false);
+});

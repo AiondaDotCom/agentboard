@@ -6,7 +6,7 @@ import type { StoredEntry } from '../../src/e2e/wire.js';
 import { type Api, ServerError } from './api.js';
 import { Chain, parseStored } from './chain.js';
 import { TamperError } from './project.js';
-import { changesIn, isPurgedIn, openAny, openKeys, readHistory, ticketOf, type ChangeView } from './reading.js';
+import { blocksOfTickets, changesIn, isPurgedIn, openAny, openKeys, readHistory, ticketOf, type ChangeView } from './reading.js';
 import { route } from './route.js';
 import { projectPath, type Identity, type Store } from './store.js';
 
@@ -40,12 +40,13 @@ export function commonOf(a: readonly Entry[], b: readonly Entry[]): number {
  * Whether the owner has decided that the history of the server goes on instead of
  * the own one. Both have to be checked already. Without a newer closing entry, or
  * if it does not name one that is known here, the server could be going back.
+ * `earlier` are entries the owner has decided against before: a closing number never comes back.
  */
-export function isDecided(own: readonly Entry[], server: readonly Entry[]): boolean {
+export function isDecided(own: readonly Entry[], server: readonly Entry[], earlier: readonly Entry[] = []): boolean {
   const common = commonOf(own, server);
   const surplus = own.slice(common);
   const next = server.slice(common);
-  const highest = Math.max(0, ...own.map(({ admin }) => admin?.close?.number ?? 0));
+  const highest = [...own, ...earlier].reduce((most, { admin }) => Math.max(most, admin?.close?.number ?? 0), 0);
   const closings = next.flatMap(({ admin }) => admin?.close ?? []);
   if (surplus.length === 0 || !closings.some(({ number }) => number > highest)) return false;
   const known = surplus.filter(({ admin }) => admin?.close !== undefined);
@@ -55,7 +56,7 @@ export function isDecided(own: readonly Entry[], server: readonly Entry[]): bool
     return first?.admin?.close !== undefined;
   }
   const last = own[common - 1];
-  return known.every((entry) => closings.some(({ dropped }) => dropped.some(({ hash, common: head }) => hash === entryHash(entry) && head.seq === common && last !== undefined && head.hash === entryHash(last))));
+  return known.every((entry) => closings.some(({ dropped }) => dropped.some(({ number, hash, common: head }) => hash === entryHash(entry) && number === entry.admin?.close?.number && head.seq === common && last !== undefined && head.hash === entryHash(last))));
 }
 
 /**
@@ -105,6 +106,18 @@ export async function serverEntries(api: Api, id: string): Promise<{ entries: St
     if (answer.entries.length === 0) return { entries, keys };
     entries.push(...answer.entries.map(parseStored));
   }
+}
+
+/** What the server keeps aside, and everything of a project it cannot check. */
+export async function serverAside(api: Api, id: string): Promise<{ entries: StoredEntry[]; keys: WrappedKey[] }> {
+  const [entries, keys]: [StoredEntry[], WrappedKey[]] = [[], []];
+  for (let from: number | null = 0; from !== null;) {
+    const answer: { entries: unknown[]; keys: WrappedKey[]; next: number | null } = await api.call('GET', route`/restore/projects/${id}/aside?from=${from}`);
+    entries.push(...answer.entries.map(parseStored));
+    keys.push(...answer.keys);
+    from = answer.next;
+  }
+  return { entries, keys };
 }
 
 /** Requests of a sensible size. */
@@ -168,6 +181,13 @@ export class Past {
     if (gone.size > 0) this.store.removeBlocks(this.id, aside, (id) => gone.has(id));
   }
 
+  /** The blocks with content of one ticket in other histories, here and in `given`. */
+  blocksOfTicket(id: string, given: readonly StoredEntry[], keys: readonly WrappedKey[]): string[] {
+    const every = openKeys(this.id, [...keys, ...this.keys()], this.identity);
+    return [...given, ...this.aside().map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].flatMap((stored) => blocksOfTickets(openAny(stored, every))
+      .flatMap(([block, ticket]) => (ticket === id ? [block] : [])));
+  }
+
   // ---- A state that was only named ----
 
   get isNamed(): boolean { return this.known.named !== undefined; }
@@ -221,7 +241,7 @@ export class Past {
       await this.deliver('unchecked').catch(() => undefined);
       return null;
     }
-    const isExplained = isDecided(own.entries, server.entries);
+    const isExplained = isDecided(own.entries, server.entries, this.aside());
     const surplus = own.entries.slice(commonOf(own.entries, server.entries));
     const isRemoving = surplus.some(({ admin }) => admin?.remove !== undefined || admin?.project?.step === 'purge');
     if (surplus.length > 0 && (!isExplained || isRemoving)) await this.deliver(server.head.hash).catch(() => undefined);
@@ -263,22 +283,22 @@ export class Past {
   /** Sends the whole copy with everything put aside. The server keeps what it does not know, and says which blocks it misses. */
   async deliver(to = ''): Promise<void> {
     const all = [...this.store.entries(this.id), ...this.aside()];
-    const last = all.at(-1);
-    if (last === undefined) return;
-    const delivered = `${String(all.length)}/${entryHash(last)}/${to}`;
+    const newest = all.at(-1);
+    if (newest === undefined) return;
+    const delivered = `${String(all.length)}/${entryHash(newest)}/${to}`;
     if (to !== '' && this.known.delivered === delivered) return;
-    const send = async (body: object): Promise<string[]> => (await this.api.call<{ wanted: string[] }>('POST', route`/restore/projects/${this.id}/entries`, body)).wanted;
+    const send = (body: object): Promise<{ wanted: string[]; more?: boolean }> => this.api.call('POST', route`/restore/projects/${this.id}/entries`, body);
     // The keys come at the end, when all lists that name them are there
     const listed = new Set(all.flatMap(({ admin }) => Object.values(admin?.access?.keys ?? {})));
-    let wanted: string[] = [];
     for (const entries of inParts(all.map((entry) => ({ entry, blocks: entry.blocks.map(() => null) })))) await send({ entries });
-    wanted = await send({ entries: [], keys: this.keys().filter((key) => listed.has(wrappedKeyHash(key))) });
-    // One answer names only so many
-    for (const sent = new Set<string>(); ;) {
-      const due = new Set(wanted.filter((id) => !sent.has(id)));
-      for (const id of due) sent.add(id);
-      if (due.size === 0) break;
-      for (const entries of inParts(this.withBlocks(all, due))) wanted = await send({ entries });
+    let answer = await send({ entries: [], keys: this.keys().filter((key) => listed.has(wrappedKeyHash(key))) });
+    // One answer names only so many. This copy may have none of these, but some of the next
+    for (let after = ''; ;) {
+      for (const entries of inParts(this.withBlocks(all, new Set(answer.wanted)))) await send({ entries });
+      const last = answer.wanted.at(-1);
+      if (answer.more !== true || last === undefined || last <= after) break;
+      after = last;
+      answer = await send({ entries: [], wantedAfter: after });
     }
     this.note({ delivered });
   }

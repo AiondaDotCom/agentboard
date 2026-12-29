@@ -88,6 +88,28 @@ describe('deleting the old project', () => {
     expect(said()).toMatch(/Changed: ticket \S+ "Two": history/);
   });
 
+  it('names other data about a screenshot or a deletion, also if the content is the same', async () => {
+    const { service } = server;
+    old = service.createProject('With a deleted ticket');
+    const ticket = service.createTicket(old.id, 'With a draft').id;
+    const draft = service.htmlDrafts.save(old.id, ticket, 'Screen', '<p>one</p>', hermes).id;
+    service.htmlDrafts.screenshot(old.id, ticket, draft, 1, { png_base64: png(390), width: 390, height: 200, theme: 'light' }, hermes);
+    service.deleteTicket(old.id, service.createTicket(old.id, 'Gone').id);
+    await new TakeOver(owner, old.id, answering(shown)).run();
+    server.tamper = (req, answer): unknown => {
+      if (req.method !== 'GET' || !req.originalUrl.startsWith('/api/e2e/takeovers/')) return answer;
+      for (const { drafts, deletion } of (answer as Partial<TakeoverSource>).tickets ?? []) {
+        if (deletion !== null) Object.assign(deletion, { time: '2020-01-01 00:00:00' });
+        for (const { screenshots } of drafts) for (const shot of screenshots) Object.assign(shot, { theme: 'dark' });
+      }
+      return answer;
+    };
+    shown = [];
+    await remove(['stop']);
+    expect(said()).toMatch(/New or changed: screenshot of the HTML draft "Screen"/);
+    expect(said()).toMatch(/Changed: ticket \S+ "Gone": deletion/);
+  });
+
   it('names each new or changed thing, and deletes nothing before the owner has decided', async () => {
     const { service } = server;
     work(() => {

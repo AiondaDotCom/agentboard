@@ -73,6 +73,15 @@ export function changesIn({ entry, content }: OpenedEntry): Change[] {
 /** The same with the written down state of a ticket after a loss, which belongs to that ticket as well. */
 export const ticketOf = (change: Pick<Change, 'kind' | 'objectId' | 'parentId'>): string | null => (change.kind === TICKET_STATE ? change.objectId : ticketIdOf(change));
 
+/** Every block with content of a ticket, next to the id of that ticket. */
+export function blocksOfTickets({ content }: OpenedEntry): (readonly [block: string, ticket: string])[] {
+  if (content === 'gone' || !('changes' in content)) return [];
+  return content.changes.flatMap(({ head: { kind, objectId, parentId }, blocks }) => {
+    const ticket = typeof kind === 'string' && typeof objectId === 'string' ? ticketOf({ kind, objectId, ...(typeof parentId === 'string' ? { parentId } : {}) }) : null;
+    return ticket === null ? [] : blocks.map((block) => [block, ticket] as const);
+  });
+}
+
 /** Whether this ticket was deleted for good: its id is used, and it is not there. */
 export const isPurgedIn = ({ usedIds, tickets }: BoardState, id: string): boolean => usedIds.has(id) && !tickets.has(id);
 
