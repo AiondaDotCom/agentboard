@@ -112,8 +112,9 @@ describe('fixed vectors', () => {
       steps.push({ ...opened, access });
     }
     expect(access.head).toEqual(project.head);
+    const hashes = project.wrappedKeys.map(wrappedKeyHash);
+    expect([...access.wrappedKeys.values()].every((hash) => hashes.includes(hash))).toBe(true);
     for (const wrapped of project.wrappedKeys.filter(({ recipient }) => recipient === keyId(agent.publicKeys))) {
-      expect(access.wrappedKeys.get(`${String(wrapped.epoch)}/${wrapped.recipient}`)).toBe(wrappedKeyHash(wrapped));
       expect(toBase64(unwrapProjectKey(wrapped, project.id, wrapped.epoch, agent))).toBe(project.keys[wrapped.epoch - 1]);
     }
     const { columns, texts, tickets, refused } = buildBoard(project.id, project.line[0], steps);

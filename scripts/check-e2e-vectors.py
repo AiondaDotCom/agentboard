@@ -51,7 +51,7 @@ ed(o['after'], o['line']['sig'], 'owner-line', statement); check('owner line: si
 ed(o['before'], o['approval'], 'owner-change', statement); check('owner change: approval of the old key', True)
 
 # A whole project of format 2, from the stored blocks to the changes in them
-P = V['project']; block_length = 8192; people = {}; head = (0, ''); wrapped = {f"{w['epoch']}/{w['recipient']}": digest('wrapped-key-hash', w) for w in P['wrappedKeys']}
+P = V['project']; block_length = 8192; people = {}; head = (0, ''); wrapped = {(f"{w['epoch']}/{w['recipient']}", digest('wrapped-key-hash', w)) for w in P['wrappedKeys']}
 owners = {digest('key-id', keys): keys for keys in P['line']}; seen = set(); removed = set()
 def signed_by(keys, given, purpose): ed(keys, given['sig'], purpose, without(given, 'sig'))
 def open_block(entry, index, data):
@@ -67,7 +67,7 @@ for stored in P['entries']:
     assert (entry['format'], entry['projectId'], entry['seq'], entry['prev']) == (2, P['id'], head[0] + 1, head[1]), name
     if 'access' in admin:
         people.update({digest('key-id', member['keys']): member['keys'] for member in admin['access']['members']})
-        assert all(wrapped[place] == given for place, given in admin['access']['keys'].items()), name
+        assert set(admin['access']['keys'].items()) <= wrapped, name
     signed_by({**people, **owners}[entry['author']], entry, 'entry')
     if 'card' in admin: assert admin['card']['format'] == 2; signed_by(owners[admin['card']['owner']], admin['card'], 'project-card')
     head = (entry['seq'], digest('entry-hash', {'entry': without(entry, 'sig'), 'sig': entry['sig']}))
