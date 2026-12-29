@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi, afterEach } from 'vitest';
 import express from 'express';
-import request from 'supertest';
+import { anyBody } from '../../../src/api/middleware/json-bodies.js';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
 import { AgentboardDB } from '../../../src/db/database.js';
 import { applyEntry, emptyBoard } from '../../../src/e2e/board.js';
@@ -12,6 +12,7 @@ import { formerOwners, isOutdated, OwnerChangedError, signOwnerChange, signOwner
 import { BoardService } from '../../../src/services/board.service.js';
 import { exampleVault } from './example-vault.js';
 import { Forge, type Submission, type Wish } from './forge.js';
+import { callServer, SealedForge } from './sealed-forge.js';
 
 const [first, second, third, hermes, laptop, thief] = Array.from({ length: 6 }, () => generateKeyPair()) as [KeyPair, KeyPair, KeyPair, KeyPair, KeyPair, KeyPair];
 const HERMES: Member = { agentId: 'agent-hermes', name: 'Hermes', keys: hermes.publicKeys };
@@ -188,8 +189,8 @@ describe('the server', () => {
   let db: AgentboardDB;
   let service: BoardService;
   let app: express.Express;
-  let forge: Forge;
-  const send = async (method: 'get' | 'post' | 'put', route: string, body?: object, headers: object = admin): Promise<request.Response> => request(app)[method](`/api/e2e${route}`).set(headers).send(body);
+  let forge: SealedForge;
+  const send = async (method: 'get' | 'post' | 'put', route: string, body?: object, headers: object = admin): ReturnType<typeof callServer> => callServer(app, method, route, headers, body);
   const changeTo = (next: KeyPair, before: KeyPair[], number: number): Record<string, unknown> => {
     const former = before.map(({ publicKeys }) => publicKeys);
     const vault = exampleVault(number);
@@ -202,12 +203,12 @@ describe('the server', () => {
     service = new BoardService(db);
     service.applyEnvironmentKeys({ admin: ADMIN_KEY });
     app = express();
-    app.use(express.json({ limit: '12mb' }));
+    app.use(anyBody({ limit: 72 * 1024 * 1024 }));
     app.use('/api/e2e', createE2eRoutes(service));
     await send('put', '/owner', { keys: first.publicKeys });
     const vault = exampleVault(1);
     await send('put', '/owner/vault', { vault, signature: sign('owner-vault', vault as unknown as Encodable, first.secretKeys) });
-    forge = new Forge(first);
+    forge = new SealedForge(first);
     const creation = forge.creation([LAPTOP]);
     expect((await send('post', '/projects', creation)).status).toBe(200);
     forge.accept(creation);
@@ -233,7 +234,7 @@ describe('the server', () => {
     expect((await send('put', '/owner/change', changeTo(second, [third, first], 3))).status).toBe(200);
     expect(service.e2e.formerOwners().map(keyId)).toEqual([third, first].map(({ publicKeys }) => keyId(publicKeys)));
     // A project of the third key counts now
-    const theirs = new Forge(third).creation([LAPTOP]);
+    const theirs = new SealedForge(third).creation([LAPTOP]);
     expect((await send('post', '/projects', theirs)).body.code).toBe('owner_changed');
   });
 
@@ -255,14 +256,14 @@ describe('the server', () => {
   });
 
   it('takes only the change in projects of the old key', async () => {
-    const early = forge.sign(first, [ticket('ticket-0001')]);
+    const early = forge.sign(first);
     await send('put', '/owner/change', changeTo(second, [first], 2));
     const answer = await send('post', entries(), early);
     expect([answer.status, answer.body.code]).toEqual([409, 'owner_changed']);
-    expect((await send('post', entries(), forge.sign(laptop, [ticket('ticket-0001')]))).status).toBe(409);
+    expect((await send('post', entries(), forge.sign(laptop))).status).toBe(409);
     // The former key opens the project until then
     expect((await send('get', `${entries()}?after=0`)).body.keys).toMatchObject([{ recipient: keyId(first.publicKeys) }]);
-    const trap = new Forge(first).creation([LAPTOP]);
+    const trap = new SealedForge(first).creation([LAPTOP]);
     expect((await send('post', '/projects', trap)).body.code).toBe('owner_changed');
     forge.confirm(second);
     const agent = service.createAgent('Hermes');
@@ -272,10 +273,10 @@ describe('the server', () => {
     forge.accept(change);
     expect((await send('get', `${entries()}?after=0`)).body.keys).toHaveLength(2);
     // A person writes with the key of a computer, too
-    const written = forge.sign(laptop, [ticket('ticket-0001')]);
+    const written = forge.sign(laptop);
     expect((await send('post', entries(), written)).status).toBe(200);
     forge.accept(written);
-    expect((await send('post', entries(), forge.sign(first, [ticket('ticket-0002')]))).body.error).toMatch(/member/i);
+    expect((await send('post', entries(), forge.sign(first))).body.error).toMatch(/member/i);
     expect(new BoardService(db).e2e.list('person')).toHaveLength(1);
   });
 
