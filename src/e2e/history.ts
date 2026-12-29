@@ -176,7 +176,8 @@ const isText = (value: unknown): boolean => value === null || typeof value === '
 const isTexts = (value: unknown): boolean => every(Object.values(value as object), isText);
 const isFile = (value: unknown): boolean => has(value, { seq: 'number', epoch: 'number', length: 'number', blocks: 'list' }) && every((value as { blocks: unknown }).blocks, isBlockId);
 const VERSION = { seq: 'number', hash: 'string', author: 'string', time: 'number', texts: 'object' } as const;
-const isVersion = (value: unknown, more: Parameters<typeof has>[1] = {}): boolean => has(value, { ...VERSION, ...more }) && isTexts((value as { texts: unknown }).texts);
+const isVersion = (value: unknown, allowed: readonly string[], more: Parameters<typeof has>[1] = {}): boolean => has(value, { ...VERSION, ...more })
+  && isTexts((value as { texts: unknown }).texts) && Object.keys((value as { texts: object }).texts).every((field) => allowed.includes(field));
 const isMarkOrNull = (value: unknown): boolean => value === null || has(value, { seq: 'number', hash: 'string', author: 'string', time: 'number' });
 
 const isDecided = ({ approvedAt, review }: { readonly approvedAt: unknown; readonly review: unknown }): boolean =>
@@ -186,11 +187,11 @@ const isDecided = ({ approvedAt, review }: { readonly approvedAt: unknown; reado
 function isTicketState(value: unknown): value is Omit<BoardTicket, 'id' | 'incomplete'> {
   if (!has(value, { author: 'string', createdAt: 'number', updatedAt: 'number', column: 'string', priority: 'string', workType: 'text', group: 'text', assignee: 'text', dependsOn: 'list', texts: 'object', comments: 'list', drafts: 'list', diagrams: 'list', revisions: 'list', deleted: 'any' })) return false;
   const { texts, comments, drafts, diagrams, revisions, deleted } = value as BoardTicket;
-  const isDraftVersion = (version: unknown): boolean => isVersion(version, { file: 'object', screenshots: 'list', approvedAt: 'any', review: 'any' }) && isDecided(version as DraftVersion) && isFile((version as { file: unknown }).file)
+  const isDraftVersion = (version: unknown): boolean => isVersion(version, ['title', ORIGIN], { file: 'object', screenshots: 'list', approvedAt: 'any', review: 'any' }) && isDecided(version as DraftVersion) && isFile((version as { file: unknown }).file)
     && every((version as { screenshots: unknown }).screenshots, (shot) => has(shot, { id: 'string', author: 'string', time: 'number', info: 'text', origin: 'text', file: 'object' }) && isFile((shot as { file: unknown }).file));
   const isItem = (check: (version: unknown) => boolean, more: Parameters<typeof has>[1] = {}) => (item: unknown): boolean => has(item, { id: 'string', versions: 'list', ...more }) && (item as { versions: unknown[] }).versions.length > 0 && every((item as { versions: unknown }).versions, check);
   return isTexts(texts) && every(comments, (comment) => has(comment, { id: 'string', author: 'string', time: 'number', body: 'text', origin: 'text' }))
-    && every(drafts, isItem(isDraftVersion)) && every(diagrams, (item) => isItem((version) => isVersion(version), { deleted: 'any' })(item) && isMarkOrNull((item as { deleted: unknown }).deleted))
+    && every(drafts, isItem(isDraftVersion)) && every(diagrams, (item) => isItem((version) => isVersion(version, ['title', 'diagram', ORIGIN]), { deleted: 'any' })(item) && isMarkOrNull((item as { deleted: unknown }).deleted))
     && every(revisions, (each) => has(each, { seq: 'number', time: 'number', author: 'string', field: 'string', before: 'any', after: 'any' })) && isMarkOrNull(deleted);
 }
 
@@ -242,12 +243,12 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   // What a rejected takeover contained never counts any more
   const before: BoardState = { ...state, ...access, ...(access.takeover?.status === 'rejected' ? { pending: [] } : {}) };
   if (access.purged) return { ...emptyBoard(state.projectId, state.owner), ...access };
-  if (state.stuck !== null && !isBoardWritten(entry)) return before;
   // Rules this version does not know could mean anything. Members and deletions still count
   if (state.rules > RULES) {
     if (isOwn && entry.blocks.length > 0) throw new BoardRuleError('invalid', NEWER);
     return { ...before, stuck: NEWER };
   }
+  if (state.stuck !== null && !isBoardWritten(entry)) return before;
   const isOwner = access.authors.get(entry.author)?.agentId === null;
   const isSettled = seq <= access.border;
   const isRunning = state.takeover?.status === 'running' || (seq === 1 && access.takeover !== null);

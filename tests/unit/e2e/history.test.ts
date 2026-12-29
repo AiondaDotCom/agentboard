@@ -311,7 +311,7 @@ describe('the board as the owner writes it down', () => {
       withTicket({ priority: 'urgent' }), withTicket({ workType: 'x' }), withTicket({ group: ' ' }), withTicket({ texts: { title: '' } }), withTicket({ texts: { title: 'x', note: 'x' } }), withTicket({ dependsOn: [1] }),
       withTicket({ drafts: [{ ...draft, versions: [{ ...version, approvedAt: 'x' }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, review: 1 }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, blocks: ['x'] } }] }] }),
       // Whatever nobody knows could mean something to another version
-      [{ ...project, content: { ...project.content, more: 1 } }, first], withTicket({ more: 1 }), withTicket({ comments: [{ ...content.comments[0], more: 1 }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, more: 1 } }] }] }),
+      [{ ...project, content: { ...project.content, more: 1 } }, first], withTicket({ more: 1 }), withTicket({ comments: [{ ...content.comments[0], more: 1 }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, more: 1 } }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, texts: { ...version?.texts, more: 'x' } }] }] }), withTicket({ diagrams: [{ ...content.diagrams[0], versions: [{ ...content.diagrams[0]?.versions[0], texts: { ...content.diagrams[0]?.versions[0]?.texts, more: 'x' } }] }] }),
       // An id that is somewhere inside belongs to that, for good
       withTicket({ comments: [...content.comments, ...content.comments] }), withTicket({ comments: [{ ...content.comments[0], id: 'X' }] }),
     ];
@@ -386,7 +386,7 @@ describe('newer rules', () => {
     expect(world.board.stuck).toMatch(/Update agentboard-client/);
     const own = world.write(hermes, { changes: [ticket(T2)] });
     const opened = openEntry(world.stored.at(-1) as StoredEntry, world.keys.get(own.epoch));
-    expect(() => applyEntry({ ...before, rules: 2 }, world.access, opened, true)).toThrow(/Update agentboard-client/);
+    for (const known of [{ ...before, rules: 2 }, world.board]) expect(() => applyEntry(known, world.access, opened, true)).toThrow(/Update agentboard-client/);
     world.write(owner, { admin: { project: { step: 'delete' } } });
     expect(world.board).toMatchObject({ stuck: expect.stringMatching(/Update agentboard-client/) as string, deleted: { seq: 5 } });
     expect(world.board.tickets.size).toBe(1);
