@@ -12,6 +12,12 @@ export class ServerError extends Error {
   }
 }
 
+/** For the person. `fetch` only says that it failed if there was no answer at all. */
+export function reasonOf(error: unknown): string {
+  const { message } = error as Error;
+  return error instanceof TypeError && message === 'fetch failed' ? 'The server cannot be reached. Check your connection and try again' : message;
+}
+
 /**
  * Something on the way, not the server. Its text is never shown: an agent would read
  * it as the answer of a tool. What was sent may have been executed all the same.

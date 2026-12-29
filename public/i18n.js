@@ -408,7 +408,7 @@
     "Not confirmed, so they lose access: {names}. Continue?": "Nicht bestätigt und deshalb bald ohne Zugang: {names}. Fortfahren?",
     "this computer": "dieser Rechner",
     "The owner keys were changed on another computer. Unlock with two of the new factors and compare the fingerprint with the new sheet. If nobody changed them, do not continue": "Die Eigentümerschlüssel wurden auf einem anderen Rechner gewechselt. Entsperre mit zwei der neuen Faktoren und vergleiche den Fingerabdruck mit dem neuen Blatt. Hat sie niemand gewechselt, fahre nicht fort",
-    "The server names earlier keys of the owner. It may have been restored from a backup or shows an old state. Do not continue, and check the server": "Der Server nennt frühere Schlüssel des Eigentümers. Vielleicht wurde ein Backup eingespielt, oder er zeigt einen alten Stand. Fahre nicht fort und prüfe den Server",
+    "The server names earlier keys of the owner. It may have been restored from a backup or shows an old state. Do not continue, and check the server. If you have restored a backup, run \"npm run keys -- after-restore\" there and then \"init\" here": "Der Server nennt frühere Schlüssel des Eigentümers. Vielleicht wurde ein Backup eingespielt, oder er zeigt einen alten Stand. Fahre nicht fort und prüfe den Server. Wenn du ein Backup eingespielt hast, führe dort „npm run keys -- after-restore“ und danach hier „init“ aus",
     "The answer of the server got lost, so it is not certain whether the keys were changed. Keep the old and the new sheet. Lock this computer and unlock it again: if the new factors work, the keys were changed, otherwise use the old ones": "Die Antwort des Servers ging verloren. Deshalb ist unklar, ob die Schlüssel gewechselt wurden. Behalte das alte und das neue Blatt. Sperre diesen Rechner und entsperre ihn wieder: Gelten die neuen Faktoren, wurde gewechselt, sonst nutze die alten",
     "The protected keys were changed since this computer was unlocked. Lock it and unlock it with two of the new factors": "Die geschützten Schlüssel wurden geändert, seit dieser Rechner entsperrt wurde. Sperre ihn und entsperre ihn mit zwei der neuen Faktoren",
     "The keys of the owner were changed on another computer. Lock this one and unlock it with two of the new factors": "Die Schlüssel des Eigentümers wurden auf einem anderen Rechner gewechselt. Sperre diesen und entsperre ihn mit zwei der neuen Faktoren",
@@ -999,16 +999,86 @@
     "Search ticket ID or title": "Ticket-ID oder Titel suchen",
     "Search tickets": "Tickets suchen",
     "No tickets found": "Keine Tickets gefunden",
-    "Search failed": "Suche fehlgeschlagen"
+    "Search failed": "Suche fehlgeschlagen",
+    "Password, passkey or phrase were changed in two places after the same backup, here and on the server. Nothing was replaced. Unlock with the factors of one of them, then choose new ones: they replace both. Set up your other computers again afterwards": "Passwort, Passkey oder Phrase wurden nach demselben Backup an zwei Stellen geändert, hier und auf dem Server. Es wurde nichts ersetzt. Entsperre mit den Faktoren einer der beiden Stellen und wähle dann neue: Sie ersetzen beide. Richte danach deine anderen Rechner neu ein",
+    "The server has forgotten the other owner keys. If the keys of this computer go on now, these projects stay unreadable until both are joined. Confirm that first: {projects}": "Der Server kennt die anderen Eigentümerschlüssel nicht mehr. Gelten ab jetzt die Schlüssel dieses Rechners, bleiben diese Projekte unlesbar, bis beide zusammengeführt sind. Bestätige das zuerst: {projects}",
+    "The server has forgotten the other owner keys. If the keys of this computer go on now, these projects stay unreadable until both are joined. Confirm that first. Lock this computer and unlock it again": "Der Server kennt die anderen Eigentümerschlüssel nicht mehr. Gelten ab jetzt die Schlüssel dieses Rechners, bleiben die Projekte der anderen unlesbar, bis beide zusammengeführt sind. Bestätige das zuerst. Sperre diesen Rechner und entsperre ihn wieder",
+    "Agentboard does not answer on this computer. Start \"agentboard-client ui\" again in the terminal": "Agentboard antwortet auf diesem Rechner nicht. Starte „agentboard-client ui“ im Terminal erneut",
+    "The password needs at least 16 characters": "Das Passwort braucht mindestens 16 Zeichen",
+    "The recovery phrase has 24 words": "Die Wiederherstellungsphrase hat 24 Wörter",
+    "Word {number} of the recovery phrase is misspelled": "Wort {number} der Wiederherstellungsphrase ist falsch geschrieben",
+    "The protected owner keys are incomplete": "Die geschützten Eigentümerschlüssel sind unvollständig",
+    "A number in the protected owner keys is out of range": "Eine Zahl in den geschützten Eigentümerschlüsseln liegt außerhalb des erlaubten Bereichs",
+    "Invalid name of a passkey": "Ungültiger Name eines Passkeys",
+    "Invalid list of passkeys": "Ungültige Liste von Passkeys",
+    "A passkey is listed twice": "Ein Passkey steht doppelt in der Liste",
+    "Invalid id of the protected owner keys": "Ungültige Kennung der geschützten Eigentümerschlüssel",
+    "Text is not valid Unicode": "Der Text ist kein gültiges Unicode",
+    "Expected Base64 text": "Text in Base64 erwartet",
+    "Invalid Base64": "Ungültiges Base64",
+    "Unexpected length": "Unerwartete Länge",
+    "Public keys are missing": "Öffentliche Schlüssel fehlen",
+    "Malformed encrypted data": "Fehlerhafte verschlüsselte Daten",
+    "The server did not answer in time": "Der Server hat nicht rechtzeitig geantwortet",
+    "The answer of the server did not arrive completely": "Die Antwort des Servers ist nicht vollständig angekommen",
+    "No encrypted connection to the server (status {status}). Something in between may be blocking it, or the server is busy": "Keine verschlüsselte Verbindung zum Server (Status {status}). Vielleicht blockiert etwas dazwischen, oder der Server ist ausgelastet",
+    "no reason, status {status}": "Der Server nennt keinen Grund, Status {status}",
+    "This is not the server this client was set up with": "Das ist nicht der Server, mit dem dieser Client eingerichtet wurde",
+    "The server did not sign this connection": "Der Server hat diese Verbindung nicht unterschrieben",
+    "Content was changed or the key does not match": "Der Inhalt wurde verändert, oder der Schlüssel passt nicht",
+    "Ciphertext is too short": "Der verschlüsselte Text ist zu kurz",
+    "Malformed message": "Fehlerhafte Nachricht",
+    "This message answers another request": "Diese Nachricht beantwortet eine andere Anfrage",
+    "This message has already arrived": "Diese Nachricht ist schon angekommen",
+    "Message is too large": "Die Nachricht ist zu groß",
+    "Only a signed-in person can do this": "Das kann nur ein angemeldeter Mensch",
+    "Unauthorized: these credentials are not valid": "Kein Zugang: Diese Anmeldedaten sind nicht gültig",
+    "Missing X-Admin-Key header": "Der Admin-Key fehlt",
+    "The protected keys are not signed by the new owner key": "Die geschützten Schlüssel sind nicht mit dem neuen Eigentümerschlüssel unterschrieben",
+    "The change is not signed by the current owner": "Der Wechsel ist nicht vom aktuellen Eigentümer unterschrieben",
+    "The former owner keys are not the ones this server knows": "Die früheren Eigentümerschlüssel sind nicht die, die dieser Server kennt",
+    "The former owner keys are not signed by the owner": "Die früheren Eigentümerschlüssel sind nicht vom Eigentümer unterschrieben",
+    "Malformed list of former owner keys": "Fehlerhafte Liste früherer Eigentümerschlüssel",
+    "An owner key is listed twice": "Ein Eigentümerschlüssel steht doppelt in der Liste",
+    "This server already has an owner with another key": "Dieser Server hat schon einen Eigentümer mit einem anderen Schlüssel",
+    "The owner key in the backup is not one of the earlier keys of this owner": "Der Eigentümerschlüssel im Backup gehört nicht zu den früheren Schlüsseln dieses Eigentümers",
+    "The change is not signed by the owner key in the backup": "Der Wechsel ist nicht mit dem Eigentümerschlüssel aus dem Backup unterschrieben",
+    "Encrypted projects are not set up on this server yet": "Verschlüsselte Projekte sind auf diesem Server noch nicht eingerichtet",
+    "The server was restored from a backup. The owner opens the local board and confirms the keys with the admin key first": "Der Server wurde aus einem Backup wiederhergestellt. Der Eigentümer öffnet zuerst das lokale Board und bestätigt die Schlüssel mit dem Admin-Key",
+    "The request failed": "Die Anfrage ist fehlgeschlagen",
+    "Malformed request": "Fehlerhafte Anfrage",
+    "The answer is too large": "Die Antwort ist zu groß"
   }
 };
   try {
     const theme = localStorage.getItem('agentboard.theme');
     if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   } catch { /* Private browsing */ }
-  let saved;
-  try { saved = localStorage.getItem('agentboard.language'); } catch { /* Private browsing */ }
-  let language = ['en', 'de'].includes(saved) ? saved : (navigator.language.startsWith('de') ? 'de' : 'en');
+  const stored = name => { try { return localStorage.getItem(name); } catch { return null; /* Private browsing */ } };
+  const has = language => Object.hasOwn(messages, language);
+  // The first language of the browser that is there. "pt-BR" counts before "pt"
+  function detect() {
+    const known = Object.keys(messages);
+    for (const wanted of (navigator.languages ?? [navigator.language]).map(tag => tag.toLowerCase())) {
+      const found = known.find(each => each.toLowerCase() === wanted) ?? known.find(each => each === wanted.split('-')[0]);
+      if (found) return found;
+    }
+    return 'en';
+  }
+  const shared = Object.keys(messages);
+  let hasMore = false;
+  const saved = stored('agentboard.language');
+  let language = has(saved) ? saved : detect();
+  // For a page with more languages than the board. Its choice is kept on its own, so neither
+  // changes the other to a language that is not there. The choice of the board counts as well,
+  // unless the browser asks for a language the board could not offer.
+  function addLanguages(more) {
+    Object.assign(messages, more);
+    hasMore = true;
+    const chosen = stored('agentboard.language.more');
+    if (has(chosen)) language = chosen;
+    else if (!shared.includes(detect())) language = detect();
+  }
   const t = (key, values = {}) => (messages[language][key] || messages.en[key] || key)
     .replace(/\{(\w+)\}/g, (match, name) => String(values[name] ?? match));
   function apply(root = document) {
@@ -1020,16 +1090,18 @@
     root.querySelectorAll('[data-language-select]').forEach(el => { el.value = language; });
   }
   function setLanguage(value) {
-    if (!['en', 'de'].includes(value)) return;
+    if (!has(value)) return;
     language = value;
-    saved = value;
-    try { localStorage.setItem('agentboard.language', value); } catch { /* Still works for this session */ }
+    try {
+      if (hasMore) localStorage.setItem('agentboard.language.more', value);
+      if (shared.includes(value)) localStorage.setItem('agentboard.language', value);
+    } catch { /* Still works for this session */ }
     apply();
     window.dispatchEvent(new Event('app-languagechange'));
   }
   // Built-in English text of a key, to recognize unchanged defaults.
   const english = key => messages.en[key];
-  window.i18n = { t, english, apply, setLanguage, get language() { return language; } };
+  window.i18n = { t, english, apply, setLanguage, addLanguages, get language() { return language; } };
   document.addEventListener('DOMContentLoaded', () => {
     apply();
     document.querySelectorAll('[data-language-select]').forEach(el => el.addEventListener('change', () => setLanguage(el.value)));

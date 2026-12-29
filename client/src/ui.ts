@@ -20,6 +20,7 @@ import { typeDefs } from '../../src/graphql/schema.js';
 import { DEFAULT_COLUMNS, type AgentPublic, type BoardEvent } from '../../src/types.js';
 import { ValidationError } from '../../src/services/errors.js';
 import { ServerError } from './api.js';
+import { reasonOf } from './connection.js';
 import { attachmentRoutes } from './attachment-routes.js';
 import { attachmentTitles } from './attachment-view.js';
 import { OwnerChangedError } from '../../src/e2e/owner-change.js';
@@ -513,10 +514,8 @@ export class LocalUi {
         if (error instanceof TamperError || error instanceof OwnerChangedError) this.report(error);
         const status = error instanceof BoardRuleError ? { not_found: 404, invalid: 400, forbidden: 403, group_claimed: 409, dependencies_open: 409, project_deleted: 409, changed: 409, takeover_running: 409, outdated: 409 }[error.code]
           : error instanceof ServerError ? error.status : error instanceof LockedError ? 423 : error instanceof MessageError ? 409 : error instanceof E2eError || error instanceof ValidationError ? 400 : 502;
-        // What `fetch` throws without any answer
-        const reason = error instanceof TypeError && error.message === 'fetch failed' ? 'The server cannot be reached. Check your connection and try again' : (error as Error).message;
         res.status(status).json({
-          error: error instanceof ConflictError ? error.summary : reason,
+          error: error instanceof ConflictError ? error.summary : reasonOf(error),
           ...(error instanceof ConflictError ? { present: error.present } : {}),
           ...(error instanceof BoardRuleError && error.code === 'outdated' ? { code: 'version_conflict' } : {}),
           ...(error instanceof MessageError ? { messages: error.messages } : {}),
