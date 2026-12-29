@@ -347,7 +347,7 @@
     "event.owner_keys_changed": "Die Schlüssel des Eigentümers wurden gewechselt. Neuer Fingerabdruck: {detail}. Warst du das nicht, bestätige ihn nirgends.",
     "This creates new owner keys. Use only factors that nobody can know: a new password, a new passkey and the new words below. The old sheet and recovery file no longer work afterwards.": "Hier entstehen neue Eigentümerschlüssel. Nutze nur Faktoren, die niemand kennen kann: ein neues Passwort, einen neuen Passkey und die neuen Wörter unten. Das alte Blatt und die alte Wiederherstellungsdatei gelten danach nicht mehr.",
     "4. Admin key": "4. Admin-Key",
-    "Reset it on the server first if somebody else may know it: npm run keys -- reset admin": "Kennt ihn womöglich jemand anderes, setze ihn zuerst auf dem Server zurück: npm run keys -- reset admin",
+    "With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin": "Mit diesem Schlüssel meldest du dich am Server an. Er ist nicht dein Passwort von oben. Er wurde beim ersten Start des Servers im Terminal angezeigt. Hast du ihn nicht mehr oder kennt ihn womöglich jemand anderes, erzeuge zuerst auf dem Server einen neuen: npm run keys -- reset admin",
     "New owner keys": "Neue Eigentümerschlüssel",
     "Change the owner keys": "Eigentümerschlüssel wechseln",
     "Continue with the projects": "Weiter zu den Projekten",

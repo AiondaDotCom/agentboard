@@ -58,11 +58,11 @@
     'Show the words again': ['Afficher de nouveau les mots', 'Mostrar las palabras otra vez', 'Mostrar novamente as palavras', 'Mostrar as palavras novamente'],
     '4. Admin key': ['4. Clé admin', '4. Clave de administrador', '4. Chave de administrador', '4. Chave de administrador'],
     'Admin key': ['Clé admin', 'Clave de administrador', 'Chave de administrador', 'Chave de administrador'],
-    'Reset it on the server first if somebody else may know it: npm run keys -- reset admin': [
-      'Si quelqu’un d’autre la connaît peut-être, réinitialise-la d’abord sur le serveur : npm run keys -- reset admin',
-      'Si es posible que alguien más la conozca, restablécela primero en el servidor: npm run keys -- reset admin',
-      'Se for possível que outra pessoa a conheça, repõe-a primeiro no servidor: npm run keys -- reset admin',
-      'Se for possível que outra pessoa a conheça, redefina-a primeiro no servidor: npm run keys -- reset admin',
+    'With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin': [
+      'Avec cette clé, tu te connectes au serveur. Ce n’est pas ton mot de passe ci-dessus. Elle s’est affichée dans le terminal au premier démarrage du serveur. Si tu ne l’as plus, ou si quelqu’un d’autre la connaît peut-être, crées-en d’abord une nouvelle sur le serveur : npm run keys -- reset admin',
+      'Con esta clave inicias sesión en el servidor. No es tu contraseña de arriba. Se mostró en el terminal cuando el servidor se inició por primera vez. Si ya no la tienes, o es posible que alguien más la conozca, crea primero una nueva en el servidor: npm run keys -- reset admin',
+      'Com esta chave inicias sessão no servidor. Não é a tua palavra-passe de cima. Foi mostrada no terminal quando o servidor arrancou pela primeira vez. Se já não a tens, ou se for possível que outra pessoa a conheça, cria primeiro uma nova no servidor: npm run keys -- reset admin',
+      'Com esta chave você entra no servidor. Não é a sua senha acima. Ela foi mostrada no terminal quando o servidor foi iniciado pela primeira vez. Se você não a tem mais, ou se for possível que outra pessoa a conheça, crie primeiro uma nova no servidor: npm run keys -- reset admin',
     ],
     'Protect keys': ['Protéger les clés', 'Proteger las claves', 'Proteger as chaves', 'Proteger as chaves'],
     'The passwords are different': ['Les mots de passe sont différents', 'Las contraseñas son distintas', 'As palavras-passe são diferentes', 'As senhas são diferentes'],

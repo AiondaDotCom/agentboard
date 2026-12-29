@@ -1,5 +1,5 @@
 /* Additions of the local client for encrypted projects */
-#runtime-status, #audit-panel, .dialog-check:has(#admin-key-everywhere), #logout-btn, .settings-logout,
+#runtime-status, #audit-panel, .dialog-check:has(#admin-key-everywhere), #logout-btn, .settings-logout:not(#change-admin-key),
 label[for="purge-admin-key"], #purge-admin-key { display: none !important; }
 
 .local-badge { color: var(--text-dim); font-size: 12px; white-space: nowrap; }
