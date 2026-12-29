@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './test.js';
 import { ADMIN_KEY } from './admin-key.js';
 
 // ---------------------------------------------------------------------------
@@ -195,21 +195,21 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
 
     // Verify ticket counts per column (chips render in column order, then total)
     const counts = projectRow.locator('.overview-count');
-    // Columns: backlog, blocked, in_progress, rework, in_review, done, total
-    await expect(counts.nth(0)).toHaveText('2'); // backlog
-    await expect(counts.nth(1)).toHaveText('1'); // blocked
-    await expect(counts.nth(2)).toHaveText('1'); // in_progress
-    await expect(counts.nth(3)).toHaveText('0'); // rework
-    await expect(counts.nth(4)).toHaveText('0'); // in_review
-    await expect(counts.nth(5)).toHaveText('1'); // done
-    await expect(counts.nth(6)).toHaveText('5'); // total
+    // Columns: three concept columns, then backlog, blocked, in_progress, rework, in_review, done, total
+    await expect(counts.nth(3)).toHaveText('2'); // backlog
+    await expect(counts.nth(4)).toHaveText('1'); // blocked
+    await expect(counts.nth(5)).toHaveText('1'); // in_progress
+    await expect(counts.nth(6)).toHaveText('0'); // rework
+    await expect(counts.nth(7)).toHaveText('0'); // in_review
+    await expect(counts.nth(8)).toHaveText('1'); // done
+    await expect(counts.nth(9)).toHaveText('5'); // total
   });
 
   // -------------------------------------------------------------------------
   // 3. Board View – Columns & Tickets
   // -------------------------------------------------------------------------
 
-  test('Board: displays tickets in correct columns with 6-column default layout', async ({
+  test('Board: displays tickets in correct columns with the default layout', async ({
     page,
     baseURL,
   }) => {
@@ -224,8 +224,8 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await login(page, adminKey);
     await navigateToProject(page, projectName);
 
-    // 6 default columns exist
-    await expect(page.locator('.column')).toHaveCount(6);
+    // 9 default columns exist
+    await expect(page.locator('.column')).toHaveCount(9);
 
     // Each column has the correct ticket
     await expect(page.locator('[data-column="backlog"] .ticket-title')).toHaveText('BL Task');
@@ -235,7 +235,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('[data-column="done"] .ticket-title')).toHaveText('DN Task');
 
     // Column headers
-    await expect(page.locator('[data-column="backlog"] .column-title')).toHaveText('BACKLOG');
+    await expect(page.locator('[data-column="backlog"] .column-title')).toHaveText('TECHNICAL BACKLOG');
     await expect(page.locator('[data-column="done"] .column-title')).toHaveText('DONE');
 
     // Column counts
@@ -278,12 +278,12 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     const ticket = await apiCreateTicket(url, agent.apiKey, project.id, 'Agent Access Pulse');
 
     await login(page, adminKey);
+    // The pong follows the project-scoped GraphQL subscriptions.
+    const connected = page.waitForEvent('console', msg => msg.text().includes('WS message: pong'));
     await navigateToProject(page, projectName);
+    await connected;
     const card = page.locator(`.ticket-card[data-ticket-id="${ticket.id}"]`);
     await expect(card).toBeVisible();
-
-    // Give the project-scoped GraphQL subscriptions time to be acknowledged.
-    await page.waitForTimeout(150);
     const response = await fetch(`${url}/api/projects/${project.id}/tickets/${ticket.id}`, {
       headers: { 'X-Api-Key': agent.apiKey },
     });
@@ -588,10 +588,14 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('[data-column="backlog"] .ticket-card')).toHaveCount(0);
 
-    // Reopen → ticket moves back to backlog
+    // Reopen → ticket resumes in rework
     await page.click('[data-column="done"] .btn-open');
-    await expect(page.locator('[data-column="backlog"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('[data-column="rework"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
     await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(0);
+
+    // The notification names the target column
+    await page.locator('#notifications-toggle').click();
+    await expect(page.locator('.notification-message').first()).toHaveText('Ticket “Toggle Task” was moved to Rework.');
   });
 
   // -------------------------------------------------------------------------
@@ -1042,19 +1046,19 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await login(page, adminKey);
     await navigateToProject(page, projectName);
 
-    await expect(page.locator('.column')).toHaveCount(6);
+    await expect(page.locator('.column')).toHaveCount(9);
 
     // Open the editor, add a column, save
     await page.click('#edit-columns-btn');
     await expect(page.locator('#columns-modal')).not.toHaveClass(/hidden/);
-    await expect(page.locator('.columns-editor-row')).toHaveCount(6);
+    await expect(page.locator('.columns-editor-row')).toHaveCount(9);
 
     await page.click('text=+ Add column');
     await page.locator('.columns-editor-row').last().locator('.columns-editor-title').fill('QA Check');
     await page.click('.btn-save-columns');
 
     await expect(page.locator('#columns-modal')).toHaveClass(/hidden/);
-    await expect(page.locator('.column')).toHaveCount(7);
+    await expect(page.locator('.column')).toHaveCount(10);
     await expect(page.locator('[data-column="qa_check"] .column-title')).toHaveText('QA CHECK');
   });
 
@@ -1066,8 +1070,8 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await navigateToProject(page, projectName);
 
     await page.click('#edit-columns-btn');
-    // Remove the "In Review" row (5th of 6)
-    await page.locator('.columns-editor-row').nth(4).locator('.btn-remove-column').click();
+    // Remove the "In Review" row (8th of 9)
+    await page.locator('.columns-editor-row').nth(7).locator('.btn-remove-column').click();
     await page.click('.btn-save-columns');
 
     // Error is shown, modal stays open, board unchanged
@@ -1075,7 +1079,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('#columns-error')).toContainText('in_review');
     await expect(page.locator('#columns-modal')).not.toHaveClass(/hidden/);
     await page.click('#columns-modal .modal-close');
-    await expect(page.locator('.column')).toHaveCount(6);
+    await expect(page.locator('.column')).toHaveCount(9);
   });
 
   // -------------------------------------------------------------------------
@@ -1107,7 +1111,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     // ... and shows up in the target project's first column
     await navigateToProject(page, otherName);
     await expect(
-      page.locator('[data-column="backlog"] .ticket-title', { hasText: 'Travelling Ticket' }),
+      page.locator('[data-column="concept_backlog"] .ticket-title', { hasText: 'Travelling Ticket' }),
     ).toHaveCount(1);
   });
 
@@ -1158,7 +1162,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
 
     // Reopen the ticket
     await page.click('[data-column="done"] .btn-open');
-    await expect(page.locator('[data-column="backlog"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.locator('[data-column="rework"] .ticket-card')).toHaveCount(1, { timeout: 5000 });
 
     // Open agents modal
     await page.click('#agent-count');

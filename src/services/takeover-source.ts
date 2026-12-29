@@ -55,6 +55,7 @@ export function readSource(db: AgentboardDB, project: Project, takenOverBy: stri
     const { id, title, description, blockedReason, column, priority, workType, group, assigneeId, agentId, dependsOn, createdAt, updatedAt } = ticket;
     const read: SourceTicket = {
       id, title, description, blockedReason, column, priority, workType, group, assigneeId, agentId, dependsOn, createdAt, updatedAt,
+      revisions: db.getRevisionsByTicket(id).map(({ agentId: by, field, oldValue, newValue, timestamp }) => ({ agentId: by, field, oldValue, newValue, createdAt: timestamp })),
       comments: db.getCommentsByTicket(id).map((comment) => ({ id: comment.id, agentId: comment.agentId, body: comment.body, createdAt: comment.createdAt })),
       drafts: draftsOf(db, id), diagrams: diagramsOf(db, id),
       deletion: 'deletionId' in ticket ? { time: ticket.deletedAt, agentId: ticket.deletedBy, ...db.getEndedDependencies(id, ticket.deletionId) } : null,

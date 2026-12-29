@@ -132,6 +132,16 @@ describe('projects without encryption', () => {
     await expect(call('create_ticket', { project_id: unknown, title: 'Again' })).rejects.toThrow(/nobody has confirmed/);
   });
 
+  it('have instructions for columns, which the list leaves out', async () => {
+    const call = await connect(agent);
+    const columns = [{ id: 'todo', title: 'To do', instruction: 'Take the first one' }, { id: 'done', title: 'Done' }];
+    const { id } = await call('create_project', { name: 'Told', encrypted: false, columns });
+    expect((await call('get_project', { project_id: id })).columns).toEqual(columns);
+    expect(((await call('list_projects')) as { id: string; columns: unknown }[]).find((each) => each.id === id)?.columns).toEqual([{ id: 'todo', title: 'To do' }, { id: 'done', title: 'Done' }]);
+    const ticket = await call('create_ticket', { project_id: id, title: 'One' });
+    expect(await call('get_ticket', { project_id: id, ticket_id: ticket.id })).toMatchObject({ columnInstruction: 'Take the first one', encrypted: false });
+  });
+
   it('can be created by an agent, which may then write there, but others may not', async () => {
     const call = await connect(agent);
     await expect(call('create_project', { name: 'New' })).rejects.toThrow(/Only the owner.*"encrypted": false/);

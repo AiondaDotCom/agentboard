@@ -136,6 +136,14 @@ function removeAbandoned(lock: string, content: string, isLongOverdue: boolean):
   }
 }
 
+/** Where the keys are. With a name, an agent has its own directory next to the one of the owner and of other agents. */
+export function defaultDirectory(agent?: string): string {
+  const directory = process.env['AGENTBOARD_CLIENT_HOME'] ?? path.join(os.homedir(), '.agentboard-client');
+  if (agent === undefined) return directory;
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(agent)) throw new Error('The name after --as may only have small letters, digits and hyphens, at most 40');
+  return `${directory}-${agent}`;
+}
+
 /**
  * Private files of the client. Everything here is readable for this user only.
  * Projects are kept as signed entries, one per line: the copy that shows
@@ -143,7 +151,7 @@ function removeAbandoned(lock: string, content: string, isLongOverdue: boolean):
  */
 export class Store {
   /** `lockAttempts`: how often to ask for the lock of a program that cannot be checked before taking it over. */
-  constructor(readonly directory: string = process.env['AGENTBOARD_CLIENT_HOME'] ?? path.join(os.homedir(), '.agentboard-client'), private readonly lockAttempts = LOCK_ATTEMPTS) {
+  constructor(readonly directory: string = defaultDirectory(), private readonly lockAttempts = LOCK_ATTEMPTS) {
     fs.mkdirSync(path.join(directory, 'projects'), { recursive: true, mode: DIRECTORY_MODE });
     fs.chmodSync(directory, DIRECTORY_MODE);
     for (const each of [directory, path.join(directory, 'projects')]) removeOldDrafts(each);

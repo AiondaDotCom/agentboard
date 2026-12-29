@@ -1,7 +1,7 @@
 import type { Express, Request, RequestHandler } from 'express';
 import type { BoardTicket } from '../../src/e2e/board.js';
 import type { ColumnDef } from '../../src/types.js';
-import { checkColumns, checkFields, checkTicket, withVersion, type Expected } from './expected.js';
+import { checkColumns, checkName, checkFields, checkTicket, withVersion, type Expected } from './expected.js';
 import type { PlainOperations } from './plain-operations.js';
 import type { Project, TicketUpdate } from './project.js';
 import { UncertainError } from './repeated.js';
@@ -38,6 +38,12 @@ export function ticketRoutes(app: Express, base: string, answer: (work: (req: Re
     const project = projectOf(req);
     const id = String(req.params['ticketId']);
     return once(calls(), project, 'delete_ticket', { id, body: req.body as unknown }, (staged) => staged.deleteTicket(id, checkTicket(staged, versionOf(req))));
+  }));
+  app.put(`${base}/name`, answer(async (req) => {
+    const project = projectOf(req);
+    const { name, shown } = req.body as { name?: string; shown?: string };
+    await project.updateProject({ name: (name ?? '').trim() }, checkName(project, shown));
+    return projectView(project);
   }));
   app.put(`${base}/columns`, answer(async (req) => {
     const project = projectOf(req);

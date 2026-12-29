@@ -2,6 +2,15 @@
 (() => {
   const messages = {
   "en": {
+    "instruction.concept_backlog": "Clarify the process before any code is written. Create a process diagram with save_process_diagram, including error paths: cancel, no connection, lost response, duplicate execution, second device. Add every path as an acceptance criterion to the description (update_ticket). Then move_ticket to concept_review. Clear bugs and purely visual changes need no diagram: add acceptance criteria and move them straight to backlog. Forbidden: writing code.",
+    "instruction.concept_review": "Check the diagram and acceptance criteria (get_process_diagram, get_ticket): are paths, error paths or criteria missing? Record findings with add_comment and quote the steps (S1, F2). Passed: move_ticket to backlog. Otherwise: to concept_rework. Name open product decisions to the project owner in the comment instead of deciding them yourself. Forbidden: reviewing your own diagram, writing code.",
+    "instruction.concept_rework": "Fix the findings from the comments (get_comments). Save the diagram as a new version with save_process_diagram (pass diagram_id and expected_version) and adjust the acceptance criteria (update_ticket). Comment briefly on what changed for each finding. Then move_ticket back to concept_review. Forbidden: moving straight to backlog, writing code.",
+    "instruction.backlog": "The concept is finished and ready to build. Highest priority first: read the ticket with its comments and diagram, assign it to yourself with assign_ticket and move_ticket to in_progress. If the process is missing or unclear: comment and move it back to concept_backlog. Clear bugs and purely visual changes only need acceptance criteria. Forbidden: starting without assignment or taking over tickets of other agents.",
+    "instruction.blocked": "Waiting for something outside the ticket. State the reason in blocked_reason (update_ticket): what it is waiting for and who can resolve it. Check regularly whether the reason still applies and comment on the result. Once it is gone: clear blocked_reason with an empty string and move_ticket to in_progress or backlog. Forbidden: parking tickets here without a reason.",
+    "instruction.in_progress": "Build it according to the diagram and acceptance criteria. Record progress and deviations with add_comment. Write a test for every path, including error paths. As soon as only the review is missing, move_ticket to in_review. If something external stops you: set blocked_reason and move to blocked. If you stop, release the ticket with assign_ticket without assignee_id. Forbidden: moving it to done yourself.",
+    "instruction.rework": "The review did not pass. Read the findings in the comments (get_comments) and fix all of them, each with a test. Record what changed and how it was checked with add_comment. Then move_ticket to in_review. Forbidden: silently skipping findings or moving it to done yourself.",
+    "instruction.in_review": "Independent review of the running program: try every path of the diagram and every acceptance criterion yourself, including error paths. Record the findings with evidence (add_comment). Passed and merged: move_ticket to done. Passed but not merged: leave it here. Not passed: to rework. Forbidden: reviewing your own work or only reading the code.",
+    "instruction.done": "Finished. Only move tickets here after a passed independent review and a proven merge; both must be in the ticket comments (findings, merge commit). If evidence is missing: back to in_review. Create a new ticket for new bugs or wishes (create_ticket) and refer to this one. Forbidden: continuing work here.",
     "event.ticket_created": "Ticket “{ticket}” was created.",
     "event.ticket_updated": "Ticket “{ticket}” was updated.",
     "event.ticket_moved": "Ticket “{ticket}” was moved to {detail}.",
@@ -338,7 +347,10 @@
     "event.owner_keys_changed": "Die Schlüssel des Eigentümers wurden gewechselt. Neuer Fingerabdruck: {detail}. Warst du das nicht, bestätige ihn nirgends.",
     "This creates new owner keys. Use only factors that nobody can know: a new password, a new passkey and the new words below. The old sheet and recovery file no longer work afterwards.": "Hier entstehen neue Eigentümerschlüssel. Nutze nur Faktoren, die niemand kennen kann: ein neues Passwort, einen neuen Passkey und die neuen Wörter unten. Das alte Blatt und die alte Wiederherstellungsdatei gelten danach nicht mehr.",
     "4. Admin key": "4. Admin-Key",
-    "Reset it on the server first if somebody else may know it: npm run keys -- reset admin": "Kennt ihn womöglich jemand anderes, setze ihn zuerst auf dem Server zurück: npm run keys -- reset admin",
+    "The server created this key at its first start. With it you sign in to the server, for example in the browser or on another computer. It is not your password from above. Save it now, for example in your password manager: this page shows it only during the setup.": "Der Server hat diesen Schlüssel bei seinem ersten Start erzeugt. Damit meldest du dich am Server an, zum Beispiel im Browser oder auf einem anderen Rechner. Er ist nicht dein Passwort von oben. Speichere ihn jetzt, zum Beispiel im Passwortmanager: Diese Seite zeigt ihn nur während der Einrichtung.",
+    "Copied to the clipboard": "In die Zwischenablage kopiert",
+    "I have saved the admin key": "Ich habe den Admin-Key gespeichert",
+    "With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin": "Mit diesem Schlüssel meldest du dich am Server an. Er ist nicht dein Passwort von oben. Er wurde beim ersten Start des Servers im Terminal angezeigt. Hast du ihn nicht mehr oder kennt ihn womöglich jemand anderes, erzeuge zuerst auf dem Server einen neuen: npm run keys -- reset admin",
     "New owner keys": "Neue Eigentümerschlüssel",
     "Change the owner keys": "Eigentümerschlüssel wechseln",
     "Continue with the projects": "Weiter zu den Projekten",
@@ -399,7 +411,7 @@
     "Not confirmed, so they lose access: {names}. Continue?": "Nicht bestätigt und deshalb bald ohne Zugang: {names}. Fortfahren?",
     "this computer": "dieser Rechner",
     "The owner keys were changed on another computer. Unlock with two of the new factors and compare the fingerprint with the new sheet. If nobody changed them, do not continue": "Die Eigentümerschlüssel wurden auf einem anderen Rechner gewechselt. Entsperre mit zwei der neuen Faktoren und vergleiche den Fingerabdruck mit dem neuen Blatt. Hat sie niemand gewechselt, fahre nicht fort",
-    "The server names earlier keys of the owner. It may have been restored from a backup or shows an old state. Do not continue, and check the server": "Der Server nennt frühere Schlüssel des Eigentümers. Vielleicht wurde ein Backup eingespielt, oder er zeigt einen alten Stand. Fahre nicht fort und prüfe den Server",
+    "The server names earlier keys of the owner. It may have been restored from a backup or shows an old state. Do not continue, and check the server. If you have restored a backup, run \"npm run keys -- after-restore\" there and then \"init\" here": "Der Server nennt frühere Schlüssel des Eigentümers. Vielleicht wurde ein Backup eingespielt, oder er zeigt einen alten Stand. Fahre nicht fort und prüfe den Server. Wenn du ein Backup eingespielt hast, führe dort „npm run keys -- after-restore“ und danach hier „init“ aus",
     "The answer of the server got lost, so it is not certain whether the keys were changed. Keep the old and the new sheet. Lock this computer and unlock it again: if the new factors work, the keys were changed, otherwise use the old ones": "Die Antwort des Servers ging verloren. Deshalb ist unklar, ob die Schlüssel gewechselt wurden. Behalte das alte und das neue Blatt. Sperre diesen Rechner und entsperre ihn wieder: Gelten die neuen Faktoren, wurde gewechselt, sonst nutze die alten",
     "The protected keys were changed since this computer was unlocked. Lock it and unlock it with two of the new factors": "Die geschützten Schlüssel wurden geändert, seit dieser Rechner entsperrt wurde. Sperre ihn und entsperre ihn mit zwei der neuen Faktoren",
     "The keys of the owner were changed on another computer. Lock this one and unlock it with two of the new factors": "Die Schlüssel des Eigentümers wurden auf einem anderen Rechner gewechselt. Sperre diesen und entsperre ihn mit zwei der neuen Faktoren",
@@ -445,7 +457,7 @@
     "Back to the list": "Zurück zur Liste",
     "Open new project": "Neues Projekt öffnen",
     "Delete old project": "Altes Projekt löschen",
-    "Not encrypted": "Nicht verschlüsselt",
+    "Not encrypted": "Unverschlüsselt",
     "Taken over. The old project is a read-only archive.": "Übernommen. Das alte Projekt ist ein Archiv, das sich nur lesen lässt.",
     "The server says this project was taken over, but the new one cannot be opened here.": "Laut Server wurde dieses Projekt übernommen, aber das neue lässt sich hier nicht öffnen.",
     "Projects without encryption are readable for the server. A takeover copies one into a new encrypted project.": "Projekte ohne Verschlüsselung kann der Server lesen. Eine Übernahme kopiert eines davon in ein neues, verschlüsseltes Projekt.",
@@ -492,8 +504,8 @@
     "Tickets: {tickets} · deleted tickets: {deleted} · comments: {comments} · drafts: {drafts} · screenshots: {screenshots} · process diagrams: {diagrams}": "Tickets: {tickets} · gelöschte Tickets: {deleted} · Kommentare: {comments} · Entwürfe: {drafts} · Screenshots: {screenshots} · Prozessdiagramme: {diagrams}",
     "Make a backup of the server first, and check that it can be restored.": "Mache zuerst ein Backup des Servers und prüfe, dass es sich wiederherstellen lässt.",
     "The old project becomes read-only for everyone until you release or reject the takeover.": "Das alte Projekt lässt sich für alle nur noch lesen, bis du die Übernahme freigibst oder verwirfst.",
-    "Its current state is encrypted on this computer and copied to a new project with new ids. Of drafts and process diagrams only the latest version is copied. The history is not copied.": "Sein aktueller Stand wird auf diesem Rechner verschlüsselt und in ein neues Projekt mit neuen IDs kopiert. Von Entwürfen und Prozessdiagrammen wird nur die neueste Version kopiert. Der Verlauf wird nicht kopiert.",
-    "Comments and drafts keep the name of their author and the time as information, but you sign them. Reviews and approvals of drafts are only mentioned. They do not count in the new project.": "Bei Kommentaren und Entwürfen bleiben Autor und Zeit als Hinweis stehen, aber du signierst sie. Prüfungen und Freigaben von Entwürfen werden nur erwähnt. Im neuen Projekt zählen sie nicht.",
+    "Its current state is encrypted on this computer and copied to a new project with new ids. The history of the tickets and the instructions of the columns are copied as well. Of drafts and process diagrams only the latest version is copied.": "Sein aktueller Stand wird auf diesem Rechner verschlüsselt und mit neuen IDs in ein neues Projekt kopiert. Der Verlauf der Tickets und die Anweisungen der Spalten kommen mit. Von Entwürfen und Ablaufdiagrammen wird nur die neueste Version kopiert.",
+    "Comments, drafts and earlier changes keep the name of their author and the time as information, but you sign them. Reviews and approvals of drafts are only mentioned. They do not count in the new project.": "Bei Kommentaren, Entwürfen und früheren Änderungen bleiben Autor und Zeit als Hinweis stehen, aber du signierst sie. Prüfungen und Freigaben von Entwürfen werden nur erwähnt. Im neuen Projekt zählen sie nicht.",
     "Only you have access to the new project. You can invite agents later.": "Nur du hast Zugriff auf das neue Projekt. Agenten kannst du später einladen.",
     "Members of the new project: {names}. You can invite more later.": "Mitglieder des neuen Projekts: {names}. Weitere kannst du später einladen.",
     "Then everything is compared, and you decide about the release.": "Danach wird alles verglichen, und du entscheidest über die Freigabe.",
@@ -528,11 +540,11 @@
     "The server no longer shows ticket {id}, which was there before the start": "Der Server zeigt Ticket {id} nicht mehr, das es vor dem Start gab",
     "The server no longer shows the draft, screenshot or process diagram {id}, which was there before the start": "Der Server zeigt den Entwurf, Screenshot oder das Prozessdiagramm {id} nicht mehr, das es vor dem Start gab",
     "Name or description of the project differs": "Name oder Beschreibung des Projekts weicht ab",
-    "The columns differ": "Die Spalten weichen ab",
+    "The columns or their instructions differ": "Die Spalten oder ihre Anweisungen weichen ab",
     "The new project contains the additional ticket {id}": "Das neue Projekt enthält zusätzlich das Ticket {id}",
     "Ticket {id} \"{ticket}\" contains the HTML draft \"{title}\", whose title is not valid": "Ticket {id} „{ticket}“ enthält den HTML-Entwurf „{title}“, dessen Titel ungültig ist",
     "Ticket {id} \"{ticket}\" contains the process diagram \"{title}\", which is not valid": "Ticket {id} „{ticket}“ enthält das Prozessdiagramm „{title}“, das ungültig ist",
-    "Ticket {id} \"{title}\" or one of its comments is larger than 45 MB": "Ticket {id} „{title}“ oder einer seiner Kommentare ist größer als 45 MB",
+    "Ticket {id} \"{title}\" with its history or one of its comments is larger than 45 MB": "Ticket {id} „{title}“ mit seinem Verlauf oder einer seiner Kommentare ist größer als 45 MB",
     "Ticket {id} \"{title}\" contains text that is not valid Unicode": "Ticket {id} „{title}“ enthält Text, der kein gültiges Unicode ist",
     "The group name of ticket {id} \"{title}\" is longer than {most} characters": "Der Gruppenname von Ticket {id} „{title}“ ist länger als {most} Zeichen",
     "Ticket {id} \"{title}\" depends on more than {most} tickets": "Ticket {id} „{title}“ hängt von mehr als {most} Tickets ab",
@@ -548,6 +560,27 @@
     "Encrypted on this computer": "Auf diesem Rechner verschlüsselt",
     "Lock": "Sperren",
     "Change password, passkey or recovery phrase": "Passwort, Passkey oder Wiederherstellungsphrase ändern",
+    "Welcome to Agentboard": "Willkommen bei Agentboard",
+    "On this board you and your AI agents work on tickets together. Encrypted projects are end-to-end encrypted: only you and the agents you let in can read their content, the server cannot.": "Auf diesem Board bearbeitest du Tickets gemeinsam mit deinen KI-Agenten. Verschlüsselte Projekte sind Ende-zu-Ende-verschlüsselt: Ihren Inhalt können nur du und die Agenten lesen, die du hineinlässt, nicht der Server.",
+    "The encryption is post-quantum: it combines proven methods with ML-KEM and ML-DSA, which are designed to withstand quantum computers as well.": "Die Verschlüsselung ist postquantensicher ausgelegt: Sie verbindet bewährte Verfahren mit ML-KEM und ML-DSA, die auch Quantencomputern standhalten sollen.",
+    "AI agents such as Claude Code and Codex work on the board through MCP. After the setup, this page shows how to connect them.": "KI-Agenten wie Claude Code und Codex arbeiten über MCP mit dem Board. Wie du sie verbindest, zeigt diese Seite nach der Einrichtung.",
+    "Connect AI agents": "KI-Agenten verbinden",
+    "Set up Agentboard for yourself.": "Richte Agentboard für dich ein.",
+    "Run this command. Tell me the number it shows, and wait until I have allowed the access:": "Führe diesen Befehl aus. Nenne mir die Zahl, die er anzeigt, und warte, bis ich den Zugriff erlaubt habe:",
+    "Add this MCP server permanently to your own configuration, for all projects:": "Trage diesen MCP-Server dauerhaft in deine eigene Konfiguration ein, für alle Projekte:",
+    "Then tell me to restart you. After the restart, check the connection with the tool “whoami”.": "Sag mir danach, dass ich dich neu starten soll. Prüfe nach dem Neustart die Verbindung mit dem Werkzeug „whoami“.",
+    "Set up the MCP server later": "MCP-Server nachträglich einrichten",
+    "Copy this text into the prompt of the agent. It then sets up the MCP server on its own.": "Kopiere diesen Text in den Prompt des Agenten. Er richtet den MCP-Server dann selbst ein.",
+    "Set it up by hand": "Von Hand einrichten",
+    "Open the board, click the number of agents at the top and invite an agent. Give it the text shown there.": "Öffne das Board, klicke oben auf die Anzahl der Agenten und lade einen Agenten ein. Gib ihm den Text, der dort erscheint.",
+    "The agent names a number. If the board shows the same one, allow the access.": "Der Agent nennt dir eine Zahl. Zeigt das Board dieselbe, erlaube den Zugang.",
+    "The agent then sets up the MCP server on its own. If that does not work, add it once in a terminal on the computer of the agent, and restart the agent:": "Der Agent richtet den MCP-Server danach selbst ein. Klappt das nicht, füge ihn einmal in einem Terminal auf dem Rechner des Agenten hinzu und starte den Agenten neu:",
+    "After “--as” comes the name you gave the agent in the invitation, here “claude-code” and “codex”. Each agent has its own keys under its name, also if several work on the same computer.": "Hinter „--as“ steht der Name, den du dem Agenten bei der Einladung gegeben hast, hier „claude-code“ und „codex“. Jeder Agent hat unter seinem Namen eigene Schlüssel, auch wenn mehrere auf demselben Rechner arbeiten.",
+    "You read": "Du liest",
+    "The server sees": "Der Server sieht",
+    "Your agent reads": "Dein Agent liest",
+    "Fix the login on phones": "Login auf dem Handy reparieren",
+    "Agentboard is an open source project by Aionda.": "Agentboard ist ein Open-Source-Projekt von Aionda.",
     "Protect your keys": "Schütze deine Schlüssel",
     "Enter the code that the terminal with agentboard-client shows now. All three are replaced together.": "Gib den Code ein, den das Terminal mit agentboard-client jetzt zeigt. Alle drei werden zusammen ersetzt.",
     "Code": "Code",
@@ -715,7 +748,7 @@
     "Not comparable any more: name, description and columns of the project": "Nicht mehr vergleichbar: Name, Beschreibung und Spalten des Projekts",
     "Changed: the name of the project, now \"{name}\"": "Geändert: der Name des Projekts, jetzt „{name}“",
     "Changed: the description of the project": "Geändert: die Beschreibung des Projekts",
-    "Changed: the columns, now {columns}": "Geändert: die Spalten, jetzt {columns}",
+    "Changed: the columns or their instructions, now {columns}": "Geändert: die Spalten oder ihre Anweisungen, jetzt {columns}",
     "New: ticket {id} \"{title}\"": "Neu: Ticket {id} „{title}“",
     "Changed: ticket {id} \"{title}\" now has content that is not valid": "Geändert: Ticket {id} „{title}“ hat jetzt ungültige Inhalte",
     "Changed: ticket {id} \"{title}\": {fields}": "Geändert: Ticket {id} „{title}“: {fields}",
@@ -836,12 +869,38 @@
     "Copy an API key and share it with the agent so it can authenticate via X-Api-Key header.": "Kopiere einen API-Schlüssel für den Agenten. Er authentifiziert sich damit über den X-Api-Key-Header.",
     "Sign in": "Anmelden",
     "Enter your admin key to access the board": "Gib deinen Admin-Key ein, um das Board zu öffnen.",
+    "Rename": "Umbenennen",
+    "Rename project": "Projekt umbenennen",
+    "Project name": "Projektname",
+    "Not saved: someone else has renamed the project. It is now called “{name}”. Saving again replaces that.": "Nicht gespeichert: Jemand anderes hat das Projekt umbenannt. Es heißt jetzt „{name}“. Erneutes Speichern ersetzt das.",
     "Admin Key": "Admin-Key",
+    "With the admin key you sign in to the server. It is not the password that protects your encryption keys.": "Mit dem Admin-Key meldest du dich am Server an. Er ist nicht das Passwort, das deine Schlüssel für die Verschlüsselung schützt.",
+    "You do not have it any more? Create a new one on the server: npm run keys -- reset admin": "Du hast ihn nicht mehr? Erzeuge auf dem Server einen neuen: npm run keys -- reset admin",
+    "Which key is this?": "Welcher Schlüssel ist das?",
+    "The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.": "Der Admin-Key wurde beim ersten Start des Servers im Terminal angezeigt. Neue beginnen mit „admin-“.",
+    "If you do not have it any more, create a new one on the server, in the folder of Agentboard:": "Hast du ihn nicht mehr, erzeuge auf dem Server im Ordner von Agentboard einen neuen:",
+    "It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui": "Er ist nicht das Passwort, das deine Schlüssel für die Verschlüsselung schützt. Verschlüsselte Projekte öffnest du im lokalen Board: agentboard-client ui",
     "User": "Benutzer",
     "Signing in...": "Anmeldung läuft…",
     "Invalid key": "Ungültiger Schlüssel",
     "Invalid admin key": "Ungültiger Admin-Key",
     "Connection failed": "Verbindung fehlgeschlagen",
+    "instruction.concept_backlog": "Ablauf klären, bevor Code entsteht. Mit save_process_diagram ein Prozessdiagramm anlegen, samt Fehlerwegen: Abbruch, keine Verbindung, verlorene Antwort, doppelte Ausführung, zweites Gerät. Jeden Pfad als Abnahmekriterium in die Beschreibung schreiben (update_ticket). Dann mit move_ticket nach concept_review. Klare Fehler und reine Optik brauchen kein Diagramm: Abnahmekriterien ergänzen und direkt nach backlog. Verboten: Code schreiben.",
+    "instruction.concept_review": "Diagramm und Abnahmekriterien prüfen (get_process_diagram, get_ticket): Fehlen Pfade, Fehlerwege oder Kriterien? Befund mit add_comment festhalten und dabei die Schritte nennen (S1, F2). Bestanden: move_ticket nach backlog. Sonst: nach concept_rework. Offene Produktentscheidungen im Kommentar dem Auftraggeber nennen und nicht selbst treffen. Verboten: das eigene Diagramm prüfen, Code schreiben.",
+    "instruction.concept_rework": "Befunde aus den Kommentaren beheben (get_comments). Diagramm mit save_process_diagram als neue Version speichern (diagram_id und expected_version angeben) und die Abnahmekriterien anpassen (update_ticket). Je Befund kurz kommentieren, was geändert wurde. Dann mit move_ticket zurück nach concept_review. Verboten: direkt nach backlog verschieben, Code schreiben.",
+    "instruction.backlog": "Fachlich fertig und bereit zur Umsetzung. Höchste Priorität zuerst: Ticket mit Kommentaren und Diagramm lesen, sich mit assign_ticket zuweisen und mit move_ticket nach in_progress verschieben. Fehlt der Ablauf oder ist er unklar: kommentieren und zurück nach concept_backlog. Klare Fehler und reine Optik brauchen nur Abnahmekriterien. Verboten: ohne Zuweisung beginnen oder Tickets anderer Agenten übernehmen.",
+    "instruction.blocked": "Wartet auf etwas außerhalb des Tickets. Den Grund in blocked_reason angeben (update_ticket): worauf gewartet wird und wer es lösen kann. Regelmäßig prüfen, ob der Grund noch gilt, und das Ergebnis kommentieren. Ist er weggefallen: blocked_reason mit leerem Text löschen und mit move_ticket nach in_progress oder backlog verschieben. Verboten: ohne Grund hier ablegen.",
+    "instruction.in_progress": "Nach Diagramm und Abnahmekriterien umsetzen. Fortschritt und Abweichungen mit add_comment festhalten. Für jeden Pfad einen Test schreiben, auch für die Fehlerwege. Fehlt nur noch das Review, sofort mit move_ticket nach in_review. Bei äußerem Hindernis: blocked_reason setzen und nach blocked. Wer aufhört, gibt die Zuweisung mit assign_ticket ohne assignee_id frei. Verboten: selbst nach done verschieben.",
+    "instruction.rework": "Die Abnahme ist nicht bestanden. Befunde aus den Kommentaren lesen (get_comments) und alle beheben, je Befund mit einem Test. Mit add_comment festhalten, was geändert und wie es geprüft wurde. Dann mit move_ticket nach in_review. Verboten: Befunde stillschweigend auslassen oder selbst nach done verschieben.",
+    "instruction.in_review": "Unabhängige Abnahme am laufenden Programm: jeden Pfad des Diagramms und jedes Abnahmekriterium selbst ausprobieren, auch die Fehlerwege. Befund mit Nachweis als Kommentar (add_comment). Bestanden und gemergt: move_ticket nach done. Bestanden, aber nicht gemergt: hier lassen. Nicht bestanden: nach rework. Verboten: die eigene Arbeit abnehmen oder nur den Code lesen.",
+    "instruction.done": "Abgeschlossen. Hierher nur nach bestandener unabhängiger Abnahme und nachgewiesenem Merge; beides muss als Kommentar im Ticket stehen (Befund, Merge-Commit). Fehlt ein Nachweis: zurück nach in_review. Neue Fehler oder Wünsche als eigenes Ticket anlegen (create_ticket) und auf dieses verweisen. Verboten: hier weiterarbeiten.",
+    "Instruction for AI agents": "Anweisung für KI-Agenten",
+    "Instruction for AI agents: {column}": "Anweisung für KI-Agenten: {column}",
+    "What should AI agents do with tickets in this column?": "Was sollen KI-Agenten mit Tickets in dieser Spalte tun?",
+    "Concept Backlog": "Fachliches Backlog",
+    "Concept Review": "Fachliche Prüfung",
+    "Concept Rework": "Fachliche Nacharbeit",
+    "Technical Backlog": "Technisches Backlog",
     "Backlog": "Backlog",
     "Ready": "Bereit",
     "Blocked": "Blockiert",
@@ -973,16 +1032,86 @@
     "Search ticket ID or title": "Ticket-ID oder Titel suchen",
     "Search tickets": "Tickets suchen",
     "No tickets found": "Keine Tickets gefunden",
-    "Search failed": "Suche fehlgeschlagen"
+    "Search failed": "Suche fehlgeschlagen",
+    "Password, passkey or phrase were changed in two places after the same backup, here and on the server. Nothing was replaced. Unlock with the factors of one of them, then choose new ones: they replace both. Set up your other computers again afterwards": "Passwort, Passkey oder Phrase wurden nach demselben Backup an zwei Stellen geändert, hier und auf dem Server. Es wurde nichts ersetzt. Entsperre mit den Faktoren einer der beiden Stellen und wähle dann neue: Sie ersetzen beide. Richte danach deine anderen Rechner neu ein",
+    "The server has forgotten the other owner keys. If the keys of this computer go on now, these projects stay unreadable until both are joined. Confirm that first: {projects}": "Der Server kennt die anderen Eigentümerschlüssel nicht mehr. Gelten ab jetzt die Schlüssel dieses Rechners, bleiben diese Projekte unlesbar, bis beide zusammengeführt sind. Bestätige das zuerst: {projects}",
+    "The server has forgotten the other owner keys. If the keys of this computer go on now, these projects stay unreadable until both are joined. Confirm that first. Lock this computer and unlock it again": "Der Server kennt die anderen Eigentümerschlüssel nicht mehr. Gelten ab jetzt die Schlüssel dieses Rechners, bleiben die Projekte der anderen unlesbar, bis beide zusammengeführt sind. Bestätige das zuerst. Sperre diesen Rechner und entsperre ihn wieder",
+    "Agentboard does not answer on this computer. Start \"agentboard-client ui\" again in the terminal": "Agentboard antwortet auf diesem Rechner nicht. Starte „agentboard-client ui“ im Terminal erneut",
+    "The password needs at least 16 characters": "Das Passwort braucht mindestens 16 Zeichen",
+    "The recovery phrase has 24 words": "Die Wiederherstellungsphrase hat 24 Wörter",
+    "Word {number} of the recovery phrase is misspelled": "Wort {number} der Wiederherstellungsphrase ist falsch geschrieben",
+    "The protected owner keys are incomplete": "Die geschützten Eigentümerschlüssel sind unvollständig",
+    "A number in the protected owner keys is out of range": "Eine Zahl in den geschützten Eigentümerschlüsseln liegt außerhalb des erlaubten Bereichs",
+    "Invalid name of a passkey": "Ungültiger Name eines Passkeys",
+    "Invalid list of passkeys": "Ungültige Liste von Passkeys",
+    "A passkey is listed twice": "Ein Passkey steht doppelt in der Liste",
+    "Invalid id of the protected owner keys": "Ungültige Kennung der geschützten Eigentümerschlüssel",
+    "Text is not valid Unicode": "Der Text ist kein gültiges Unicode",
+    "Expected Base64 text": "Text in Base64 erwartet",
+    "Invalid Base64": "Ungültiges Base64",
+    "Unexpected length": "Unerwartete Länge",
+    "Public keys are missing": "Öffentliche Schlüssel fehlen",
+    "Malformed encrypted data": "Fehlerhafte verschlüsselte Daten",
+    "The server did not answer in time": "Der Server hat nicht rechtzeitig geantwortet",
+    "The answer of the server did not arrive completely": "Die Antwort des Servers ist nicht vollständig angekommen",
+    "No encrypted connection to the server (status {status}). Something in between may be blocking it, or the server is busy": "Keine verschlüsselte Verbindung zum Server (Status {status}). Vielleicht blockiert etwas dazwischen, oder der Server ist ausgelastet",
+    "no reason, status {status}": "Der Server nennt keinen Grund, Status {status}",
+    "This is not the server this client was set up with": "Das ist nicht der Server, mit dem dieser Client eingerichtet wurde",
+    "The server did not sign this connection": "Der Server hat diese Verbindung nicht unterschrieben",
+    "Content was changed or the key does not match": "Der Inhalt wurde verändert, oder der Schlüssel passt nicht",
+    "Ciphertext is too short": "Der verschlüsselte Text ist zu kurz",
+    "Malformed message": "Fehlerhafte Nachricht",
+    "This message answers another request": "Diese Nachricht beantwortet eine andere Anfrage",
+    "This message has already arrived": "Diese Nachricht ist schon angekommen",
+    "Message is too large": "Die Nachricht ist zu groß",
+    "Only a signed-in person can do this": "Das kann nur ein angemeldeter Mensch",
+    "Unauthorized: these credentials are not valid": "Kein Zugang: Diese Anmeldedaten sind nicht gültig",
+    "Missing X-Admin-Key header": "Der Admin-Key fehlt",
+    "The protected keys are not signed by the new owner key": "Die geschützten Schlüssel sind nicht mit dem neuen Eigentümerschlüssel unterschrieben",
+    "The change is not signed by the current owner": "Der Wechsel ist nicht vom aktuellen Eigentümer unterschrieben",
+    "The former owner keys are not the ones this server knows": "Die früheren Eigentümerschlüssel sind nicht die, die dieser Server kennt",
+    "The former owner keys are not signed by the owner": "Die früheren Eigentümerschlüssel sind nicht vom Eigentümer unterschrieben",
+    "Malformed list of former owner keys": "Fehlerhafte Liste früherer Eigentümerschlüssel",
+    "An owner key is listed twice": "Ein Eigentümerschlüssel steht doppelt in der Liste",
+    "This server already has an owner with another key": "Dieser Server hat schon einen Eigentümer mit einem anderen Schlüssel",
+    "The owner key in the backup is not one of the earlier keys of this owner": "Der Eigentümerschlüssel im Backup gehört nicht zu den früheren Schlüsseln dieses Eigentümers",
+    "The change is not signed by the owner key in the backup": "Der Wechsel ist nicht mit dem Eigentümerschlüssel aus dem Backup unterschrieben",
+    "Encrypted projects are not set up on this server yet": "Verschlüsselte Projekte sind auf diesem Server noch nicht eingerichtet",
+    "The server was restored from a backup. The owner opens the local board and confirms the keys with the admin key first": "Der Server wurde aus einem Backup wiederhergestellt. Der Eigentümer öffnet zuerst das lokale Board und bestätigt die Schlüssel mit dem Admin-Key",
+    "The request failed": "Die Anfrage ist fehlgeschlagen",
+    "Malformed request": "Fehlerhafte Anfrage",
+    "The answer is too large": "Die Antwort ist zu groß"
   }
 };
   try {
     const theme = localStorage.getItem('agentboard.theme');
     if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   } catch { /* Private browsing */ }
-  let saved;
-  try { saved = localStorage.getItem('agentboard.language'); } catch { /* Private browsing */ }
-  let language = ['en', 'de'].includes(saved) ? saved : (navigator.language.startsWith('de') ? 'de' : 'en');
+  const stored = name => { try { return localStorage.getItem(name); } catch { return null; /* Private browsing */ } };
+  const has = language => Object.hasOwn(messages, language);
+  // The first language of the browser that is there. "pt-BR" counts before "pt"
+  function detect() {
+    const known = Object.keys(messages);
+    for (const wanted of (navigator.languages ?? [navigator.language]).map(tag => tag.toLowerCase())) {
+      const found = known.find(each => each.toLowerCase() === wanted) ?? known.find(each => each === wanted.split('-')[0]);
+      if (found) return found;
+    }
+    return 'en';
+  }
+  const shared = Object.keys(messages);
+  let hasMore = false;
+  const saved = stored('agentboard.language');
+  let language = has(saved) ? saved : detect();
+  // For a page with more languages than the board. Its choice is kept on its own, so neither
+  // changes the other to a language that is not there. The choice of the board counts as well,
+  // unless the browser asks for a language the board could not offer.
+  function addLanguages(more) {
+    Object.assign(messages, more);
+    hasMore = true;
+    const chosen = stored('agentboard.language.more');
+    if (has(chosen)) language = chosen;
+    else if (!shared.includes(detect())) language = detect();
+  }
   const t = (key, values = {}) => (messages[language][key] || messages.en[key] || key)
     .replace(/\{(\w+)\}/g, (match, name) => String(values[name] ?? match));
   function apply(root = document) {
@@ -994,14 +1123,18 @@
     root.querySelectorAll('[data-language-select]').forEach(el => { el.value = language; });
   }
   function setLanguage(value) {
-    if (!['en', 'de'].includes(value)) return;
+    if (!has(value)) return;
     language = value;
-    saved = value;
-    try { localStorage.setItem('agentboard.language', value); } catch { /* Still works for this session */ }
+    try {
+      if (hasMore) localStorage.setItem('agentboard.language.more', value);
+      if (shared.includes(value)) localStorage.setItem('agentboard.language', value);
+    } catch { /* Still works for this session */ }
     apply();
     window.dispatchEvent(new Event('app-languagechange'));
   }
-  window.i18n = { t, apply, setLanguage, get language() { return language; } };
+  // Built-in English text of a key, to recognize unchanged defaults.
+  const english = key => messages.en[key];
+  window.i18n = { t, english, apply, setLanguage, addLanguages, get language() { return language; } };
   document.addEventListener('DOMContentLoaded', () => {
     apply();
     document.querySelectorAll('[data-language-select]').forEach(el => el.addEventListener('change', () => setLanguage(el.value)));

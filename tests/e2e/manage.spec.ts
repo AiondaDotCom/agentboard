@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from './test.js';
 import { ADMIN_KEY } from './admin-key.js';
 
 const admin = { 'X-Admin-Key': ADMIN_KEY };
@@ -124,6 +124,66 @@ test('the admin key dialog explains why a key from the environment cannot be cha
   await expect(page.locator('#admin-key-error')).toContainText('ADMIN_API_KEY');
   await page.keyboard.press('Escape');
   await expect(page.locator('#admin-key-new')).toHaveText('');
+});
+
+test('the arrow of a dropdown keeps its distance to the edge, also under the mouse', async ({ page }, info) => {
+  const check = async (selector: string): Promise<void> => {
+    const field = page.locator(selector);
+    for (const act of [(): Promise<void> => page.mouse.move(0, 0), (): Promise<void> => field.hover(), (): Promise<void> => field.focus()]) {
+      await act();
+      await expect(field).toHaveCSS('background-image', /svg/);
+      await expect(field).toHaveCSS('background-position', /calc\(100% - 14px\) 50%|right 14px/);
+      await expect(field).toHaveCSS('padding-right', '36px');
+    }
+  };
+  await page.goto('/login.html');
+  await check('#login-language');
+  await login(page);
+  await page.locator('#settings-toggle').click();
+  await check('#ui-language');
+  await check('#ui-theme');
+  await page.locator('#ui-language').hover();
+  await page.locator('#settings-dialog').screenshot({ path: info.outputPath('settings.png') });
+});
+
+test('a project says in the chosen language that it is not encrypted, and can be renamed', async ({ page, request }, info) => {
+  await showOverview(request);
+  await page.addInitScript(() => { localStorage.setItem('agentboard.language', 'de'); });
+  const name = `Tag ${uid()}`;
+  const { id } = await (await request.post('/api/projects', { headers: admin, data: { name, description: 'About' } })).json() as { id: string };
+  await login(page);
+  const row = page.locator(`#overview-tbody tr[data-project-id="${id}"]`);
+  await expect(row.locator('.overview-project-name')).toHaveText(`${name} Unverschlüsselt`);
+  await page.screenshot({ path: info.outputPath('overview.png') });
+  await row.click();
+  await expect(page.locator('.board-project-title')).toHaveText(name);
+  await expect(page.locator('.board-project-heading .encryption-tag')).toHaveText('Unverschlüsselt');
+  await page.locator('.board-project-rename').click();
+  await expect(page.locator('#rename-name')).toHaveValue(name);
+  await page.locator('#rename-name').fill(`${name} <b>neu</b>`);
+  await page.screenshot({ path: info.outputPath('rename.png') });
+  await page.locator('#rename-form [type=submit]').click();
+  await expect(page.locator('#rename-dialog')).toBeHidden();
+  await expect(page.locator('.board-project-title')).toHaveText(`${name} <b>neu</b>`);
+  await expect(page.locator('#current-project-name')).toContainText('<b>neu</b>');
+  await page.screenshot({ path: info.outputPath('board.png') });
+  expect(await (await request.get(`/api/projects/${id}`, { headers: admin })).json()).toMatchObject({ name: `${name} <b>neu</b>` });
+});
+
+test('the login page says which key it wants and what to do without it', async ({ page }, info) => {
+  await page.goto('/login.html');
+  for (const [language, words] of [['en', 'not the password that protects'], ['de', 'nicht das Passwort']] as const) {
+    await page.locator('#login-language').selectOption(language);
+    await page.locator('.key-help').evaluate((details) => { (details as HTMLDetailsElement).open = true; });
+    await expect(page.locator('.key-help')).toContainText('npm run keys -- reset admin');
+    await expect(page.locator('.key-help')).toContainText(words);
+    for (const [width, colorScheme] of [[390, 'light'], [1280, 'dark']] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 800 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.screenshot({ path: info.outputPath(`login-${language}-${String(width)}.png`) });
+    }
+  }
 });
 
 for (const [colorScheme, width] of [['light', 390], ['dark', 390], ['light', 1280], ['dark', 1280]] as const) {

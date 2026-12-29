@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './test.js';
 import { ADMIN_KEY } from './admin-key.js';
 
 // Simplified BPMN at a ticket: section appears, steps and flows carry copyable sub-IDs (#be30299e)

@@ -11,6 +11,32 @@
   /** New owner keys instead of new factors for the same ones. */
   const isChange = isJoin || location.pathname === '/new-keys';
 
+  // ---- Texts that are set later ----
+
+  const composed = new Map();
+  /** So that it follows the language as well. */
+  function write(element, compose) {
+    composed.set(element, compose);
+    element.textContent = compose();
+  }
+  window.addEventListener('app-languagechange', () => { for (const [element, compose] of composed) element.textContent = compose(); });
+
+  /** Messages of the local client that contain a value. */
+  const WITH_VALUES = [
+    'Word {number} of the recovery phrase is misspelled',
+    'No encrypted connection to the server (status {status}). Something in between may be blocking it, or the server is busy',
+    'no reason, status {status}',
+    'The server has forgotten the other owner keys. If the keys of this computer go on now, these projects stay unreadable until both are joined. Confirm that first: {projects}',
+  ].map((key) => ({ key, pattern: new RegExp(`^${key.replace(/[.()]/g, '\\$&').replace(/\{(\w+)\}/, '(?<$1>.+)')}$`, 's') }));
+
+  function translate(message) {
+    for (const { key, pattern } of WITH_VALUES) {
+      const found = pattern.exec(message);
+      if (found) return t(key, found.groups);
+    }
+    return t(message);
+  }
+
   // ---- Helpers ----
 
   const toBase64 = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
@@ -18,7 +44,8 @@
   const random = (length) => crypto.getRandomValues(new Uint8Array(length));
 
   async function send(method, route, body, base = '/api/local/door') {
-    const response = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const response = await fetch(`${base}${route}`, { method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      .catch(() => { throw new Error('Agentboard does not answer on this computer. Start "agentboard-client ui" again in the terminal'); });
     const answer = await response.json();
     if (!response.ok) throw new Error(answer.error);
     return answer;
@@ -27,13 +54,13 @@
   const show = (id) => { for (const section of document.querySelectorAll('section')) section.hidden = section.id !== id; };
 
   async function run(button, work) {
-    $('error').textContent = '';
+    write($('error'), () => '');
     if (button) button.disabled = true;
     try {
       await work();
     } catch (error) {
       // The person closed the window of the browser, or it took too long
-      $('error').textContent = t(error.name === 'NotAllowedError' ? 'The passkey was not confirmed' : error.message);
+      write($('error'), () => translate(error.name === 'NotAllowedError' ? 'The passkey was not confirmed' : error.message));
     } finally {
       if (button) button.disabled = false;
     }
@@ -80,6 +107,22 @@
 
   // ---- Setup, or new factors for the same keys ----
 
+  /** Once, the ticket turns into what the server gets to see. */
+  function encryptView() {
+    const target = $('view-cipher');
+    const cipher = target.textContent;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const readable = t('Fix the login on phones').padEnd(cipher.length);
+    const started = performance.now() + 500;
+    const step = (now) => {
+      const count = Math.max(0, Math.min(cipher.length, Math.floor((now - started) / 45)));
+      target.textContent = cipher.slice(0, count) + readable.slice(count);
+      if (count < cipher.length) requestAnimationFrame(step);
+      else target.textContent = cipher;
+    };
+    requestAnimationFrame(step);
+  }
+
   function showSetup() {
     const { phrase, sheet } = state.offer;
     $('words').replaceChildren(...phrase.split(' ').map((word) => Object.assign(document.createElement('li'), { textContent: word })));
@@ -87,8 +130,23 @@
     $('sheet-server-fingerprint').textContent = sheet.serverFingerprint;
     $('sheet-owner-fingerprint').textContent = sheet.ownerFingerprint;
     $('sheet-date').textContent = sheet.date;
+    const isFirst = state.mode === 'setup';
+    $('intro').hidden = $('connect').hidden = !isFirst;
+    document.querySelector('.door').classList.toggle('is-first', isFirst);
+    if (isFirst) encryptView();
+    if (isFirst) {
+      $('connect-claude').textContent = `claude mcp add -s user agentboard-encrypted -- ${state.start} mcp --as claude-code`;
+      $('connect-codex').textContent = `codex mcp add agentboard-encrypted -- ${state.start} mcp --as codex`;
+      const [command, ...args] = `${state.start} mcp --as claude-code`.split(' ');
+      $('connect-json').textContent = JSON.stringify({ mcpServers: { 'agentboard-encrypted': { command, args } } }, null, 2);
+    }
+    const firstKey = isChange ? undefined : state.firstAdminKey;
+    $('first-key-field').hidden = firstKey === undefined;
+    $('first-key-saved').required = firstKey !== undefined;
+    $('first-key').textContent = firstKey ?? '';
     $('known-passkeys').replaceChildren(...(isChange ? [] : state.passkeys).map((passkey) => {
-      const button = Object.assign(document.createElement('button'), { type: 'button', className: 'plain', textContent: t('Keep "{name}"', { name: passkey.name }) });
+      const button = Object.assign(document.createElement('button'), { type: 'button', className: 'plain' });
+      write(button, () => t('Keep "{name}"', { name: passkey.name }));
       button.addEventListener('click', () => { void run(button, async () => { addPasskey(await askPasskey([passkey])); }); });
       return button;
     }));
@@ -102,6 +160,12 @@
     $('new-password').value = $('repeat-password').value = state.offer.password;
   });
   onClick('create-passkey', createPasskey);
+  for (const [button, source] of [['copy-first-key', 'first-key'], ['copy-claude', 'connect-claude'], ['copy-codex', 'connect-codex'], ['copy-json', 'connect-json']]) {
+    onClick(button, async () => {
+      await navigator.clipboard.writeText($(source).textContent);
+      write($(button), () => t('Copied to the clipboard'));
+    });
+  }
   onClick('print', () => { window.print(); });
   onClick('saved', () => { showWords(false); $('new-phrase').focus(); });
   onClick('show-again', () => { showWords(true); });
@@ -116,7 +180,10 @@
       else await send('POST', '/protect', factors);
       event.target.reset();
       $('words').replaceChildren();
+      $('first-key').textContent = '';
       show('done');
+      // The button was at the end of a long form
+      window.scrollTo(0, 0);
     });
   });
   $('change-form').addEventListener('submit', (event) => {
@@ -149,7 +216,7 @@
     const isEasy = state.hasShare && state.passkeys.length > 0;
     $('passkey-only').hidden = !isEasy;
     $('other-ways').open = !isEasy;
-    $('needed').textContent = t(state.hasShare ? 'Passkey or recovery phrase, or password together with one of them.' : 'Two of these three are needed: password, passkey, recovery phrase.');
+    write($('needed'), () => t(state.hasShare ? 'Passkey or recovery phrase, or password together with one of them.' : 'Two of these three are needed: password, passkey, recovery phrase.'));
     show('locked');
   }
 
@@ -157,7 +224,11 @@
     const { compare, without } = await send('POST', '/unlock', factors);
     if (!compare) { location.reload(); return; }
     $('without').hidden = without === undefined;
-    $('without-projects').replaceChildren(...(without ?? []).map(({ id, name }) => Object.assign(document.createElement('li'), { textContent: `${t(name)} · ${id}` })));
+    $('without-projects').replaceChildren(...(without ?? []).map(({ id, name }) => {
+      const item = document.createElement('li');
+      write(item, () => `${t(name)} · ${id}`);
+      return item;
+    }));
     $('fingerprint').textContent = compare;
     show('compare');
   }
@@ -192,10 +263,9 @@
   onClick('different', async () => { await send('POST', '/lock'); location.reload(); });
 
   function showWarning() {
-    $('warning').hidden = !state?.warning;
-    $('warning').textContent = state?.warning ? t(state.warning) : '';
+    $('warning').hidden = !state.warning;
+    write($('warning'), () => (state.warning ? translate(state.warning) : ''));
   }
-  window.addEventListener('app-languagechange', showWarning);
 
   // ---- Start ----
 

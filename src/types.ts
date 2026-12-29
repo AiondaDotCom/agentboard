@@ -41,14 +41,73 @@ export interface ColumnDef {
   id: string;
   /** Display name shown in the UI (e.g. 'In Progress'). */
   title: string;
+  /** What an AI agent should do with tickets in this column. Absent when unset. */
+  instruction?: string;
 }
+
+/** Upper bound for a column instruction. */
+export const MAX_COLUMN_INSTRUCTION = 2000;
 
 /**
  * Default column set for new projects.
- * Convention: the FIRST column is where new tickets land and where reopened
- * tickets go; the LAST column counts as "finished" (releases group claims).
+ * Convention: the FIRST column is where new tickets land; the LAST column counts as "finished" (releases group claims).
+ * Titles and instructions are English; the UI translates them while unchanged
+ * (public/i18n.js, keys "instruction.<column id>").
  */
 export const DEFAULT_COLUMNS: ColumnDef[] = [
+  {
+    id: 'concept_backlog',
+    title: 'Concept Backlog',
+    instruction: 'Clarify the process before any code is written. Create a process diagram with save_process_diagram, including error paths: cancel, no connection, lost response, duplicate execution, second device. Add every path as an acceptance criterion to the description (update_ticket). Then move_ticket to concept_review. Clear bugs and purely visual changes need no diagram: add acceptance criteria and move them straight to backlog. Forbidden: writing code.',
+  },
+  {
+    id: 'concept_review',
+    title: 'Concept Review',
+    instruction: 'Check the diagram and acceptance criteria (get_process_diagram, get_ticket): are paths, error paths or criteria missing? Record findings with add_comment and quote the steps (S1, F2). Passed: move_ticket to backlog. Otherwise: to concept_rework. Name open product decisions to the project owner in the comment instead of deciding them yourself. Forbidden: reviewing your own diagram, writing code.',
+  },
+  {
+    id: 'concept_rework',
+    title: 'Concept Rework',
+    instruction: 'Fix the findings from the comments (get_comments). Save the diagram as a new version with save_process_diagram (pass diagram_id and expected_version) and adjust the acceptance criteria (update_ticket). Comment briefly on what changed for each finding. Then move_ticket back to concept_review. Forbidden: moving straight to backlog, writing code.',
+  },
+  {
+    id: 'backlog',
+    title: 'Technical Backlog',
+    instruction: 'The concept is finished and ready to build. Highest priority first: read the ticket with its comments and diagram, assign it to yourself with assign_ticket and move_ticket to in_progress. If the process is missing or unclear: comment and move it back to concept_backlog. Clear bugs and purely visual changes only need acceptance criteria. Forbidden: starting without assignment or taking over tickets of other agents.',
+  },
+  {
+    id: 'blocked',
+    title: 'Blocked',
+    instruction: 'Waiting for something outside the ticket. State the reason in blocked_reason (update_ticket): what it is waiting for and who can resolve it. Check regularly whether the reason still applies and comment on the result. Once it is gone: clear blocked_reason with an empty string and move_ticket to in_progress or backlog. Forbidden: parking tickets here without a reason.',
+  },
+  {
+    id: 'in_progress',
+    title: 'In Progress',
+    instruction: 'Build it according to the diagram and acceptance criteria. Record progress and deviations with add_comment. Write a test for every path, including error paths. As soon as only the review is missing, move_ticket to in_review. If something external stops you: set blocked_reason and move to blocked. If you stop, release the ticket with assign_ticket without assignee_id. Forbidden: moving it to done yourself.',
+  },
+  {
+    id: 'rework',
+    title: 'Rework',
+    instruction: 'The review did not pass. Read the findings in the comments (get_comments) and fix all of them, each with a test. Record what changed and how it was checked with add_comment. Then move_ticket to in_review. Forbidden: silently skipping findings or moving it to done yourself.',
+  },
+  {
+    id: 'in_review',
+    title: 'In Review',
+    instruction: 'Independent review of the running program: try every path of the diagram and every acceptance criterion yourself, including error paths. Record the findings with evidence (add_comment). Passed and merged: move_ticket to done. Passed but not merged: leave it here. Not passed: to rework. Forbidden: reviewing your own work or only reading the code.',
+  },
+  {
+    id: 'done',
+    title: 'Done',
+    instruction: 'Finished. Only move tickets here after a passed independent review and a proven merge; both must be in the ticket comments (findings, merge commit). If evidence is missing: back to in_review. Create a new ticket for new bugs or wishes (create_ticket) and refer to this one. Forbidden: continuing work here.',
+  },
+];
+
+/**
+ * Assumed for a project whose stored columns are missing or unreadable. This is
+ * the default set from before the concept phase: such a project is an existing
+ * one, and a new default must not reshape its board.
+ */
+export const FALLBACK_COLUMNS: ColumnDef[] = [
   { id: 'backlog', title: 'Backlog' },
   { id: 'blocked', title: 'Blocked' },
   { id: 'in_progress', title: 'In Progress' },
@@ -221,6 +280,8 @@ export interface Project {
   /** Ordered board columns. First = inbox for new tickets, last = finished. */
   columns: ColumnDef[];
   createdAt: string;
+  /** Follows from how the project is stored, so it is never typed and never part of the name. */
+  encrypted?: boolean;
   /** Set while an encrypted project takes this one over, and afterwards. Then nothing here can be changed. */
   takenOver?: { readonly projectId: string; readonly status: 'running' | 'released'; readonly sourceDeleted?: true;
     /** After a restore, several projects were released for this one, and the owner has not chosen yet. */
@@ -252,6 +313,15 @@ export interface Ticket {
   commentCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Marks a response that tells the agent what to do in a column: a ticket just
+ * read or moved, or a list filtered by one column. Absent when the column has
+ * no instruction.
+ */
+export interface WithColumnInstruction {
+  columnInstruction?: string;
 }
 
 /** Who hid an object and when. Permanent deletion must name this deletionId. */

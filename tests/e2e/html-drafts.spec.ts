@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './test.js';
 import { ADMIN_KEY } from './admin-key.js';
 
 test('HTML draft preview, isolation, versions and human approval', async ({

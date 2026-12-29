@@ -65,6 +65,22 @@ it('manages projects as far as the role allows', async () => {
   const [call, asOwner] = [await connect(agent), await connect(owner)];
   await expect(call('create_project', { name: 'x' })).rejects.toThrow(/Only the owner/);
   expect(await asOwner('create_project', { name: 'New', columns: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] })).toMatchObject({ name: 'New', columns: [{ id: 'a' }, { id: 'b' }] });
+  // Only with content for the server that it cannot read
+  const told = [{ id: 'a', title: 'A', instruction: ' Test it ' }, { id: 'b', title: 'B' }];
+  const { id: toldId } = await asOwner('create_project', { name: 'Told', columns: told });
+  const show = async (): Promise<unknown> => (await asOwner('get_project', { project_id: toldId })).columns;
+  expect(await show()).toEqual([{ id: 'a', title: 'A', instruction: 'Test it' }, { id: 'b', title: 'B' }]);
+  expect(JSON.stringify((await owner.open(toldId)).entries)).not.toContain('Test it');
+  expect((await asOwner('list_projects')).find(({ id }: { id: string }) => id === toldId).columns).toEqual([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }]);
+  // Left out, it stays. Empty, it goes. A column that comes back starts without one
+  const columns = (...list: object[]): Promise<any> => asOwner('update_project', { project_id: toldId, columns: list }); // eslint-disable-line @typescript-eslint/no-explicit-any
+  await columns({ id: 'a', title: 'New' }, { id: 'b', title: 'B', instruction: 'Finished' });
+  expect(await show()).toEqual([{ id: 'a', title: 'New', instruction: 'Test it' }, { id: 'b', title: 'B', instruction: 'Finished' }]);
+  await expect(columns({ id: 'a', title: 'A', instruction: 'x'.repeat(2001) }, { id: 'b', title: 'B' })).rejects.toThrow();
+  await expect((await owner.open(toldId)).updateProject({ columns: [{ id: 'a', title: 'A', instruction: 'x'.repeat(2001) }, { id: 'b', title: 'B' }] })).rejects.toThrow(/at most 2000/);
+  await columns({ id: 'b', title: 'B', instruction: '' }, { id: 'c', title: 'C' });
+  await columns({ id: 'a', title: 'A' }, { id: 'b', title: 'B' });
+  expect(await show()).toEqual([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }]);
   await call('update_project', { project_id: project.id, name: 'Renamed' });
   expect(await call('get_project', { project_id: project.id })).toMatchObject({ name: 'Renamed' });
   await call('delete_project', { project_id: project.id });
@@ -95,7 +111,7 @@ it('saves a batch for one project together or not at all', async () => {
   expect(project.state.head.seq).toBe(before + 1);
   expect(list.result.total).toBe(2);
   const { id, version_id: version } = ticket.result as { id: string; version_id: string };
-  expect(await call('get_ticket', { project_id: project.id, ticket_id: id })).toEqual(ticket.result);
+  expect(await call('get_ticket', { project_id: project.id, ticket_id: id })).toMatchObject(ticket.result);
 
   const target = { project_id: project.id, ticket_id: id };
   const steps = await call('batch', { operations: [
@@ -122,4 +138,22 @@ it('adds the warning about a possibly forged history to every answer of that pro
     expect(content.slice(1).map(({ text }) => text), name).toEqual([`Warning about project ${project.id}: It may be forged`]);
   }
   vi.restoreAllMocks();
+});
+
+it('tells an agent what to do in a column, and repeats that in a batch only when it changes', async () => {
+  const call = await connect(agent);
+  const [first, second] = project.state.columns as [string, string];
+  await project.updateProject({ columns: project.state.columns.map((id) => ({ id, title: id, instruction: id === first ? 'Clarify it' : id === second ? 'Build it' : '' })) });
+  const { id, version_id: version } = await call('create_ticket', { project_id: project.id, title: 'One' });
+  const args = { project_id: project.id, ticket_id: id };
+  expect(await call('get_ticket', args)).toMatchObject({ columnInstruction: 'Clarify it' });
+  expect(await call('list_tickets', { project_id: project.id, column: first })).toMatchObject({ total: 1, columnInstruction: 'Clarify it' });
+  expect(await call('list_tickets', { project_id: project.id })).not.toHaveProperty('columnInstruction');
+  const renamed = await call('update_ticket', { ...args, title: 'Two', expected_version: version });
+  expect(renamed).not.toHaveProperty('columnInstruction');
+  expect(await call('update_ticket', { ...args, column: second, expected_version: renamed.version_id })).toMatchObject({ columnInstruction: 'Build it' });
+  expect(await call('move_ticket', { ...args, column: first })).toMatchObject({ columnInstruction: 'Clarify it' });
+  expect(await call('move_ticket', { ...args, column: project.state.columns.at(-1) })).not.toHaveProperty('columnInstruction');
+  const results = await call('batch', { operations: [{ op: 'move_ticket', args: { ...args, column: first } }, { op: 'get_ticket', args }, { op: 'move_ticket', args: { ...args, column: second } }, { op: 'get_ticket', args }] });
+  expect(results.map(({ result }: { result: { columnInstruction?: string } }) => result.columnInstruction)).toEqual(['Clarify it', undefined, 'Build it', undefined]);
 });

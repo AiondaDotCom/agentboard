@@ -18,14 +18,14 @@ const passkey = (): object => ({ credentialId: randomBytes(32).toString('base64'
 const announced: string[] = [];
 let server: TestServer;
 const open: LocalUi[] = [];
-type Call = (method: string, route: string, body?: unknown) => Promise<{ status: number; body: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Call = (method: string, route: string, body?: unknown, more?: Record<string, string>) => Promise<{ status: number; body: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
 async function board(name: string): Promise<Call> {
   const ui = new LocalUi(await OwnerDoor.connect(server.store(name), server.address, server.fingerprint, ADMIN_KEY, (text) => { announced.push(text); }), FILES);
   open.push(ui);
   const address = new URL(await ui.start());
   const headers = { 'X-Agentboard-Token': address.hash.replace('#token=', ''), 'Content-Type': 'application/json' };
-  return async (method, route, body) => {
-    const response = await fetch(address.origin + route, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  return async (method, route, body, more = {}) => {
+    const response = await fetch(address.origin + route, { method, headers: { ...headers, ...more }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: response.status, body: await response.json().catch(() => null) };
   };
 }
@@ -276,4 +276,21 @@ describe('joining two owner keys that were made after the same backup', () => {
     await laptop('POST', '/api/local/owner/restore/finish');
     for (const [project, name] of [[mine, 'Laptop'], [other, 'Office']]) expect((await laptop('GET', `/api/projects/${String(project.id)}`)).body.name).toBe(name);
   });
+});
+
+it('changes the admin key from the local board, which stays signed in', async () => {
+  const laptop = await board('laptop');
+  const { phrase } = (await laptop('GET', '/api/local/door')).body.offer;
+  await laptop('POST', '/api/local/door/protect', { password: 'correct-Horse7battery staple', phrase, passkeys: [passkey()] });
+  // As on a server whose key does not come from its environment
+  server.db.deleteSetting('admin_key_from_environment');
+  const next = `admin-${randomBytes(32).toString('hex')}`;
+  expect((await laptop('POST', '/api/admin/key', { new_key: next })).status).toBeGreaterThanOrEqual(400);
+  expect((await laptop('POST', '/api/admin/key', { new_key: next }, { 'X-Admin-Key': 'wrong' })).status).toBe(403);
+  expect(server.service.isAdminKey(next)).toBe(false);
+  expect((await laptop('POST', '/api/admin/key', { new_key: next }, { 'X-Admin-Key': ADMIN_KEY })).status).toBe(200);
+  // The first use of the new one ends the old one
+  expect(server.service.isAdminKey(next)).toBe(true);
+  expect(server.service.isAdminKey(ADMIN_KEY)).toBe(false);
+  expect((await laptop('POST', '/api/projects', { name: 'Still works' })).status).toBeLessThan(300);
 });

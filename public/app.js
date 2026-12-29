@@ -76,7 +76,7 @@ window.addEventListener('popstate', () => {
   applyRoute().catch(e => console.error('[agentboard] Routing failed:', e));
 });
 
-// Column config of the currently opened project: [{id, title}, ...]
+// Column config of the currently opened project: [{id, title, instruction?}, ...]
 // First column = inbox for new tickets, last column = finished/done.
 const FALLBACK_COLUMNS = [
   { id: 'backlog', title: 'Backlog' },
@@ -107,14 +107,33 @@ function columnTitle(colId, columns) {
 }
 
 // Translate built-in labels only; custom names are user content.
-const BUILT_IN_COLUMNS = { backlog: 'Backlog', ready: 'Ready', blocked: 'Blocked', in_progress: 'In Progress', rework: 'Rework', in_review: 'In Review', done: 'Done' };
+const BUILT_IN_COLUMNS = {
+  'Concept Backlog': 'concept_backlog', 'Concept Review': 'concept_review', 'Concept Rework': 'concept_rework',
+  'Technical Backlog': 'backlog', Backlog: 'backlog', Ready: 'ready', Blocked: 'blocked', 'In Progress': 'in_progress',
+  Rework: 'rework', 'In Review': 'in_review', Done: 'done',
+};
 
 function localizedColumnTitle(col) {
-  return Object.values(BUILT_IN_COLUMNS).includes(col.title) ? t(col.title) : col.title;
+  return Object.hasOwn(BUILT_IN_COLUMNS, col.title) ? t(col.title) : col.title;
+}
+
+// Same rule for instructions: an unchanged default is translated, own text is not.
+function localizedInstruction(col) {
+  const key = `instruction.${col.id}`;
+  return col.instruction && col.instruction === i18n.english(key) ? t(key) : (col.instruction || '');
+}
+
+// GraphQL sends null and REST omits an unset instruction; compare them alike.
+function columnsSignature(columns) {
+  return JSON.stringify(columns.map(c => [c.id, c.title, c.instruction || '']));
 }
 
 // Well-known column ids keep their theme color; custom ones get a stable hue.
 const KNOWN_COLUMN_COLORS = {
+  // One color for the whole concept phase, apart from the build columns
+  concept_backlog: 'var(--column-concept)',
+  concept_review: 'var(--column-concept)',
+  concept_rework: 'var(--column-concept)',
   backlog: 'var(--column-backlog)',
   ready: 'var(--column-ready)',
   in_progress: 'var(--column-in-progress)',
@@ -126,7 +145,7 @@ const KNOWN_COLUMN_COLORS = {
 
 // A project that was taken over has new ids, so the title counts as well.
 function columnColor({ id, title }) {
-  const builtIn = Object.keys(BUILT_IN_COLUMNS).find((key) => BUILT_IN_COLUMNS[key] === title);
+  const builtIn = Object.hasOwn(BUILT_IN_COLUMNS, title) ? BUILT_IN_COLUMNS[title] : undefined;
   return KNOWN_COLUMN_COLORS[id] || KNOWN_COLUMN_COLORS[builtIn] || `hsl(${groupHue(id)}, 70%, var(--custom-column-lightness))`;
 }
 
@@ -249,12 +268,12 @@ async function loadProjectOverview() {
     cols.forEach(c => { counts[c.id] = 0; });
     p.tickets.forEach(t => { if (counts[t.column] !== undefined) counts[t.column]++; });
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    newStats[p.id] = JSON.stringify({ counts, total, badge: takeoverBadge(p), cols: cols.map(c => c.id) });
+    newStats[p.id] = JSON.stringify({ counts, total, name: p.name, description: p.description, badge: takeoverBadge(p), tag: encryptionTag(p), cols: cols.map(c => c.id) });
   });
 
   function buildRowHtml(p) {
     const cols = (p.columns && p.columns.length) ? p.columns : FALLBACK_COLUMNS;
-    const { counts, total, badge } = JSON.parse(newStats[p.id]);
+    const { counts, total, badge, tag } = JSON.parse(newStats[p.id]);
     const chips = cols.map(c => `
       <span class="stat-chip${counts[c.id] === 0 ? ' zero' : ''}" style="--chip-color:${columnColor(c)}">
         <span class="stat-chip-label">${escapeHtml(localizedColumnTitle(c))}</span>
@@ -263,7 +282,7 @@ async function loadProjectOverview() {
 
     return `
       <td>
-        <div class="overview-project-name">${escapeHtml(p.name)}</div>
+        <div class="overview-project-name"><span>${escapeHtml(p.name)}</span> ${tag}</div>
         <div class="overview-project-id" title="${t('Click to copy full ID')}" data-action="copy-id">${p.id}</div>
         ${p.description ? `<div class="overview-project-desc">${escapeHtml(p.description)}</div>` : ''}
         ${badge}
@@ -501,10 +520,18 @@ function renderBoardColumns() {
   const board = document.getElementById('board');
   board.innerHTML = '';
   board.style.setProperty('--column-count', currentProjectColumns.length);
-  const title = document.createElement('h1');
-  title.className = 'board-project-title';
-  title.textContent = currentProjectName || '';
-  board.appendChild(title);
+  const heading = document.createElement('div');
+  heading.className = 'board-project-heading';
+  heading.innerHTML = `<h1 class="board-project-title">${escapeHtml(currentProjectName || '')}</h1>${currentProject ? encryptionTag(currentProject) : ''}`;
+  if (currentProject && !takeoverText(currentProject)) {
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'btn-small board-project-rename';
+    rename.textContent = t('Rename');
+    rename.addEventListener('click', () => openRenameDialog());
+    heading.append(rename);
+  }
+  board.appendChild(heading);
   currentProjectColumns.forEach(col => {
     const div = document.createElement('div');
     div.className = 'column';
@@ -513,12 +540,21 @@ function renderBoardColumns() {
     div.innerHTML = `
       <div class="column-header">
         <span class="column-title">${escapeHtml(localizedColumnTitle(col).toUpperCase())}</span>
+        ${col.instruction ? `<button type="button" class="column-info" aria-haspopup="dialog" data-action="show-instruction"
+          title="${t('Instruction for AI agents')}" aria-label="${escapeHtml(t('Instruction for AI agents: {column}', { column: localizedColumnTitle(col) }))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg></button>` : ''}
         <span class="column-count">0</span>
       </div>
       <div class="ticket-list"></div>
     `;
+    bindActions(div, { 'show-instruction': () => showColumnInstruction(col) });
     board.appendChild(div);
   });
+}
+
+function showColumnInstruction(col) {
+  document.getElementById('instruction-column').textContent = localizedColumnTitle(col);
+  document.getElementById('instruction-text').textContent = localizedInstruction(col);
+  document.getElementById('instruction-dialog').showModal();
 }
 
 function renderBoard(tickets, { preserveScroll = false } = {}) {
@@ -947,6 +983,9 @@ function createAuditItem(e) {
       <span class="audit-path">${escapeHtml(e.path)}${details}</span>
       <span class="audit-time">${formatTime(e.timestamp)}</span>
     `;
+    // A long name is cut off with an ellipsis, the tooltip has it in full
+    const name = item.querySelector('.audit-agent');
+    name.title = name.textContent;
   } else {
     item.innerHTML = `
       <span class="audit-method ${e.method}">${e.method}</span>
@@ -1235,7 +1274,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
   } else {
     revisionsEl.innerHTML = '';
     revisions.forEach(r => {
-      const a = r.agentId ? (agents[r.agentId] || { name: '???' }) : { name: t('Human') };
+      const a = r.takenOver?.author ? { name: r.takenOver.author } : r.agentId ? (agents[r.agentId] || { name: '???' }) : { name: t('Human') };
       const div = document.createElement('div');
       div.className = 'modal-revision';
 
@@ -1259,6 +1298,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
           &rarr;
           <span class="modal-revision-new">${escapeHtml(newVal)}</span>
         </div>
+        ${r.takenOver ? takenOverNote({ takenOver: { ...r.takenOver, author: a.name } }) : ''}
       `;
       revisionsEl.appendChild(div);
     });
@@ -1430,14 +1470,25 @@ function columnEditorRow(col) {
   const row = document.createElement('div');
   row.className = 'columns-editor-row';
   row.dataset.colId = col.id || '';
+  row.dataset.storedTitle = col.title;
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', localizedColumnTitle(col) || t('Column name'));
   row.innerHTML = `
     <span class="columns-editor-drag">&#x2630;</span>
-    <input type="text" class="columns-editor-title" aria-label="${t('Column name')}" value="${escapeHtml(col.title)}" placeholder="${t('Column name')}" maxlength="50">
+    <input type="text" class="columns-editor-title" aria-label="${t('Column name')}" value="${escapeHtml(localizedColumnTitle(col))}" placeholder="${t('Column name')}" maxlength="50">
     <span class="columns-editor-id">${col.id ? escapeHtml(col.id) : ''}</span>
     <button class="btn-small" title="${t('Move up')}" data-action="move-up">&#x25B2;</button>
     <button class="btn-small" title="${t('Move down')}" data-action="move-down">&#x25BC;</button>
     <button class="btn-small btn-remove-column" title="${t('Remove column')}" data-action="remove">&#x2715;</button>
+    <label class="columns-editor-instruction">
+      <span>${t('Instruction for AI agents')}</span>
+      <textarea rows="3" maxlength="2000" placeholder="${t('What should AI agents do with tickets in this column?')}"></textarea>
+    </label>
   `;
+  const instruction = row.querySelector('textarea');
+  instruction.value = localizedInstruction(col);
+  // defaultValue is what was shown on opening; saveColumns() only sends changes.
+  instruction.defaultValue = instruction.value;
   bindActions(row, {
     'move-up': () => moveColumnRow(row, -1),
     'move-down': () => moveColumnRow(row, 1),
@@ -1483,13 +1534,19 @@ async function saveColumns() {
 
   const columns = [];
   for (const row of rows) {
-    const title = row.querySelector('.columns-editor-title').value.trim();
+    const titleInput = row.querySelector('.columns-editor-title');
+    // A translated default title that was not edited is saved as it was stored.
+    const title = titleInput.value === titleInput.defaultValue ? row.dataset.storedTitle : titleInput.value.trim();
     if (!title) continue; // ignore empty rows
     // Existing columns keep their id (tickets reference it); new ones get a slug
     let id = row.dataset.colId || slugifyColumnId(title);
     while (usedIds.has(id)) id = `${id}_2`.slice(0, 32);
     usedIds.add(id);
-    columns.push({ id, title });
+    const instruction = row.querySelector('textarea');
+    // An untouched instruction is left out, so the server keeps the stored one
+    // even if an agent changed it meanwhile. New columns always send theirs.
+    const unchanged = row.dataset.colId && instruction.value === instruction.defaultValue;
+    columns.push(unchanged ? { id, title } : { id, title, instruction: instruction.value });
   }
 
   try {
@@ -1666,7 +1723,7 @@ function connectWebSocket(projectId) {
       // Always subscribe to global events
       subscribeGlobal(socket, '12', 'boardEventAdded', 'id kind projectId projectName ticketId ticketTitle actorName detail timestamp');
       subscribeGlobal(socket, '6', 'agentChanged', 'id name createdAt');
-      subscribeGlobal(socket, '7', 'projectChanged', 'id name description columns { id title } createdAt');
+      subscribeGlobal(socket, '7', 'projectChanged', 'id name description columns { id title instruction } createdAt');
       subscribeGlobal(socket, '9', 'auditAdded', 'id agentId method path statusCode requestBody timestamp');
       subscribeGlobal(socket, '11', 'runtimeStatusChanged', 'working idle codexWorking claudeWorking openCodeWorking cursorWorking workingSince workingForSeconds hosts { host workingCodex workingClaude workingOpenCode workingCursor idleCodex idleClaude idleOpenCode idleCursor reportedAt }');
       // Project-specific subscriptions only when viewing a project
@@ -1787,7 +1844,7 @@ function handleSubscriptionEvent(subId, data) {
     } else if (changed && changed.id === currentProjectId) {
       refreshTakeover().catch(() => undefined);
       const newCols = (changed.columns && changed.columns.length) ? changed.columns : FALLBACK_COLUMNS;
-      if (JSON.stringify(newCols) !== JSON.stringify(currentProjectColumns)) {
+      if (columnsSignature(newCols) !== columnsSignature(currentProjectColumns)) {
         currentProjectColumns = newCols;
         renderBoardColumns();
         prevTicketState = new Map();
@@ -1796,6 +1853,8 @@ function handleSubscriptionEvent(subId, data) {
       }
       if (changed.name) {
         currentProjectName = changed.name;
+        const heading = document.querySelector('.board-project-title');
+        if (heading) heading.textContent = changed.name;
         updateDocumentTitle();
         document.getElementById('current-project-name').textContent = `← ${changed.name}`;
       }
@@ -1932,6 +1991,7 @@ bindActions(document, {
   'close-columns': () => closeColumnsModal(),
   'add-column': () => addColumnRow(),
   'save-columns': () => saveColumns(),
+  'close-instruction': () => document.getElementById('instruction-dialog').close(),
 });
 document.querySelector('.logo-link').addEventListener('click', (event) => {
   event.preventDefault();
@@ -1939,6 +1999,9 @@ document.querySelector('.logo-link').addEventListener('click', (event) => {
 });
 // Clicking the backdrop (not the dialog itself) closes the dialog
 document.getElementById('columns-modal').addEventListener('click', closeColumnsModal);
+document.getElementById('instruction-dialog').addEventListener('click', (event) => {
+  if (event.target === event.currentTarget) event.currentTarget.close();
+});
 
 function hideLoading() {
   const loading = document.getElementById('loading-screen');
@@ -1952,6 +2015,7 @@ function hideLoading() {
 }
 
 let currentProjectName = null;
+let currentProject = null;
 
 // Returns false if the project could not be opened (e.g. unknown id in the URL).
 async function selectProject(projectId, projectName, { fromRoute = false, replace = false } = {}) {
@@ -1973,6 +2037,7 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
   }
 
   currentProjectId = project.id;
+  currentProject = project;
   showTakeover(project);
   currentProjectName = project.name || projectName || null;
   doneTicketRenderLimit = DONE_TICKET_BATCH_SIZE;
@@ -2016,6 +2081,7 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
 async function showOverview({ fromRoute = false, replace = false } = {}) {
   isOverviewWanted = true;
   currentProjectId = null;
+  currentProject = null;
   showTakeover(null);
   currentProjectName = null;
   if (currentModalTicket) hideModal();

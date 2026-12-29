@@ -8,13 +8,28 @@
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/door.css">
   <script src="/i18n.js"></script>
+  <script src="/door-i18n.js"></script>
 </head>
 <body>
   <main class="door">
+    <div class="door-brand">
     <header>
-      <span class="door-logo">Agentboard</span>
-      <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
+      <span class="door-logo"><img src="/aionda_logo.png" alt="Aionda">Agentboard</span>
+      <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="pt">Português</option><option value="pt-BR">Português (Brasil)</option></select>
     </header>
+    <div id="intro" hidden>
+        <h1 data-i18n="Welcome to Agentboard"></h1>
+        <p data-i18n="On this board you and your AI agents work on tickets together. Encrypted projects are end-to-end encrypted: only you and the agents you let in can read their content, the server cannot."></p>
+      <ol class="view">
+        <li><span class="view-who" data-i18n="You read"></span><span class="view-text" data-i18n="Fix the login on phones"></span></li>
+        <li class="view-server"><span class="view-who" data-i18n="The server sees"></span><code class="view-text" id="view-cipher">q7Vx/T2mKe9Rb+Lw4Zs0uA==</code></li>
+        <li><span class="view-who" data-i18n="Your agent reads"></span><span class="view-text" data-i18n="Fix the login on phones"></span></li>
+      </ol>
+        <p data-i18n="The encryption is post-quantum: it combines proven methods with ML-KEM and ML-DSA, which are designed to withstand quantum computers as well."></p>
+        <p data-i18n="AI agents such as Claude Code and Codex work on the board through MCP. After the setup, this page shows how to connect them."></p>
+    </div>
+    </div>
+    <div class="door-body">
     <p id="warning" class="door-warning" role="alert" hidden></p>
 
     <section id="setup" hidden>
@@ -57,8 +72,14 @@
         </fieldset>
         <fieldset id="admin-key-field" hidden>
           <legend data-i18n="4. Admin key"></legend>
-          <p data-i18n="Reset it on the server first if somebody else may know it: npm run keys -- reset admin"></p>
+          <p data-i18n="With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin"></p>
           <label><span data-i18n="Admin key"></span><input id="admin-key" type="password" autocomplete="off"></label>
+        </fieldset>
+        <fieldset id="first-key-field" hidden>
+          <legend data-i18n="4. Admin key"></legend>
+          <p data-i18n="The server created this key at its first start. With it you sign in to the server, for example in the browser or on another computer. It is not your password from above. Save it now, for example in your password manager: this page shows it only during the setup."></p>
+          <div class="door-row"><code id="first-key"></code><button type="button" id="copy-first-key" class="plain" data-i18n="Copy"></button></div>
+          <label class="door-check"><input id="first-key-saved" type="checkbox"><span data-i18n="I have saved the admin key"></span></label>
         </fieldset>
         <button type="submit" id="setup-submit" data-i18n="Protect keys"></button>
       </form>
@@ -92,6 +113,19 @@
       <h1 data-i18n="Your keys are protected"></h1>
       <p data-i18n="Also keep the recovery file, for example on a USB stick, but not together with the sheet. It helps if the server and this computer are lost."></p>
       <div class="door-row"><button type="button" id="download" class="plain" data-i18n="Save recovery file"></button><button type="button" id="continue" data-i18n="Open the board"></button></div>
+      <div id="connect" hidden>
+        <h2 data-i18n="Connect AI agents"></h2>
+        <ol class="door-list">
+          <li data-i18n="Open the board, click the number of agents at the top and invite an agent. Give it the text shown there."></li>
+          <li data-i18n="The agent names a number. If the board shows the same one, allow the access."></li>
+          <li><span data-i18n="The agent then sets up the MCP server on its own. If that does not work, add it once in a terminal on the computer of the agent, and restart the agent:"></span>
+            <div class="door-command"><strong>Claude Code</strong><code id="connect-claude"></code><button type="button" id="copy-claude" class="plain" data-i18n="Copy"></button></div>
+            <div class="door-command"><strong>Codex</strong><code id="connect-codex"></code><button type="button" id="copy-codex" class="plain" data-i18n="Copy"></button></div>
+            <details><summary>JSON</summary><div class="door-command"><code id="connect-json"></code><button type="button" id="copy-json" class="plain" data-i18n="Copy"></button></div></details>
+          </li>
+        </ol>
+        <p data-i18n="After “--as” comes the name you gave the agent in the invitation, here “claude-code” and “codex”. Each agent has its own keys under its name, also if several work on the same computer."></p>
+      </div>
     </section>
 
     <section id="locked" hidden>
@@ -123,7 +157,12 @@
     </section>
 
     <p id="error" class="door-error" role="alert"></p>
+    </div>
   </main>
+  <footer class="door-footer">
+    <p data-i18n="Agentboard is an open source project by Aionda."></p>
+    <nav><a href="https://aionda.com" target="_blank" rel="noopener noreferrer">aionda.com</a><a href="https://github.com/AiondaDotCom/agentboard" target="_blank" rel="noopener noreferrer">GitHub</a></nav>
+  </footer>
   <script src="/door.js"></script>
 </body>
 </html>

@@ -99,7 +99,7 @@ describe('deleting a ticket', () => {
     service.assignTicket(project.id, second.id, other.id);
 
     const restored = service.restoreTicket(project.id, t.id);
-    expect(restored).toMatchObject({ id: t.id, column: 'backlog', assigneeId: null, group: 'G' });
+    expect(restored).toMatchObject({ id: t.id, column: 'concept_backlog', assigneeId: null, group: 'G' });
     expect(service.getRevisionsByTicket(project.id, t.id).map((r) => r.field)).toEqual(['assigneeId', 'deleted', 'deleted', 'assigneeId', 'column']);
     expect(service.getDeletedTickets(project.id)).toEqual([]);
     expect(() => service.restoreTicket(project.id, t.id)).toThrow('Deleted ticket not found');
@@ -126,7 +126,7 @@ describe('deleting a project', () => {
 
     expect(service.getAllProjects()).toEqual([]);
     expect(service.searchTickets('Inside')).toEqual([]);
-    expect(() => service.getTicket(project.id, t.id)).toThrow('Ticket not found');
+    expect(() => service.getTicket(project.id, t.id)).toThrow('Project not found');
     expect(() => service.createTicket(project.id, 'late')).toThrow('Project not found');
     expect(() => service.updateProject(project.id, { name: 'late' })).toThrow('Project not found');
     expect(() => service.getDeletedTickets(project.id)).toThrow('Project not found');

@@ -6,7 +6,8 @@ import { formerOwners, signOwnerChange, signOwnerLine } from '../../src/e2e/owne
 import { compareVaults, createVault, isPasswordOf, newPhrase, openVault, parseVault, splitsBefore, suggestPassword, type Factors, type OwnerKeys, type OwnerVault } from '../../src/e2e/vault.js';
 import { Api, ServerError } from './api.js';
 import { computerOf, forgetComputer } from './computer.js';
-import { parseFingerprint } from './connection.js';
+import { parseFingerprint, reasonOf } from './connection.js';
+import { removeFirstKey } from '../../src/first-key.js';
 import { ownerStatus } from './owner-projects.js';
 import { Workspace } from './project.js';
 import type { Identity, Store } from './store.js';
@@ -35,6 +36,8 @@ export interface DoorState {
   /** Without a share here, two factors are needed. */
   readonly hasShare: boolean;
   readonly warning: string | null;
+  /** Only for a setup on the computer of the server: the person has to save it. */
+  readonly firstAdminKey?: string;
 }
 
 /** For the recovery sheet. */
@@ -114,6 +117,8 @@ export class OwnerDoor {
   private constructor(
     private readonly store: Store, private setup: Omit<OwnerSetup, 'owner'> & { owner?: PublicKeys },
     private readonly announce: (text: string) => void, private readonly adminKey?: string,
+    /** The person has not typed the admin key, so they have to see it. */
+    private readonly isFirstKey = false,
   ) {}
 
   /** On a computer that is set up. */
@@ -124,7 +129,7 @@ export class OwnerDoor {
   }
 
   /** Signs in with the admin key. Also renews the session of a computer that is set up. */
-  static async connect(store: Store, server: string, serverFingerprint: string, adminKey: string, announce: (text: string) => void): Promise<OwnerDoor> {
+  static async connect(store: Store, server: string, serverFingerprint: string, adminKey: string, announce: (text: string) => void, isFirstKey = false): Promise<OwnerDoor> {
     if (store.identity() !== undefined) throw new Error('This computer is already set up for an agent. Use another directory in AGENTBOARD_CLIENT_HOME');
     const known = store.read(SETUP_FILE) as OwnerSetup | undefined;
     const api = new Api(server, parseFingerprint(serverFingerprint));
@@ -135,7 +140,7 @@ export class OwnerDoor {
     if (login.status !== 200 || credential === undefined) throw new ServerError(login.status, 'The server did not accept the admin key');
     const setup = { server: api.server, serverKey, credential };
     if (known !== undefined) store.write(SETUP_FILE, { ...setup, owner: known.owner } satisfies OwnerSetup);
-    return new OwnerDoor(store, { ...setup, ...(known === undefined ? {} : { owner: known.owner }) }, announce, adminKey);
+    return new OwnerDoor(store, { ...setup, ...(known === undefined ? {} : { owner: known.owner }) }, announce, adminKey, isFirstKey);
   }
 
   workspaceOf(identity: Identity): Workspace { return new Workspace(identity, this.store); }
@@ -148,7 +153,7 @@ export class OwnerDoor {
     if (await this.serverOwner() !== null) return { mode: 'locked', server, passkeys: [], hasShare: false, warning: NOTHING_STORED };
     this.offer ??= newOffer();
     this.fresh ??= generateKeyPair();
-    return { mode: 'setup', server, offer: this.fullOffer(this.offer, this.fresh), passkeys: [], hasShare: false, warning };
+    return { mode: 'setup', server, offer: this.fullOffer(this.offer, this.fresh), passkeys: [], hasShare: false, warning, ...(this.isFirstKey ? { firstAdminKey: this.adminKey as string } : {}) };
   }
 
   /**
@@ -499,7 +504,7 @@ export class OwnerDoor {
       }
     } catch (error) {
       if (local === undefined) throw error;
-      return { current: local, warning: (error as Error).message };
+      return { current: local, warning: reasonOf(error) };
     }
     if (isChanged) return { current: remote, warning: OWNER_CHANGED };
     if (remote === undefined) return { current: local, warning: null };
@@ -597,6 +602,7 @@ export class OwnerDoor {
     this.fresh = undefined;
     this.next = undefined;
     this.joined = undefined;
+    if (this.isFirstKey) removeFirstKey(serverKey);
     return { ...this.identityOf(keys), computer: computerOf(this.store, keys) };
   }
 }

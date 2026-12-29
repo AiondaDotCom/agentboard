@@ -9,13 +9,15 @@ import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
 import { askHidden, askPipe } from './hidden-input.js';
 import { AllowPlain } from './allow-plain.js';
 import { createMcpServer } from './mcp.js';
+import { parseFingerprint, ServerError } from './connection.js';
+import { readFirstKey } from '../../src/first-key.js';
 import { OwnerDoor } from './owner.js';
 import { START } from './package.js';
 import { pairAgent } from './pairing.js';
 import { followPlain } from './plain-events.js';
 import { replaceOwner } from './replace-owner.js';
 import { Workspace, type Project } from './project.js';
-import { Store, type Identity } from './store.js';
+import { defaultDirectory, Store, type Identity } from './store.js';
 import { format, MessageError, oneLine } from './message.js';
 import { told } from './repeated.js';
 import { TakeOver, type Dialog } from './take-over.js';
@@ -50,7 +52,12 @@ const HELP = `agentboard-client – end-to-end encrypted Agentboard projects
   confirm-restore <id>  Compare the accepted entry after a restore of the server with
                   the owner. Only a person may do this
 
-Files are kept in ~/.agentboard-client, or in AGENTBOARD_CLIENT_HOME.
+  --as <name>     Goes with every command of an agent, for example "mcp --as codex". Each
+                  name has its own keys, so that several agents and the owner can
+                  use the same computer
+
+Files are kept in ~/.agentboard-client, with --as in ~/.agentboard-client-<name>.
+AGENTBOARD_CLIENT_HOME names another directory.
 Prototype: use it with test data only.`;
 
 /** Never from the arguments: they are visible to other programs and end up in the shell history. */
@@ -60,7 +67,7 @@ async function ask(question: string, variable: string, read = askValue): Promise
   return read(`${question}: `);
 }
 
-const askAdminKey = (): Promise<string> => ask('Admin key', 'AGENTBOARD_ADMIN_KEY', (question) => askHidden(`${question.trimEnd()} (not shown) `, process.stdin, process.stderr));
+const askAdminKey = (): Promise<string> => ask('Admin key of the server, shown there at its first start. If it is lost, run "npm run keys -- reset admin" on the server.\nAdmin key', 'AGENTBOARD_ADMIN_KEY', (question) => askHidden(`${question.trimEnd()} (not shown) `, process.stdin, process.stderr));
 
 const askValue = (question: string): Promise<string> => (process.stdin.isTTY ? prompt(question) : askPipe(question, process.stdin, process.stderr));
 
@@ -128,20 +135,45 @@ function printEvents(project: Project): void {
   });
 }
 
-async function main([command, argument, option]: readonly string[]): Promise<void> {
+/** For a server that was first started by the same user on this computer. */
+async function connectWithFirstKey(store: Store, address: string, server: string, announce: (text: string) => void): Promise<OwnerDoor | undefined> {
+  const key = process.env['AGENTBOARD_ADMIN_KEY'] === undefined ? readFirstKey(parseFingerprint(server)) : undefined;
+  if (key === undefined) return undefined;
+  try {
+    return await OwnerDoor.connect(store, address, server, key, announce, true);
+  } catch (error) {
+    // Somebody has changed it since, so the person has the new one
+    if (error instanceof ServerError && error.status === 401) return undefined;
+    throw error;
+  }
+}
+
+/** Takes "--as <name>" out of the arguments, wherever it is. */
+function takeName(args: readonly string[]): { name?: string; rest: string[] } {
+  const at = args.indexOf('--as');
+  if (at === -1) return { rest: [...args] };
+  const name = args[at + 1];
+  if (name === undefined) throw new Error('The name is missing: --as <name>');
+  return { name, rest: args.filter((_, index) => index !== at && index !== at + 1) };
+}
+
+async function main(args: readonly string[]): Promise<void> {
+  const { name: as, rest: [command, argument, option] } = takeName(args);
   if (command === undefined || command === 'help' || command === '--help') { log(HELP); return; }
-  const store = new Store();
+  const store = new Store(defaultDirectory(as));
   switch (command) {
     case 'init': {
       if (argument === undefined) throw new Error('Name the server: init https://board.example');
-      const door = await OwnerDoor.connect(store, argument, await ask('Fingerprint of the server', 'AGENTBOARD_SERVER_FINGERPRINT'), await askAdminKey(), log);
-      await openBoard(door);
+      const server = await ask('Fingerprint of the server', 'AGENTBOARD_SERVER_FINGERPRINT');
+      const door = await connectWithFirstKey(store, argument, server, log);
+      if (door !== undefined) log('The first admin key of this server was found on this computer. The page shows it, so that you can save it.');
+      await openBoard(door ?? await OwnerDoor.connect(store, argument, server, await askAdminKey(), log));
       return;
     }
     case 'pair': {
       if (argument === undefined) throw new Error('The code is missing: pair <code>');
       const { name, server } = await pairAgent(store, argument, log, undefined, hasPerson() ? askNewOwner : undefined);
-      log(`Set up as "${name}" for ${server}. Add the MCP server, for example: claude mcp add agentboard-encrypted -- ${START} mcp`);
+      log(`Set up as "${name}" for ${server}. Add the MCP server, for example: claude mcp add agentboard-encrypted -- ${START} mcp${as === undefined ? '' : ` --as ${as}`}`);
       return;
     }
     case 'replace-owner': {

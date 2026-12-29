@@ -64,7 +64,7 @@ export function withPlainProjects(workspace: Workspace, encrypted: Tools): { too
         if (directory.isEncrypted(project.id)) return { id: project.id, error: directory.reason(project.id) };
         const reason = project.takenOver === undefined ? problem ?? directory.reason(project.id) : 'This project was taken over into an encrypted one and can no longer be changed';
         const { id, name, description, columns, createdAt, takenOver } = project;
-        return { id, name, description, columns, createdAt, ...(takenOver === undefined ? {} : { takenOver }), encrypted: false, writable: reason === undefined, ...(reason === undefined ? {} : { reason }) };
+        return { id, name, description, columns: Array.isArray(columns) ? columns.map(({ id: column, title }) => ({ id: column, title })) : columns, createdAt, ...(takenOver === undefined ? {} : { takenOver }), encrypted: false, writable: reason === undefined, ...(reason === undefined ? {} : { reason }) };
       })];
     },
   };

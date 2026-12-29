@@ -177,7 +177,7 @@ describe('a ticket that somebody else has changed since it was read', () => {
 describe('ordinary work', () => {
   it('moves, assigns and comments without a version and names what was there before', async () => {
     const { agentId } = iris.identity;
-    expect(await asHermes('move_ticket', { column: 'in_progress' })).toMatchObject({ column: 'in_progress', previous: { column: 'backlog' } });
+    expect(await asHermes('move_ticket', { column: 'in_progress' })).toMatchObject({ column: 'in_progress', previous: { column: 'concept_backlog' } });
     expect(await asHermes('move_ticket', { column: 'in_progress' })).toMatchObject({ column: 'in_progress', repeated: true });
     expect(await asHermes('move_ticket', { column: 'in_progress' })).not.toHaveProperty('previous');
     expect(await asHermes('assign_ticket', { assignee_id: agentId })).toMatchObject({ previous: { assigneeId: null } });

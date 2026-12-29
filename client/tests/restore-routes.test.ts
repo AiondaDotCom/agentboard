@@ -86,7 +86,7 @@ describe('the routes for the page after a restore', () => {
     expect((await call('GET', '/status')).body.state).not.toBe(before.state);
     const { head, tickets, columns, agents } = await projectOf();
     expect(Object.values(tickets).sort()).toEqual(['After', 'Before']);
-    expect(columns).toEqual(DEFAULT_COLUMNS);
+    expect(columns).toEqual(DEFAULT_COLUMNS.map(({ id: column, title }) => ({ id: column, title })));
     expect(agents).toMatchObject([{ name: 'Hermes', ready: true }]);
     expect((await call('POST', `/projects/${id}/close`, { head: { ...head, hash: 'a'.repeat(64) } })).status).toBe(409);
     expect((await call('POST', `/projects/${id}/close`, { head })).status).toBe(200);
@@ -136,7 +136,7 @@ describe('the routes for the page after a restore', () => {
     fs.writeFileSync(path.join(owner.store.directory, `projects/${id}.jsonl`), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
     await start();
     const { head, missing } = await projectOf();
-    expect(missing).toMatchObject([{ ticketId: ticket, title: 'Moved', needed: { column: 'backlog' } }]);
+    expect(missing).toMatchObject([{ ticketId: ticket, title: 'Moved', needed: { column: 'concept_backlog' } }]);
     expect((await call('POST', `/projects/${id}/close`, { head, values: { [ticket]: { column: 'done' } } })).body.error).toMatch(/Content is missing/);
     expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true })).status).toBeGreaterThanOrEqual(400);
     expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true, values: { [ticket]: { column: 'done' } } })).status).toBe(200);

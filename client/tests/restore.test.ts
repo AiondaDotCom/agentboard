@@ -341,7 +341,7 @@ describe('lost content', () => {
     owner = await server.restore(server.backup(), owner);
     await lose((kind) => kind === 'ticket.update');
     const [missing] = (await projectOf()).missing;
-    expect(missing).toMatchObject({ ticketId: ticket, needed: { column: 'backlog' } });
+    expect(missing).toMatchObject({ ticketId: ticket, needed: { column: 'concept_backlog' } });
     await expect(close({ acceptLost: true })).rejects.toThrow();
     await close({ acceptLost: true, values: { [ticket]: { column: 'done' } } });
     expect((await again(owner).open(id)).state.tickets.get(ticket)?.column).toBe('done');

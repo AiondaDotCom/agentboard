@@ -83,7 +83,7 @@ describe('Batch operations', () => {
       const setup = service.executeBatch([
         { op: 'create_project', args: { name: 'p2', description: 'd', columns: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] } },
         { op: 'create_ticket', args: { project_id: projectId, title: 'T1', description: 'desc', column: 'backlog', group: 'g', blocked_reason: 'waiting', priority: 'high' } },
-        { op: 'create_ticket', args: { project_id: projectId, title: 'T2' } },
+        { op: 'create_ticket', args: { project_id: projectId, title: 'T2', column: 'backlog' } },
       ], agentId);
       expect(setup.every((r) => r.ok)).toBe(true);
       const p2 = setup[0]!.result as { id: string; columns: { id: string }[] };

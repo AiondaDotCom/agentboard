@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { applyEntry, BoardRuleError, boundsOf, emptyBoard, missingContent, ORIGIN, parseContents, ticketIdOf, type BoardState, type BoardTicket, type ChangeContent } from '../../src/e2e/board.js';
+import { applyEntry, BoardRuleError, boundsOf, emptyBoard, instructionField, missingContent, ORIGIN, titleField, parseContents, ticketIdOf, type BoardState, type BoardTicket, type ChangeContent } from '../../src/e2e/board.js';
 import { appendEntry, commit, entryHash, parseEntry, type ChainChange, type ChainEntry, type ChainHead, type Closing } from '../../src/e2e/chain.js';
 import { newKey } from '../../src/e2e/cipher.js';
 import { E2eError, type Encodable } from '../../src/e2e/encoding.js';
@@ -12,7 +12,7 @@ import { memberListHash, signMemberList, type Member } from '../../src/e2e/membe
 import { isOutdated, OwnerChangedError } from '../../src/e2e/owner-change.js';
 import { CLOSE, isLost, purgedIn } from '../../src/e2e/restore.js';
 import type { SignedFile } from '../../src/e2e/attachments.js';
-import type { ColumnDef } from '../../src/types.js';
+import { MAX_COLUMN_INSTRUCTION, type ColumnDef } from '../../src/types.js';
 import { Api, ServerError } from './api.js';
 import type { AttachmentChange } from './attachments.js';
 import { Directory } from './directory.js';
@@ -87,6 +87,23 @@ export const UNREADABLE = '⚠ This text cannot be decrypted';
 export const LOST = '⚠ This content was lost when a backup was restored';
 const RESTORED = 'The server was restored from a backup, and the owner has decided how this project goes on. This copy was changed to that. Look at the project again before you change anything';
 const TEXTS = ['title', 'description', 'blockedReason'];
+
+/** Without `instruction`, the stored one stays. */
+export type ColumnUpdate = Omit<ColumnDef, 'instruction'> & { readonly instruction?: string | undefined };
+
+/** Checked as on the server. Undefined if the caller left it out, empty to delete it. */
+function instructionOf({ id, instruction }: ColumnUpdate): string | undefined {
+  if (instruction !== undefined && instruction.trim().length > MAX_COLUMN_INSTRUCTION) throw new BoardRuleError('invalid', `Invalid instruction for column "${id}" – must be text of at most ${String(MAX_COLUMN_INSTRUCTION)} characters`);
+  return instruction?.trim();
+}
+
+function columnTexts(columns: readonly ColumnUpdate[]): Record<string, string> {
+  return Object.fromEntries(columns.flatMap((column): [string, string][] => {
+    const instruction = instructionOf(column) ?? '';
+    const title: [string, string] = [titleField(column.id), column.title];
+    return instruction === '' ? [title] : [title, [instructionField(column.id), instruction]];
+  }));
+}
 
 /** One encrypted project: checks everything the server sends and signs everything it gets. */
 export class Project {
@@ -216,10 +233,10 @@ export class Project {
   // ---- Changes ----
 
   /** With `takeover`, the project copies a readable one and only the takeover can write until it is released. */
-  async create(name: string, description: string, columns: readonly ColumnDef[], members: readonly Member[], takeover?: { source: string; origin: string }): Promise<void> {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: { source: string; origin: string }): Promise<void> {
     await this.write(() => {
       const key = newKey();
-      const texts = { name, description, ...Object.fromEntries(columns.map((column) => [`column:${column.id}`, column.title])), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
+      const texts = { name, description, ...columnTexts(columns), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
       const draft: Draft = { author: this.identity.keys, changes: [], contents: [], files: [], epoch: 1, keys: [], key };
       this.add(draft, 'project.create', 'project', this.id, texts, { columns: columns.map((column) => column.id) });
       this.addMembers(draft, members, new Map([[1, key]]));
@@ -287,16 +304,21 @@ export class Project {
   }
 
   /** `check` sees the newest state, also when somebody else was faster, and throws to refuse. The same in the next methods, see expected.ts. */
-  updateProject(update: { name?: string | undefined; description?: string | undefined; columns?: readonly ColumnDef[] | undefined }, check?: () => void): Promise<void> {
+  updateProject(update: { name?: string | undefined; description?: string | undefined; columns?: readonly ColumnUpdate[] | undefined }, check?: () => void): Promise<void> {
     return this.write((draft) => {
       check?.();
+      if (update.name?.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
       const texts: Record<string, string> = {};
       const set = (field: string, text: string | undefined): void => {
         if (text !== undefined && text !== this.text(this.current.sealed[field], 'project', this.id, field)) texts[field] = text;
       };
       set('name', update.name);
       set('description', update.description);
-      for (const column of update.columns ?? []) set(`column:${column.id}`, column.title);
+      for (const column of update.columns ?? []) {
+        set(titleField(column.id), column.title);
+        // Left out, it stays. A column that was removed before starts without one
+        set(instructionField(column.id), instructionOf(column) ?? (this.current.columns.includes(column.id) ? undefined : ''));
+      }
       this.add(draft, 'project.update', 'project', this.id, texts, update.columns === undefined ? {} : { columns: update.columns.map((column) => column.id) }, this.current.sealed);
       return draft;
     });
@@ -946,7 +968,7 @@ export class Workspace {
     }
   }
 
-  async create(name: string, description: string, columns: readonly ColumnDef[], members: readonly Member[] = [], takeover?: { source: string; origin: string }): Promise<Project> {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[] = [], takeover?: { source: string; origin: string }): Promise<Project> {
     if (this.identity.role !== 'owner') throw new BoardRuleError('forbidden', 'Only the owner can create encrypted projects');
     if (name.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
     const project = new Project(randomUUID(), this.identity, this.api, this.store);

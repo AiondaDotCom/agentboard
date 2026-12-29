@@ -1,10 +1,10 @@
 import { createHmac } from 'node:crypto';
-import { ORIGIN } from '../../src/e2e/board.js';
+import { HISTORY, ORIGIN } from '../../src/e2e/board.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
 import { message, MessageError } from './message.js';
 import type { Project, Workspace } from './project.js';
 import { parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
-import { blockers, inParts, TakeoverPlan, type TicketOrigin } from './take-over-plan.js';
+import { blockers, describeHistory, inParts, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
 
 /** Where the content comes from. */
 export interface CopySource {
@@ -78,12 +78,12 @@ function verdictsOn({ review, approvedAt }: DraftOrigin): string[] {
 /** Only a takeover can state an origin. Here the owner writes it down in comments. */
 function itemsOf(plan: TakeoverPlan, { about }: CopySource): PlannedItem[] {
   return plan.items().flatMap((item): PlannedItem[] => {
-    const { [ORIGIN]: json, ...texts } = item.texts ?? {};
+    const { [ORIGIN]: json, [HISTORY]: history, ...texts } = item.texts ?? {};
     if (json === undefined) return [item];
     const origin = parse(json) as TicketOrigin;
     const note = (body: string): PlannedItem => ({ kind: 'comment.create', objectId: plan.newId('about', item.objectId), parentId: item.parentId ?? item.objectId, texts: { body } });
     const by = `${String(origin.author)}, ${origin.createdAt} UTC`;
-    if (item.kind === 'ticket.create') return [{ ...item, texts }, note(about(origin))];
+    if (item.kind === 'ticket.create') return [{ ...item, texts }, note(about(origin)), ...(history === undefined ? [] : [{ ...note(describeHistory(parse(history) as EarlierChange[])), objectId: plan.newId('history', item.objectId) }])];
     if (item.kind === 'comment.create') return [{ ...item, texts: { body: `${by}:\n\n${texts['body'] ?? ''}` } }];
     if (item.kind === 'draft.screenshot') return [{ ...item, texts }];
     return [{ ...item, texts }, note([`"${texts['title'] ?? ''}": ${by}`, ...(item.kind === 'draft.save' ? verdictsOn(parse(json) as DraftOrigin) : [])].join('\n\n'))];

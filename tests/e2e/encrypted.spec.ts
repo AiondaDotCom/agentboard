@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './test.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
@@ -14,6 +14,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import Database from 'better-sqlite3';
 import { PNG } from 'pngjs';
 import WebSocket from 'ws';
+import { runKeysCommand } from '../../src/keys.js';
 import { replaceOwner } from '../../client/src/replace-owner.js';
 import { Store } from '../../client/src/store.js';
 import { ADMIN_KEY } from './admin-key.js';
@@ -67,11 +68,15 @@ async function invite(page: Page, name: string, id?: string): Promise<void> {
   else await page.selectOption('#local-invite select[name=agent]', id);
   await page.click('#local-invite button[type=submit]');
   const text = await page.locator('#local-code').textContent() ?? '';
+  expect(text).toContain('"agentboard-encrypted"');
   const pairing = run(name, 'pair', /ab1\.\S+/.exec(text)?.[0] ?? '');
   const shown = (/number (\d{3} \d{3})/.exec(await pairing.line(/number/)) ?? [])[1];
   await expect(page.locator('#local-number')).toHaveText(shown ?? '');
   await page.click('[data-action=allow]');
   await expect(page.locator('#local-invitation')).toContainText(`${name} is set up.`);
+  // The way for later: under the agent, with its name
+  const later = page.locator('.agent-row', { hasText: name }).locator('+ .local-connect');
+  await expect(later.locator('code')).toHaveText([/"mcpServers"[\s\S]*whoami/, /^\{[\s\S]*"command": "npx"[\s\S]*"--as"[\s\S]*\}$/, /^claude mcp add -s user agentboard-encrypted -- .+ mcp --as [a-z0-9-]+$/, /^codex mcp add agentboard-encrypted -- .+ mcp --as [a-z0-9-]+$/]);
   await pairing.line(/Set up as/);
   // Neither key ever shows up in what the agent sees
   expect(pairing.lines.join('\n')).not.toMatch(/ab-[0-9a-f]{8}/);
@@ -422,6 +427,67 @@ test('the owner locks and unlocks, changes the factors and opens a new computer'
   expect(errors).toEqual([]);
 });
 
+test('the page of the owner keys speaks the language of the browser, or the chosen one', async ({ browser }) => {
+  const context = await browser.newContext({ locale: 'fr-CA' });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await addAuthenticator(page);
+  await page.goto(await addressOf(run('owner', 'init', server)));
+  const [title, language] = [page.locator('#setup-title'), page.locator('[data-language-select]')];
+  await expect(title).toHaveText('Protège tes clés');
+  await expect(language).toHaveValue('fr');
+
+  // Another language keeps what was typed and translates what is shown already
+  await page.fill('#new-password', 'short');
+  await page.fill('#repeat-password', 'short');
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const phrase = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', phrase);
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#error')).toHaveText('Le mot de passe doit avoir au moins 16 caractères');
+  await language.selectOption('pt-BR');
+  await expect(title).toHaveText('Proteja suas chaves');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'pt-BR');
+  await expect(page.locator('#error')).toHaveText('A senha precisa de pelo menos 16 caracteres');
+  await expect(page.locator('#new-password')).toHaveValue('short');
+  await expect(page.locator('#new-phrase')).toHaveValue(phrase);
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+
+  // The choice survives a reload. The board has English and German only, and is never half translated
+  await page.reload();
+  await expect(title).toHaveText('Proteja suas chaves');
+  await expect(language).toHaveValue('pt-BR');
+  await page.fill('#new-password', PASSWORD);
+  await page.fill('#repeat-password', PASSWORD);
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const words = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', words);
+  await page.click('#setup-form [type=submit]');
+  await page.click('#continue');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await page.click('#language-continue');
+  await page.click('#local-lock');
+  await expect(page.locator('#passkey-only')).toHaveText('Desbloquear com a passkey');
+
+  // Unlocking says it in the chosen language, and which word is wrong
+  await page.locator('#other-ways').evaluate((details) => { (details as HTMLDetailsElement).open = true; });
+  await page.fill('#password', PASSWORD);
+  await page.fill('#phrase', words.replace(/^\S+/, 'xyz'));
+  await page.click('#unlock-form [type=submit]');
+  await expect(page.locator('#error')).toHaveText(/^A palavra 1 da frase de recuperação está escrita errado$/);
+  await language.selectOption('es');
+  await expect(page.locator('#error')).toHaveText(/^La palabra 1 de la frase de recuperación está mal escrita$/);
+  await expect(page.locator('#needed')).toContainText('La passkey o la frase de recuperación');
+  await expect(page.locator('#password')).toHaveValue(PASSWORD);
+  await context.close();
+  expect(errors).toEqual([]);
+});
+
 test('the owner changes the owner keys after a theft, and everyone follows', async ({ page }) => {
   test.setTimeout(90_000);
   const errors: string[] = [];
@@ -518,6 +584,162 @@ test('the owner changes the owner keys after a theft, and everyone follows', asy
   await page.click('#passkey-only');
   await expect(page.locator('#local-create')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('a first setup on the computer of the server shows the admin key, and encrypted projects have no tag', async ({ page, browser }) => {
+  test.setTimeout(60_000);
+  const free = createServer().listen(0, '127.0.0.1');
+  await once(free, 'listening');
+  const address = `http://127.0.0.1:${String((free.address() as AddressInfo).port)}`;
+  free.close();
+  const { ADMIN_API_KEY: unused, AGENTBOARD_ADMIN_KEY: unusedToo, ...clean } = process.env;
+  const setup = path.join(directory, 'setup');
+  const env = { ...clean, PORT: new URL(address).port, HOST: '127.0.0.1', DB_PATH: path.join(directory, 'first.db'), AGENTBOARD_SETUP_DIR: setup, AGENTBOARD_CLIENT_HOME: path.join(directory, 'first') };
+  const key = /admin-\S+/.exec(runKeysCommand(['first-start'], env, true).join('\n'))?.[0] ?? '';
+  const print = /([0-9A-F]{4} ){9}[0-9A-F]{4}/.exec(runKeysCommand(['fingerprint'], env, false).join('\n'))?.[0] ?? '';
+  processes.push(spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], { env, stdio: 'ignore' }));
+  await expect.poll(() => fetch(`${address}/login.html`).then(() => true, () => false), { timeout: 15_000 }).toBe(true);
+
+  // Nobody types the admin key: standard input is closed
+  const client = spawn(process.execPath, [...CLI, 'init', address], { env: { ...env, AGENTBOARD_SERVER_FINGERPRINT: print }, stdio: ['ignore', 'pipe', 'pipe'] });
+  processes.push(client);
+  let output = '';
+  for (const stream of [client.stdout, client.stderr]) stream.on('data', (data: Buffer) => { output += data.toString(); });
+  await expect.poll(() => /http\S+token=\S+/.exec(output)?.[0] ?? output, { timeout: 15_000 }).toMatch(/^http/);
+  expect(output).not.toContain(key);
+  await addAuthenticator(page);
+  await page.goto(/http\S+token=\S+/.exec(output)?.[0] ?? '');
+  await expect(page.locator('#first-key')).toHaveText(key);
+  await expect(page.locator('#intro')).toContainText('post-quantum');
+  const logo = page.getByRole('img', { name: 'Aionda' });
+  expect(await logo.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+  // Once the short animation is over, the server shows nothing readable
+  await expect(page.locator('#view-cipher')).toHaveText('q7Vx/T2mKe9Rb+Lw4Zs0uA==');
+  const home = page.getByRole('link', { name: 'aionda.com' });
+  await expect(home).toHaveAttribute('href', 'https://aionda.com');
+  await expect(home).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(page.locator('.door-footer p')).toHaveText('Agentboard is an open source project by Aionda.');
+  await expect(page.getByRole('link', { name: 'GitHub' })).toHaveAttribute('href', 'https://github.com/AiondaDotCom/agentboard');
+  for (const [colorScheme, width] of [['dark', 1280], ['light', 1280], ['light', 390], ['dark', 390]] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 800 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const selection = page.locator('.door header select');
+    expect((await selection.boundingBox())?.y).toBeLessThan(((await logo.boundingBox())?.y ?? 0) + 20);
+    await page.screenshot({ path: test.info().outputPath(`setup-${colorScheme}-${String(width)}.png`) });
+    await page.locator('.door-footer').screenshot({ path: test.info().outputPath(`footer-${colorScheme}-${String(width)}.png`) });
+  }
+  await page.emulateMedia({ media: 'print' });
+  await expect(page.locator('#sheet')).toBeVisible();
+  await expect(page.locator('.door-brand')).toBeHidden();
+  await page.screenshot({ path: test.info().outputPath('print.png') });
+  await page.emulateMedia({ media: null, colorScheme: 'light' });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.selectOption('[data-language-select]', 'de');
+  await expect(page.locator('#intro')).toContainText('Ende-zu-Ende');
+  await expect(page.locator('.door-footer p')).toHaveText('Agentboard ist ein Open-Source-Projekt von Aionda.');
+  await page.screenshot({ path: test.info().outputPath('intro.png') });
+  await page.fill('#new-password', PASSWORD);
+  await page.fill('#repeat-password', PASSWORD);
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const phrase = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', phrase);
+  // Not without having saved it
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#done')).toBeHidden();
+  await page.locator('#first-key-field').screenshot({ path: test.info().outputPath('first-key.png') });
+  await page.check('#first-key-saved');
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#done')).toBeVisible();
+  await expect(page.locator('#first-key')).toHaveText('');
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+  await expect(page.locator('#connect-claude')).toHaveText(/^claude mcp add -s user agentboard-encrypted -- npx -y @aiondadotcom\/agentboard-client@\S+ mcp --as claude-code$/);
+  await expect(page.locator('#connect-codex')).toHaveText(/^codex mcp add agentboard-encrypted -- npx -y \S+ mcp --as codex$/);
+  expect(JSON.parse(await page.locator('#connect-json').textContent() ?? '')).toMatchObject({ mcpServers: { 'agentboard-encrypted': { command: 'npx' } } });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.click('#copy-codex');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await page.locator('#connect-codex').textContent());
+  await page.screenshot({ path: test.info().outputPath('done.png'), fullPage: true });
+  await page.setViewportSize({ width: 360, height: 740 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.screenshot({ path: test.info().outputPath('done-small.png'), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.selectOption('[data-language-select]', 'en');
+  expect(fs.readdirSync(setup)).toEqual([]);
+
+  // The state comes from the project, and the name only from the person
+  await page.click('#continue');
+  const { origin } = new URL(page.url());
+  const create = async (name: string): Promise<string> => page.evaluate(async (given) => {
+    const response = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: given }) });
+    return ((await response.json()) as { id: string }).id;
+  }, name);
+  const id = await create('Plans (not encrypted)');
+  await create('Second');
+  await page.goto(`${origin}/`);
+  await expect(page.locator('#overview-tbody tr')).toHaveCount(2);
+  await expect(page.locator('.encryption-tag')).toHaveCount(0);
+  await page.goto(`${origin}/projects/${id}`);
+  await expect(page.locator('.board-project-title')).toHaveText('Plans (not encrypted)');
+  await expect(page.locator('.encryption-tag')).toHaveCount(0);
+  if (await page.locator('#language-welcome').isVisible()) await page.click('#language-continue');
+  await page.click('.board-project-rename');
+  // Somebody else is faster
+  await page.evaluate(async (project) => fetch(`/api/projects/${project}/name`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Faster', shown: 'Plans (not encrypted)' }) }), id);
+  await page.fill('#rename-name', 'Plans');
+  await page.click('#rename-form [type=submit]');
+  await expect(page.locator('#rename-error')).toContainText('“Faster”');
+  await page.click('#rename-form [type=submit]');
+  await expect(page.locator('.board-project-title')).toHaveText('Plans');
+  await expect(page.locator('#rename-dialog')).toBeHidden();
+  // All buttons of the settings have the same width and distance
+  await page.click('#settings-toggle');
+  const boxes = await page.locator('#settings-dialog .btn-logout').filter({ visible: true }).evaluateAll((buttons) => buttons.map((button) => { const { left, width, top, bottom } = button.getBoundingClientRect(); return { left, width, top, bottom }; }));
+  await page.locator('#settings-dialog').screenshot({ path: test.info().outputPath('settings.png') });
+  expect(boxes).toHaveLength(2);
+  const [upper, lower] = boxes as [typeof boxes[0], typeof boxes[0]];
+  expect([lower?.left, lower?.width]).toEqual([upper?.left, upper?.width]);
+  expect((lower?.top ?? 0) - (upper?.bottom ?? 0)).toBeCloseTo(10, 0);
+  await page.click('#settings-close');
+  // An agent on the computer of the owner, exactly as the text for it says
+  await page.click('#agent-count');
+  await page.fill('#local-invite input[name=name]', 'Claude Code');
+  await page.locator('#local-invite input[name=project]').first().check();
+  await page.click('#local-invite button[type=submit]');
+  const prompt = await page.locator('#local-code').textContent() ?? '';
+  await page.screenshot({ path: test.info().outputPath('prompt.png') });
+  const args = (/agentboard-client@\S+ (pair .+)/.exec(prompt)?.[1] ?? '').split(' ');
+  expect(args.slice(2)).toEqual(['--as', 'claude-code']);
+  const refused = run('first', ...args.slice(0, 2));
+  await refused.line(/add --as <name>/);
+  const pairing = run('first', ...args);
+  await pairing.line(/number \d{3} \d{3}/);
+  await page.click('[data-action=allow]');
+  await pairing.line(/Set up as "Claude Code".* mcp --as claude-code$/);
+  const { mcpServers } = JSON.parse(/\{[\s\S]*\}/.exec(prompt)?.[0] ?? '') as { mcpServers: Record<string, { args: string[] }> };
+  const agent = new Client({ name: 'test', version: '1' });
+  connections.push(agent);
+  await agent.connect(new StdioClientTransport({ command: process.execPath, args: [...CLI, ...mcpServers['agentboard-encrypted']?.args.slice(2) ?? []], env: environment('first'), stderr: 'ignore' }));
+  expect(JSON.stringify(await agent.callTool({ name: 'whoami', arguments: {} }))).toContain('Claude Code');
+  await page.locator('.local-connect > summary').first().click();
+  await page.locator('.local-connect .local-connect summary').click();
+  await page.locator('.local-connect .local-connect').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: test.info().outputPath('later.png') });
+  await page.click('dialog[open] [data-action=close]');
+  // The other pages with the same head
+  for (const file of ['owner-keys.html', 'restore.html', 'locked']) {
+    if (file === 'locked') await page.evaluate(() => fetch('/api/local/door/lock', { method: 'POST' }));
+    await page.goto(`${origin}/${file === 'locked' ? '' : file}`);
+    await expect(page.getByRole('img', { name: 'Aionda' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'aionda.com' })).toBeVisible();
+    await expect(page.locator('h1').filter({ visible: true }).first()).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath(`${file}.png`) });
+  }
+  const other = await browser.newContext();
+  expect((await other.request.post(`${address}/api/auth/login`, { data: { key } })).status()).toBe(200);
+  await other.close();
 });
 
 test('the local board is closed to everyone without its address', async ({ page, request }) => {
@@ -642,12 +864,14 @@ test('the owner takes over a readable project in the board, with its agents and 
     if (isError === true) throw new Error(content[0]?.text);
     return JSON.parse(content[0]?.text ?? '');
   };
-  const { id: oldId } = await old('create_project', { name: 'Readable project' });
+  const { id: oldId, columns: oldColumns } = await old('create_project', { name: 'Readable project' });
+  await old('update_project', { project_id: oldId, columns: oldColumns.map((column: { id: string; title: string }, index: number) => ({ ...column, instruction: index === 0 ? 'Clarify it first' : '' })) });
   const base = await old('create_ticket', { project_id: oldId, title: 'Base' });
   const top = await old('create_ticket', { project_id: oldId, title: 'Top', depends_on: [base.id] });
   await old('assign_ticket', { project_id: oldId, ticket_id: base.id, assignee_id: hermesId });
   await old('assign_ticket', { project_id: oldId, ticket_id: top.id, assignee_id: irisId });
   const target = { project_id: oldId, ticket_id: base.id };
+  await old('update_ticket', { ...target, priority: 'high' });
   await old('add_comment', { ...target, body: 'Old comment' });
   const draft = await old('save_html_draft', { ...target, title: 'Screen', html: '<h1>Old draft</h1>' });
   const shots: string[] = [];
@@ -743,6 +967,12 @@ test('the owner takes over a readable project in the board, with its agents and 
   await page.locator('.ticket-card', { hasText: 'Base' }).click();
   await expect(page.locator('#modal-comments')).toContainText('Taken over, not signed by the author: Hermes');
   await expect(page.locator('#modal-comments')).toContainText('Old comment');
+  await page.locator('[data-tab=history]').click();
+  const change = page.locator('#modal-revisions .modal-revision', { hasText: 'high' });
+  await expect(change).toContainText('Taken over, not signed by the author: Hermes');
+  await expect(change.locator('.modal-revision-agent')).toHaveText('Hermes');
+  await shoot(page, 'history');
+  await page.locator('[data-tab=comments]').click();
   await expect(page.frameLocator('#ticket-drafts iframe').getByRole('heading')).toHaveText('Old draft');
   await expect(page.locator('#ticket-drafts')).toContainText('Not yet approved by user');
   await expect(page.locator('#ticket-drafts')).toContainText('That approval was not signed and does not count here');
@@ -755,6 +985,7 @@ test('the owner takes over a readable project in the board, with its agents and 
   const { data } = await hermes('list_tickets', { project_id: projectId });
   const [newBase, newTop] = ['Base', 'Top'].map((title) => data.find((ticket: { title: string }) => ticket.title === title));
   expect(newBase).toMatchObject({ assigneeId: hermesId });
+  expect(await hermes('get_ticket', { project_id: projectId, ticket_id: newBase.id })).toMatchObject({ columnInstruction: 'Clarify it first' });
   expect(newTop).toMatchObject({ assigneeId: irisId, dependsOn: [newBase.id] });
   await iris('add_comment', { project_id: projectId, ticket_id: newBase.id, body: 'Taken over, not signed by the author: Hermes' });
   await expect(page.locator('#modal-comments .modal-comment')).toHaveCount(2);
@@ -798,6 +1029,19 @@ test('the owner takes over a readable project in the board, with its agents and 
   await expect(box).toContainText(/Deleted/);
   await box.getByRole('button', { name: 'Back to the list' }).click();
   await expect(box).toContainText('All projects of the server are encrypted.');
+  await box.getByRole('button', { name: 'Close dialog' }).click();
+
+  // --- The admin key can be changed here as well. This server gets its key from the environment and says so
+  await page.locator('#settings-toggle').first().click();
+  await page.click('#change-admin-key');
+  await expect(page.locator('#admin-key-new')).toHaveText(/^admin-[0-9a-f]{64}$/);
+  await expect(page.locator('#admin-key-everywhere')).toBeHidden();
+  await page.fill('#admin-key-current', ADMIN_KEY);
+  await page.locator('#admin-key-form input[required][type=checkbox]').check();
+  await shoot(page, 'admin-key');
+  await page.click('#admin-key-form [type=submit]');
+  await expect(page.locator('#admin-key-error')).toContainText('ADMIN_API_KEY');
+
   // The admin key was for one step only
   const kept = fs.readdirSync(path.join(directory, 'owner')).filter((name) => name.endsWith('.json')).map((name) => fs.readFileSync(path.join(directory, 'owner', name), 'utf8')).join('');
   expect(kept).not.toContain(ADMIN_KEY);

@@ -202,9 +202,9 @@ async function claim(api: Api, pairingId: string, secretKeys: SecretKeys): Promi
  */
 export async function pairAgent(store: Store, code: string, show: (text: string) => void, pollEvery = 1000, askFingerprint?: () => Promise<string>): Promise<Identity> {
   const { server, serverKey, owner, pairingId, secret } = parsePairingCode(code.trim());
-  if (store.read('owner.json') !== undefined) throw new Error('This computer is set up for the owner. An agent needs its own directory in AGENTBOARD_CLIENT_HOME');
+  if (store.read('owner.json') !== undefined) throw new Error('This computer is set up for the owner. An agent needs its own keys: add --as <name> to the command, for example --as codex');
   const existing = store.identity();
-  const refuse = (): never => { throw new Error(`This computer is already set up for ${existing?.server ?? ''}. A code cannot change that. Use another AGENTBOARD_CLIENT_HOME for a second setup`); };
+  const refuse = (): never => { throw new Error(`This computer is already set up for ${existing?.server ?? ''}. A code cannot change that. For a second setup, add --as <name> to the command`); };
   if (existing !== undefined && (existing.role === 'owner' || existing.server !== server || existing.serverKey !== serverKey)) refuse();
   const api = new Api(server, serverKey, {}, pairingId);
   const route = `/pairings/${pairingId}`;

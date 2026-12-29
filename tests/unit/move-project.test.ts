@@ -360,7 +360,7 @@ describe('Move ticket to another project – REST', () => {
       .send({ target_project_id: target });
 
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ projectId: target, column: 'backlog' });
+    expect(res.body).toMatchObject({ projectId: target, column: 'concept_backlog' });
   });
 
   it('POST .../project honours an explicit column and maps errors', async () => {

@@ -114,6 +114,14 @@ describe('building the board from signed entries', () => {
     expect(forge.state.tickets.get(T2)?.column).toBe('doing');
   });
 
+  it('lets a ticket wait in every column in front of the work', () => {
+    const columns = ['todo', 'idea', 'in_progress', 'done'];
+    forge.do(owner, { kind: 'project.update', id: forge.state.projectId, texts: { 'column:idea': 'Idea', 'column:in_progress': 'Work' }, values: { columns } });
+    forge.do(hermes, ticket(T1), ticket(T2, { dependsOn: [T1] }));
+    forge.do(hermes, change(T2, { column: 'idea' }));
+    refused(hermes, [change(T2, { column: 'in_progress' })], /one of these columns: todo, idea/);
+  });
+
   it('gives a group to one agent until its tickets are finished', () => {
     forge.do(hermes, ticket(T1, { group: 'web', assignee: 'agent-hermes' }), ticket(T2, { group: 'web' }));
     refused(iris, [change(T2, { assignee: 'agent-iris' })], /already belongs/);
@@ -132,6 +140,11 @@ describe('project settings', () => {
     expect(forge.state.sealed['column:doing']?.version).toBe(2);
   });
 
+  it('keeps an instruction for each column', () => {
+    forge.do(hermes, { kind: 'project.update', texts: { 'instruction:doing': 'Build it' } });
+    expect(forge.state.sealed['instruction:doing']).toMatchObject({ version: 1 });
+  });
+
   it.each<[string, Wish, RegExp]>([
     ['one column', { kind: 'project.update', values: { columns: ['todo'] } }, /2 to 20/],
     ['no list', { kind: 'project.update', values: { columns: 'todo' } }, /2 to 20/],
@@ -139,6 +152,7 @@ describe('project settings', () => {
     ['a bad column id', { kind: 'project.update', values: { columns: ['todo', 'Not ok'] } }, /2 to 20/],
     ['an untitled column', { kind: 'project.update', values: { columns: ['todo', 'new'] } }, /name for the project and every column/],
     ['a title without its column', { kind: 'project.update', texts: { 'column:new': 'New' } }, /Unknown project field/],
+    ['an instruction without its column', { kind: 'project.update', texts: { 'instruction:new': 'x' } }, /Unknown project field/],
     ['another text', { kind: 'project.update', texts: { secret: 'x' } }, /Unknown project field/],
     ['another value', { kind: 'project.update', values: { owner: 'x' } }, /Unknown project field/],
   ])('refuses %s', (_name, wish, reason) => { refused(hermes, [wish], reason); });
