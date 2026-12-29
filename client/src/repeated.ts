@@ -1,5 +1,5 @@
 import type { Entry } from '../../src/e2e/entry.js';
-import { BoardRuleError } from '../../src/e2e/board.js';
+import { BoardRuleError, isObjectId } from '../../src/e2e/board.js';
 import { ServerError } from './connection.js';
 import type { Tool } from './mcp.js';
 import type { Ids, Operation, PlainOperations } from './plain-operations.js';
@@ -71,19 +71,23 @@ async function present(project: Project, seq: number, { op, args }: Operation, i
 
 /**
  * Creates an encrypted project once, although the answer may get lost. Its ids are remembered before the
- * first attempt, so the same call finds the project again instead of making another one.
+ * first attempt, so the same call finds the project again instead of making another one. A page names its
+ * requests itself: then the project gets that id, and nothing has to be remembered.
  */
 export async function createOnce(workspace: Workspace, calls: PlainOperations, args: Operation['args'], create: (ids: Ids & { readonly objectId: string }) => Promise<Project>): Promise<{ project: Project; isRepeated: boolean }> {
-  const [begun] = await calls.begin([{ op: 'create_project', args }], '');
+  const { request_id: named } = args;
+  const isNamed = typeof named === 'string' && isObjectId(named);
+  const [begun] = isNamed ? [{ operationId: named, objectId: named, by: '', isReused: true }] : await calls.begin([{ op: 'create_project', args }], '');
   const ids = begun as Ids & { readonly objectId: string };
   try {
     const isRepeated = ids.isReused && (await workspace.ids()).listed.has(ids.objectId);
     const project = isRepeated ? await workspace.open(ids.objectId) : await create(ids);
     if (isRepeated) await workspace.signDirectory();
-    await calls.finish([ids]);
+    if (!isNamed) await calls.finish([ids]);
     return { project, isRepeated };
   } catch (error) {
-    await (ids.isReused || !isRefusal(error) ? calls.release([ids]) : calls.finish([ids]));
+    // What the server says about a refusal is not certain. Trying again with the same ids does no harm
+    if (!isNamed) await (ids.isReused || !(error instanceof BoardRuleError) ? calls.release([ids]) : calls.finish([ids]));
     throw error;
   }
 }

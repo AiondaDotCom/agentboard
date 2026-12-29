@@ -57,9 +57,15 @@ const updateOf = ({ description, column, group, blocked_reason, depends_on, prio
 
 /** The tools of the board, with the same names and arguments as on the server. */
 export function boardTools(workspace: Workspace, find: (id: string) => Promise<Project> = (id): Promise<Project> => workspace.open(id), previews = new PreviewServer(), calls = new PlainOperations(workspace.store)): Record<string, Tool> {
-  const open = async (id: string): Promise<Project> => {
+  const openAny = async (id: string): Promise<Project> => {
     const opened = await find(id);
     if (opened.state.deleted !== null) throw new BoardRuleError('not_found', 'Project not found');
+    return opened;
+  };
+  /** For everything about the content. */
+  const open = async (id: string): Promise<Project> => {
+    const opened = await openAny(id);
+    opened.requireKnownRules();
     return opened;
   };
   const describeProject = (opened: Project): ReturnType<typeof projectView> => ({ ...projectView(opened), encrypted: true, ...(opened.warning === null ? {} : { warning: opened.warning }) });
@@ -94,7 +100,7 @@ export function boardTools(workspace: Workspace, find: (id: string) => Promise<P
       return [...usable, ...[...workspace.problems].map(([id, problem]) => ({ id: PROJECT_ID.test(id) ? id : 'not a valid id', error: told(problem) }))];
     }),
     get_project: tool('Get a project with its columns and their instructions for agents', project, async ({ project_id }) => {
-      const opened = await open(project_id);
+      const opened = await openAny(project_id);
       return { ...showProject(opened), ...uncounted(opened) };
     }),
     create_project: tool('Create an encrypted project (owner only)', { name: z.string(), description: z.string().optional(), columns, encrypted: z.boolean().default(true) }, async (args) => {
@@ -113,7 +119,7 @@ export function boardTools(workspace: Workspace, find: (id: string) => Promise<P
       return showProject(opened);
     }),
     delete_project: tool('Delete a project: hides it with all its tickets. The owner can restore it. Read it first with get_project and pass its `version_id` as expected_version. Any later change in the project, also of its tickets, gets in the way.', { ...project, ...readProject('If anything has happened in the project since, nothing is deleted.') }, async ({ project_id, expected_version }) => {
-      const opened = await open(project_id);
+      const opened = await openAny(project_id);
       await opened.delete(checkProject(opened, expected_version));
       return { deleted: true };
     }),

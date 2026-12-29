@@ -3,7 +3,7 @@ import { boundsOf, isObjectId, unfinishedDependencies, type BoardState, type Boa
 import type { Entry } from '../../src/e2e/entry.js';
 import { reopenColumn } from '../../src/columns.js';
 import type { ColumnDef } from '../../src/types.js';
-import { checkColumns, checkName, checkFields, checkTicket, withVersion, type Expected } from './expected.js';
+import { checkColumns, checkName, checkFields, checkTicket, withProjectVersion, withVersion, type Expected } from './expected.js';
 import type { PlainOperations } from './plain-operations.js';
 import type { NewTicket, Project, TicketUpdate } from './project.js';
 import { deletionState, UncertainError } from './repeated.js';
@@ -87,12 +87,12 @@ export function ticketRoutes(app: Express, base: string, answer: (work: (req: Re
     const project = projectOf(req);
     const { name, shown } = req.body as { name?: string; shown?: string };
     await project.updateProject({ name: (name ?? '').trim() }, checkName(project, shown));
-    return projectView(project);
+    return withProjectVersion(project, projectView(project));
   }));
   app.put(`${base}/columns`, answer(async (req) => {
     const project = projectOf(req);
     const { columns, shown } = req.body as { columns: ColumnDef[]; shown?: ColumnDef[] };
     await project.updateProject({ columns }, checkColumns(project, shown));
-    return projectView(project);
+    return withProjectVersion(project, projectView(project));
   }));
 }

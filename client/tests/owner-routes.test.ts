@@ -87,7 +87,7 @@ it('names projects from which a computer could not be removed', async () => {
   const { phrase } = (await laptop('GET', '/api/local/door')).body.offer;
   await laptop('POST', '/api/local/door/protect', { password: 'correct-Horse7battery staple', phrase, passkeys: [] });
   const { body: project } = await laptop('POST', '/api/projects', { name: 'Secret' });
-  await laptop('DELETE', `/api/projects/${String(project.id)}`);
+  expect((await laptop('DELETE', `/api/projects/${String(project.id)}`, { expected_version: project.version_id })).status).toBe(200);
   const { body: second } = await laptop('POST', '/api/projects', { name: 'Second' });
   server.tamper = (req, answer): unknown => (req.path.includes(second.id) ? { nonsense: true } : answer);
   const answer = await laptop('DELETE', '/api/local/owner/computers/unknown');

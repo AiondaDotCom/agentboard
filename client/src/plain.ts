@@ -1,6 +1,6 @@
 import type { BatchOperationResult, Project as PlainProject } from '../../src/types.js';
 import { ServerError } from './connection.js';
-import { isWorthAnotherAttempt, isWrite, PlainOperations, type Ids, type Operation } from './plain-operations.js';
+import { isWorthAnotherAttempt, isWrite, PlainOperations, requireAgent, type Ids, type Operation } from './plain-operations.js';
 import { TamperError, type Workspace } from './project.js';
 import { REPEATED, SAME_CALL, saidByServer, told } from './repeated.js';
 
@@ -160,6 +160,7 @@ export class PlainProjects {
   /** Repeats after a lost connection. The ids make sure that everything is executed once. */
   private async send(wires: readonly Wire[]): Promise<BatchOperationResult[]> {
     const operations = wires.map(({ op, args, ids }) => ({ op, args, ...(ids === undefined ? {} : { operation_id: ids.operationId, object_id: ids.objectId, data_set: ids.dataSet }) }));
+    requireAgent();
     for (let attempt = 1; ; attempt++) {
       try {
         const { results } = await this.workspace.api.request<{ results: BatchOperationResult[] }>('POST', '/api/batch', { operations });

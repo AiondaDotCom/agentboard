@@ -36,7 +36,7 @@ import { Previews } from './previews.js';
 import { TamperError, type Project, type Workspace } from './project.js';
 import type { Identity } from './store.js';
 import { activityViews, agentOf, changeOf, commentViews, deletedTicketViews, projectView, refusedViews, revisionViews, ticketView, ticketViews } from './view.js';
-import { ConflictError, withVersion } from './expected.js';
+import { checkProject, ConflictError, withProjectVersion, withVersion } from './expected.js';
 import { createOnce } from './repeated.js';
 import { takeOverRoutes, TakeOverRuns } from './take-over-runs.js';
 import { PlainOperations } from './plain-operations.js';
@@ -373,31 +373,38 @@ export class LocalUi {
       if (project === undefined) throw new BoardRuleError('not_found', 'Project not found');
       return project;
     };
+    /** For everything about the content. */
+    const readable = (req: Request): Project => {
+      const project = find(req);
+      project.requireKnownRules();
+      return project;
+    };
     const ticket = (req: Request): [Project, ReturnType<Project['requireTicket']>] => {
       const project = find(req);
       return [project, project.requireTicket(String(req.params['ticketId']))];
     };
     const base = '/api/projects/:id';
-    app.get('/api/projects', this.answer(() => this.projects.map(projectView)));
+    const show = (project: Project): object => withProjectVersion(project, projectView(project));
+    app.get('/api/projects', this.answer(() => this.projects.map(show)));
     app.post('/api/projects', this.answer(async (req) => {
       const { name, description } = req.body as { name?: string; description?: string };
       const { project, isRepeated } = await createOnce(this.workspace, new PlainOperations(this.workspace.store), req.body as Record<string, unknown>, (ids) => this.workspace.create(name ?? '', description ?? '', DEFAULT_COLUMNS, [], undefined, ids));
       if (!this.followed.has(project.id)) for (const entry of project.entries) this.publish(project, entry);
       this.follow(project);
-      return { ...projectView(project), ...(isRepeated ? { repeated: true } : {}) };
+      return { ...show(project), ...(isRepeated ? { repeated: true } : {}) };
     }));
-    app.get(base, this.answer((req) => projectView(find(req))));
-    app.delete(base, this.answer((req) => find(req).delete()));
-    ticketRoutes(app, base, (work) => this.answer(work), find, ticket, () => new PlainOperations(this.workspace.store));
+    app.get(base, this.answer((req) => show(find(req))));
+    app.delete(base, this.answer((req) => { const project = find(req); return project.delete(checkProject(project, (req.body as { expected_version?: string }).expected_version)); }));
+    ticketRoutes(app, base, (work) => this.answer(work), readable, ticket, () => new PlainOperations(this.workspace.store));
     app.get(`${base}/uncounted`, this.answer((req) => refusedViews(find(req))));
     app.get(`${base}/activity`, this.answer((req) => { const project = find(req); return project.entries.flatMap((entry) => activityViews(project, entry)).reverse(); }));
 
     app.get(`${base}/tickets/:ticketId/comments`, this.answer((req) => commentViews(...ticket(req))));
     app.get(`${base}/tickets/:ticketId/revisions`, this.answer((req) => revisionViews(...ticket(req))));
     attachmentRoutes(app, `${base}/tickets/:ticketId`, this.previews, (work) => this.answer(work), ticket);
-    app.get(`${base}/trash`, this.answer((req) => { const project = find(req); return deletedTicketViews(project).map((view) => withVersion(project, view)); }));
+    app.get(`${base}/trash`, this.answer((req) => { const project = readable(req); return deletedTicketViews(project).map((view) => withVersion(project, view)); }));
     app.get(`${base}/trash/:ticketId`, this.answer((req) => {
-      const project = find(req);
+      const project = readable(req);
       const deleted = project.state.tickets.get(String(req.params['ticketId']));
       if (!deleted?.deleted) throw new BoardRuleError('not_found', 'Deleted ticket not found');
       return { ticket: withVersion(project, ticketView(project, deleted)), comments: commentViews(project, deleted), revisions: revisionViews(project, deleted), ...attachmentTitles(deleted) };
@@ -465,7 +472,7 @@ export class LocalUi {
     app.post('/api/admin/key', this.answer((req) => this.workspace.api.request('POST', '/api/admin/key', { new_key: (req.body as { new_key?: unknown }).new_key }, { 'X-Admin-Key': String(req.headers['x-admin-key'] ?? '') })));
     app.delete('/api/trash/:id', this.answer((req) => purgeProject(this.workspace, deleted(req), deletionOf(req), (req.body as { accept_only_here?: string }).accept_only_here)));
 
-    app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? null, outdated: this.workspace.outdated })));
+    app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? this.projects.find(({ isOutdated, state }) => !isOutdated && state.stuck !== null)?.state.stuck ?? null, outdated: this.workspace.outdated })));
     app.get('/api/local/server-agents', this.answer(() => this.invitable()));
     const invitations = ['/api/local/invitations', `${RESTORE_ROUTES}/invitations`];
     app.post(invitations, this.answer(async (req) => {

@@ -6,7 +6,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { PNG } from 'pngjs';
 import { EVENTS, pubsub } from '../../src/graphql/pubsub.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
-import { deleteDiagram, saveDiagram, saveDraft } from '../src/attachments.js';
+import { ValidationError } from '../../src/services/errors.js';
+import { approveDraft, deleteDiagram, saveDiagram, saveDraft } from '../src/attachments.js';
 import { createMcpServer } from '../src/mcp.js';
 import { PlainOperations, type Operation } from '../src/plain-operations.js';
 import type { Project, Workspace } from '../src/project.js';
@@ -144,6 +145,15 @@ describe('changing a project', () => {
     expect(await asHermes('delete_project', { expected_version: (await read()).version_id })).toMatchObject({ deleted: true });
   });
 
+  it('Mitglied geändert: does not delete it after a change that no activity names', async () => {
+    const { version_id: version } = await read();
+    await project.sync();
+    await project.changeMembers((members) => members.filter(({ agentId }) => agentId !== iris.identity.agentId));
+    const { changes, project: present } = await refusal(asHermes('delete_project', { expected_version: version }));
+    expect(changes).toEqual([{ ticketId: null, agentId: null, details: 'Changed the members or keys of the project' }]);
+    expect(await asHermes('delete_project', { expected_version: present.version_id })).toMatchObject({ deleted: true });
+  });
+
   it('names the version in a batch that exists once it is saved', async () => {
     const { version_id: version } = await read();
     const run = async (...operations: [string, Args][]): Promise<any[]> => asHermes('batch', { operations: operations.map(([op, args]) => ({ op, args: { ...target, ...args } })) }); // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -266,6 +276,128 @@ describe('a lost answer', () => {
   });
 });
 
+describe('sending', () => {
+  const isEntry = (method: string, route: string): boolean => method === 'POST' && route.endsWith('/entries');
+
+  it('Projekt abgelehnt, aber gespeichert: looks for a new project after a refusal, and keeps its id if it cannot', async () => {
+    const asOwner = await connect(owner);
+    const { e2e } = server.service;
+    const create = e2e.create.bind(e2e);
+    const count = async (name: string): Promise<number> => (await owner.refresh()).filter(({ state }) => state.texts['name'] === name).length;
+    const refuse = (): void => { vi.spyOn(e2e, 'create').mockImplementationOnce((...given) => { create(...given); throw new ValidationError('No'); }); };
+    refuse();
+    expect(await asOwner('create_project', { name: 'New' })).toMatchObject({ name: 'New' });
+    expect(await count('New')).toBe(1);
+    // It also hides what it has saved
+    refuse();
+    server.tamper = (req, answer): unknown => (req.method === 'GET' && req.originalUrl.includes('/entries') ? null : answer);
+    await expect(asOwner('create_project', { name: 'Other' })).rejects.toThrow(/may have been saved or not/);
+    server.tamper = undefined;
+    expect(await asOwner('create_project', { name: 'Other' })).toMatchObject({ repeated: true, result: { name: 'Other' } });
+    expect(await count('Other')).toBe(1);
+    // An honest refusal
+    vi.spyOn(e2e, 'create').mockImplementationOnce(() => { throw new ValidationError('No'); });
+    await expect(asOwner('create_project', { name: 'Third' })).rejects.toThrow(/^The server says: No$/);
+    expect(await asOwner('create_project', { name: 'Third' })).toMatchObject({ name: 'Third' });
+  });
+
+  it('Frist läuft beim Neuladen ab: does not send again after a conflict', async () => {
+    await asHermes('get_ticket');
+    const { api } = hermes;
+    const request = api.request.bind(api);
+    const now = Date.now.bind(Date);
+    let later = 0;
+    let writes = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + later);
+    vi.spyOn(api, 'request').mockImplementation(async (method, route, ...rest) => {
+      if (isEntry(method, route)) {
+        writes++;
+        if (writes === 1) { await (await iris.open(project.id)).createTicket({ title: 'Faster' }); later = 19_000; }
+      } else if (writes === 1) later = 25_000;
+      return await request(method, route, ...rest) as never;
+    });
+    await expect(asHermes('create_ticket', { title: 'Mine' })).rejects.toThrow(/Nothing was changed.*again/s);
+    expect(writes).toBe(1);
+  });
+
+  it('Spät, aber zum ersten Mal: is never refused because of the time', async () => {
+    await asHermes('get_ticket');
+    const { api } = hermes;
+    const request = api.request.bind(api);
+    const now = Date.now.bind(Date);
+    let later = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + later);
+    vi.spyOn(api, 'request').mockImplementation(async (...given) => { later = 25_000; return await request(...given) as never; });
+    expect(await asHermes('create_ticket', { title: 'Mine' })).toMatchObject({ title: 'Mine' });
+  });
+
+  it.each(['encrypted', 'readable'])('Abbruch beim Warten: sends nothing any more (%s)', async (kind) => {
+    const { api, directory, store } = hermes;
+    const request = api.request.bind(api);
+    let go = (): void => undefined;
+    const gate = new Promise<void>((resolve) => { go = resolve; });
+    const isBegun = (): boolean => ((store.read('plain-operations.json') as unknown[] | undefined) ?? []).length > 0;
+    let writes = 0;
+    await asHermes('list_projects');
+    vi.spyOn(api, 'request').mockImplementation(async (method, route, body, ...rest) => {
+      if (isEntry(method, route) || JSON.stringify(body ?? null).includes('"create_project"')) writes++;
+      else if (kind === 'encrypted' && isBegun()) await gate;
+      return await request(method, route, body, ...rest) as never;
+    });
+    const created = directory.created.bind(directory);
+    vi.spyOn(directory, 'created').mockImplementation(async (...given) => { await gate; await created(...given); });
+    const [client] = clients;
+    const call = kind === 'encrypted' ? { name: 'create_ticket', arguments: { project_id: project.id, title: 'One' } } : { name: 'create_project', arguments: { name: 'Open', encrypted: false } };
+    await expect(client?.callTool(call, undefined, { timeout: 500 })).rejects.toThrow(/timed out/);
+    expect(isBegun()).toBe(true);
+    go();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(writes).toBe(0);
+  });
+});
+
+describe('a project with newer rules', () => {
+  const newer = /newer rules.*Update agentboard-client/;
+  let draftId: string;
+
+  beforeEach(async () => {
+    draftId = (await asIris('save_html_draft', { title: 'Screen', html: '<p>Secret</p>' })).id as string;
+    await asIris('create_ticket', { title: 'Second' });
+    await project.sync();
+    await submit(owner, project, { admin: { rules: 2 } });
+  });
+
+  it('shows no content to agents and takes none', async () => {
+    for (const [tool, args] of [['get_ticket', {}], ['list_tickets', {}], ['get_comments', {}], ['get_ticket_history', {}], ['list_html_drafts', {}], ['get_html_draft', { draft_id: draftId, version: 1 }], ['add_comment', { body: 'x' }], ['create_ticket', { title: 'x' }], ['update_project', { name: 'x' }]] as const) {
+      await expect(asHermes(tool, args), tool).rejects.toThrow(newer);
+    }
+    const shown = await asHermes('get_project');
+    expect(shown).toMatchObject({ id: project.id, name: project.id, columns: [], warning: expect.stringMatching(newer) as string });
+    expect((await asHermes('list_projects'))[0]).toMatchObject({ id: project.id, name: project.id, warning: expect.stringMatching(newer) as string });
+    // The entry without content still counts for everyone
+    expect(await asHermes('delete_project', { expected_version: shown.version_id })).toMatchObject({ deleted: true });
+  });
+
+  it('takes no content from the owner either, who can still change members, delete and restore', async () => {
+    await project.sync();
+    const { seq } = project.state.head;
+    const draft = { ticketId: target.ticket_id, id: draftId, version: 1 };
+    await expect(approveDraft(project, draft)).rejects.toThrow(newer);
+    await expect(project.createTicket({ title: 'x' })).rejects.toThrow(newer);
+    await expect(project.updateProject({ name: 'x' })).rejects.toThrow(newer);
+    await expect(project.restoreTicket(target.ticket_id)).rejects.toThrow(newer);
+    await expect(project.purgeTicket(target.ticket_id, project.state.head)).rejects.toThrow(newer);
+    expect(() => project.requireTicket(target.ticket_id)).toThrow(newer);
+    expect([project.state.head.seq, project.state.tickets.size, project.changesAt(2)]).toEqual([seq, 0, []]);
+    await project.changeMembers((members) => members.filter(({ agentId }) => agentId !== iris.identity.agentId));
+    expect(project.state.members.some(({ agentId }) => agentId === iris.identity.agentId)).toBe(false);
+    await project.delete();
+    expect(project.state.deleted).not.toBeNull();
+    await project.restore();
+    expect(project.state.deleted).toBeNull();
+  });
+});
+
 describe('the answer of a batch', () => {
   const image = { png_base64: PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64'), width: 390, height: 200, theme: 'light' };
 
@@ -337,6 +469,12 @@ describe('the local board', () => {
     for (const body of [first, first, second]) expect((await call('POST', `${one}/comments`, body)).status).toBe(200);
     expect((await call('GET', `${one}/comments`)).body).toHaveLength(3);
 
+    // The same for a project
+    const named = { name: 'Named', request_id: randomUUID() };
+    const { body: made } = await raw('POST', '/api/projects', named);
+    expect(await raw('POST', '/api/projects', named)).toMatchObject({ status: 200, body: { id: made.id, repeated: true } });
+    expect((await raw('POST', '/api/projects', { ...named, request_id: randomUUID() })).body.id).not.toBe(made.id);
+
     const wanted = { name: 'Fresh' };
     await losing(async () => { expect((await raw('POST', '/api/projects', wanted)).status).toBe(502); }, '/projects');
     expect(await raw('POST', '/api/projects', wanted)).toMatchObject({ status: 200, body: { name: 'Fresh', repeated: true } });
@@ -370,6 +508,28 @@ describe('the local board', () => {
     const { version_id: version } = (await call('GET', '/trash')).body[0];
     expect(version).toEqual(expect.any(String));
     expect((await call('GET', `/trash/${target.ticket_id}`)).body.ticket.version_id).toBe(version);
+  });
+
+  it('deletes a project only as it was shown', async () => {
+    const [listed] = (await raw('GET', '/api/projects')).body;
+    expect((await call('GET', '')).body.version_id).toBe(listed.version_id);
+    await asHermes('add_comment', { body: 'Wait' });
+    await project.sync();
+    for (const wrong of [undefined, listed.version_id]) expect(await call('DELETE', '', { expected_version: wrong })).toMatchObject({ status: 409, body: { code: 'version_conflict', present: { project: { id: project.id } } } });
+    const { version_id: version } = (await call('GET', '')).body;
+    expect((await call('DELETE', '', { expected_version: version })).status).toBe(200);
+    expect(project.state.deleted).not.toBeNull();
+  });
+
+  it('Neuere Regeln: says why a project shows nothing', async () => {
+    await submit(owner, project, { admin: { rules: 2 } });
+    await project.sync();
+    expect((await call('GET', '')).body).toMatchObject({ name: project.id, columns: [] });
+    for (const route of ['/tickets', `/tickets/${target.ticket_id}`, '/trash']) expect(await call('GET', route)).toMatchObject({ status: 403, body: { error: expect.stringMatching(/newer rules/) as string } });
+    expect((await raw('GET', '/api/search?q=one')).body).toEqual([]);
+    // The page shows this above everything
+    expect((await raw('GET', '/api/local/status')).body.problem).toMatch(/newer rules/);
+    expect((await call('DELETE', '', { expected_version: (await call('GET', '')).body.version_id })).status).toBe(200);
   });
 
   it('shows the present process diagram if the one to be deleted was changed', async () => {
