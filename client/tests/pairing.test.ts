@@ -67,7 +67,7 @@ describe('pairing', () => {
 
   it('keeps the agent when it is set up again on another computer', async () => {
     const first = await server.agent(owner, 'Iris', [project.id]);
-    const member = project.state.list?.members[0];
+    const member = project.state.members[0];
     invitation = new Invitation(owner, { id: first.identity.agentId as string, name: 'Iris' }, [project.id]);
     await invitation.start();
     const { done } = pair('Iris-new');
@@ -75,8 +75,8 @@ describe('pairing', () => {
     await invitation.approve();
     expect(await done).toMatchObject({ agentId: first.identity.agentId });
     await project.sync();
-    expect(project.state.list?.members).toHaveLength(1);
-    expect(project.state.list?.members[0]?.keys).not.toEqual(member?.keys);
+    expect(project.state.members).toHaveLength(1);
+    expect(project.state.members[0]?.keys).not.toEqual(member?.keys);
     expect(project.state.epoch).toBe(2);
   });
 
@@ -92,7 +92,7 @@ describe('pairing', () => {
     expect(await done).toMatchObject({ agentId: id, name: 'Old one' });
     expect(server.service.getAgentByApiKey(apiKey)).toBeUndefined();
     expect(owner.prepared.list()).toMatchObject([{ agentId: id, name: 'Old one' }]);
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
     // Only what the owner signed counts, also in the own file
     const file = server.store('owner');
     const [stored] = file.read('prepared-agents.json') as { keys: unknown; approval: object }[];
@@ -120,7 +120,7 @@ describe('pairing', () => {
     expect(fresh.notes).toEqual([]);
     await expect(removeAgent(office, id)).rejects.toThrow(new RegExp(`may still have access.*${hidden.id}`, 's'));
     await project.sync();
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
   });
 
   it('Server fällt mitten in der Freigabe aus: says in which projects the old key is left, and gives out no new one', async () => {
@@ -144,7 +144,7 @@ describe('pairing', () => {
       const setMembers = project.setMembers.bind(project);
       vi.spyOn(project, 'setMembers').mockImplementationOnce(async (members) => { await work(); return setMembers(members); });
     };
-    const names = (): string[] | undefined => project.state.list?.members.map(({ name }) => name).sort();
+    const names = (): string[] | undefined => project.state.members.map(({ name }) => name).sort();
     const { done } = pair('Hermes');
     await request();
     meanwhile(() => office.changeMembers((members) => members.filter(({ name }) => name !== 'Iris')));
@@ -168,7 +168,7 @@ describe('pairing', () => {
     const [now] = owner.prepared.list();
     for (const each of [project, other]) {
       await each.sync();
-      expect(each.state.list?.members).toEqual([now]);
+      expect(each.state.members).toEqual([now]);
     }
   });
 
@@ -196,7 +196,7 @@ describe('pairing', () => {
     await invitation.approve();
     await done;
     await other.sync();
-    expect(other.state.list?.members).toEqual(owner.prepared.list());
+    expect(other.state.members).toEqual(owner.prepared.list());
   });
 
   it('refuses when the server answers with another agent or another name', async () => {
@@ -213,7 +213,7 @@ describe('pairing', () => {
     pair('Thief', formatPairingCode({ ...parsed, secret: newPairingSecret() }));
     await expect(request()).rejects.toThrow(/Someone without the code/);
     await expect(invitation.check()).rejects.toThrow(/used or has expired/);
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
   });
 
   it('refuses when the server exchanges keys or values', async () => {
@@ -223,7 +223,7 @@ describe('pairing', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     server.tamper = (req, answer: any): unknown => { if (isStatus(req.path)) answer.request.keys = publicKeys; return answer; };
     await expect(invitation.approve()).rejects.toThrow(/exchanged/);
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
   });
 
   it('does not let the first message be exchanged after the owner has answered', async () => {
@@ -244,7 +244,7 @@ describe('pairing', () => {
     };
     await expect(request()).rejects.toThrow(/exchanged/);
     await expect(invitation.approve()).rejects.toThrow();
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
   });
 
   it('refuses an agent id that is none', async () => {

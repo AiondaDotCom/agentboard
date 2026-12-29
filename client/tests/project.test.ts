@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Request } from 'express';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
-import type { Entry } from '../../src/e2e/entry.js';
+import { signCard, type Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { serverAddress } from '../src/api.js';
 import { OwnerDoor } from '../src/owner.js';
@@ -364,5 +365,66 @@ describe('the local copy', () => {
   it('reports a damaged file instead of ignoring it', () => {
     fs.writeFileSync(path.join(server.directory, 'owner/identity.json'), '{');
     expect(() => server.store('owner').identity()).toThrow();
+  });
+});
+
+describe('what the server can read', () => {
+  it('has no group, priority, column, kind of work or title in it', async () => {
+    const base = await project.createTicket({ title: 'Base-title' });
+    const id = await project.createTicket({ title: 'Secret-title', group: 'geheime-gruppe', priority: 'critical', workType: 'judgment', blockedReason: 'Secret-reason', dependsOn: [base] });
+    await project.updateTicket(id, { group: 'andere-gruppe', priority: 'high' });
+    await project.addComment(id, 'Secret-comment');
+    await project.updateProject({ columns: [...DEFAULT_COLUMNS, { id: 'secret-column', title: 'Secret-column', instruction: 'Secret-instruction' }] });
+    const { db } = server.db as unknown as { db: { prepare: (sql: string) => { all: () => Record<string, unknown>[] } } };
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(({ name }) => String(name));
+    const contentOf = (table: string): string => db.prepare(`SELECT * FROM "${table}"`).all().flatMap((row) => Object.values(row)).map((value) => (Buffer.isBuffer(value) ? value.toString('latin1') : String(value))).join('\n');
+    const sealed = tables.filter((name) => name.startsWith('sealed_')).map(contentOf).join('\n');
+    expect(sealed).toContain(project.id);
+    for (const hidden of ['critical', 'judgment', 'ticket.create', 'comment.create', id, base]) expect(sealed).not.toContain(hidden);
+    const everything = tables.map(contentOf).join('\n');
+    for (const hidden of ['geheime-gruppe', 'andere-gruppe', 'secret-column', 'Secret-', 'Base-title', 'About']) expect(everything).not.toContain(hidden);
+    // Neither does the number of blocks tell what it was
+    expect(new Set(project.entries.slice(1, 5).map(({ blocks }) => blocks.length)).size).toBe(1);
+  });
+});
+
+describe('a project with another format', () => {
+  const named = async (name: string, changed: object): Promise<Error | undefined> => {
+    server.tamper = (req, answer): unknown => (req.method === 'GET' && req.originalUrl === '/api/e2e/projects' ? (answer as object[]).map((each) => ({ ...each, ...changed })) : answer);
+    const store = server.store(name);
+    const workspace = new Workspace(owner.identity, store);
+    await workspace.refresh();
+    return workspace.problems.get(project.id);
+  };
+
+  it('needs an update only if the owner has signed that', async () => {
+    const card = signCard(project.id, owner.identity.keys, 3);
+    const newer = await named('new', { format: 3, card });
+    expect(newer).toMatchObject({ format: 3, isConfirmed: true });
+    expect(newer?.message).toBe('This project uses format 3. Update agentboard-client');
+    const wrong = [
+      undefined, null, {}, 'x', project.entries[0]?.admin?.card, { ...card, format: 4 }, signCard(randomUUID(), owner.identity.keys, 3), signCard(project.id, generateKeyPair(), 3), signCard(project.id, owner.identity.keys, 4),
+    ];
+    for (const each of wrong) {
+      const problem = await named('new', { format: 3, card: each });
+      expect(problem).toMatchObject({ format: 3, isConfirmed: false });
+      expect(problem?.message).toMatch(/nothing confirms it/);
+    }
+    // Nothing of it was opened or kept
+    expect(server.store('new').projectIds()).toEqual([]);
+  });
+
+  it('is not opened if it is older or no format at all', async () => {
+    for (const format of [1, 0, -1, 2.5, '2', null, undefined]) expect((await named('new', { format }))?.message).toMatch(/early version of the encryption.*not supported/);
+  });
+
+  it('cannot be one that this computer knows, whatever is signed', async () => {
+    for (const format of [1, 3]) {
+      const problem = await named('owner', { format, card: signCard(project.id, owner.identity.keys, format) });
+      expect(problem).toBeInstanceOf(TamperError);
+      expect(problem?.message).toMatch(/names another format/);
+    }
+    server.tamper = undefined;
+    expect((await owner.refresh()).map(({ id }) => id)).toEqual([project.id]);
   });
 });

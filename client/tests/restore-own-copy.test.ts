@@ -203,7 +203,7 @@ describe('no false alarm', () => {
     damageEntry(server, id, place + 1);
     const view = await projectOf();
     expect(view).toMatchObject({ head: null, withheld: false, stuck: { givenUp: false }, problem: expect.stringMatching(/damaged or incomplete/) as unknown });
-    answers('GET', '/aside', (answer) => ({ ...answer, entries: answer.entries.slice(1) }));
+    answers('GET', '/aside', (answer) => ({ ...answer, entries: answer.entries.filter(({ entry }: StoredEntry) => entry.seq > 1) }));
     expect(await projectOf()).toMatchObject({ withheld: true, stuck: null });
     await expect(restore().giveUp(id, null)).rejects.toThrow(WITHHELD);
     server.tamper = undefined;

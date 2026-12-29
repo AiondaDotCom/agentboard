@@ -46,6 +46,8 @@ const unconfirmed = (role: Identity['role']): OwnerChangedError => new OwnerChan
   ? 'The keys of the owner were changed on another computer. Lock this one and unlock it with two of the new factors'
   : 'The owner has new keys, or somebody claims that. Nothing is written until a person has compared the new fingerprint with the owner and entered it here: "agentboard-client replace-owner" in a terminal. An AI must not do this');
 
+const takeoverRunning = (): BoardRuleError => new BoardRuleError('takeover_running', 'This project is still being taken over. Nothing can be changed until the owner releases it');
+
 interface Draft {
   /** The computer or agent that writes, or the owner. */
   readonly author: KeyPair;
@@ -57,6 +59,8 @@ interface Draft {
   key?: Uint8Array;
   /** Blocks the entry has at least. */
   count?: number;
+  /** The time the caller was already told. */
+  time?: number;
 }
 type Build = (draft: Draft) => Draft | Promise<Draft>;
 type Texts = Readonly<Record<string, string>>;
@@ -546,8 +550,10 @@ export class Project {
     const exact = this.current.tickets.get(wanted);
     const hits = exact === undefined && wanted.length >= 8 ? [...this.current.tickets.values()].filter((other) => other.deleted === null && other.id.startsWith(wanted)) : [];
     const ticket = exact ?? (hits.length === 1 ? hits[0] : undefined);
-    if (ticket?.deleted !== null) throw new BoardRuleError('not_found', 'Ticket not found');
-    return ticket;
+    if (ticket?.deleted === null) return ticket;
+    // Its tickets only appear with the release
+    if (this.current.takeover?.status === 'running') throw takeoverRunning();
+    throw new BoardRuleError('not_found', 'Ticket not found');
   }
 
   /** One change of a draft or process diagram, see `attachments.ts`. */
@@ -598,7 +604,7 @@ export class Project {
         });
         staged = view;
         await work(view);
-        return draft;
+        return { ...draft, time: entry.time };
       }, operationId);
     } finally {
       // Previews keep the view: from now on it shows the real project
@@ -646,6 +652,8 @@ export class Project {
         if (isOther) throw new BoardRuleError('changed', RESTORED);
         // The owner can still delete, and write the board down again
         if (this.warning !== null && by !== 'new owner' && (this.isOutdated || by !== 'owner')) throw new BoardRuleError('forbidden', this.warning);
+        // The owner could, but then the copy would not be complete any more and could not be released
+        if (by === 'member' && this.current.takeover?.status === 'running') throw takeoverRunning();
         const author = by === 'member' ? this.writer() : this.identity.keys;
         const draft = await build({ author, changes: [], epoch: this.current.epoch, keys: [] });
         if (draft.changes.length === 0 && draft.admin === undefined) return undefined;
@@ -653,7 +661,7 @@ export class Project {
         if (key === undefined && draft.changes.length > 0) throw new E2eError('The project key is missing');
         const blocks = draft.changes.length === 0 ? [] : pack(draft.changes, { projectId: this.id, epoch: draft.epoch }, key as Uint8Array, draft.count);
         const entry = signEntry(this.chain.head, {
-          projectId: this.id, epoch: draft.epoch, time: Date.now(), operationId, blocks: blocks.map(({ id, data }) => ({ id, hash: blockHash(data) })), ...(draft.admin === undefined ? {} : { admin: draft.admin }),
+          projectId: this.id, epoch: draft.epoch, time: draft.time ?? Date.now(), operationId, blocks: blocks.map(({ id, data }) => ({ id, hash: blockHash(data) })), ...(draft.admin === undefined ? {} : { admin: draft.admin }),
         }, author);
         const stored = { entry, blocks: blocks.map(({ data }) => data) };
         // The same rules as everyone else, so that a refusal has a clear reason and nothing is sent that would not count
@@ -970,11 +978,16 @@ export class Workspace {
   /** The checked entries of the local copy, without asking the server. */
   entriesOf(id: string): readonly Entry[] { return this.projects.get(id)?.entries ?? this.store.entries(id); }
 
-  /** So that agents recognise each encrypted project, even if the server shows it as readable. */
-  private async signDirectory(): Promise<void> {
+  /**
+   * So that agents recognise each encrypted project, even if the server shows it as readable. And so
+   * that every client forgets the readable projects that were deleted for good after their takeover.
+   */
+  async signDirectory(): Promise<void> {
     if (this.identity.role !== 'owner') return;
+    // With former keys of the owner, the decision may be forged
+    const deleted = [...this.projects.values()].flatMap(({ isOutdated, state: { takeover } }) => (takeover?.sourceDeleted === true && !isOutdated && !this.directory.isEncrypted(takeover.source) ? [takeover.source] : []));
     try {
-      await this.directory.sign(Object.fromEntries(this.store.projectIds().map((id) => [id, 'encrypted'])));
+      await this.directory.sign({ ...Object.fromEntries(deleted.map((id) => [id, 'deleted'] as const)), ...Object.fromEntries(this.store.projectIds().map((id) => [id, 'encrypted'] as const)) });
     } catch (error) {
       this.problems.set('project-directory', error as Error);
     }

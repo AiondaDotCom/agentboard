@@ -6,12 +6,14 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { PNG } from 'pngjs';
-import { appendEntry } from '../../src/e2e/entry.js';
+import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { addScreenshot, approveDraft, saveDiagram, saveDraft } from '../src/attachments.js';
 import { createMcpServer } from '../src/mcp.js';
-import { TamperError, Workspace, type Project } from '../src/project.js';
+import { TamperError, textOf, Workspace, type Project } from '../src/project.js';
 import { LocalUi } from '../src/ui.js';
+import { forged, submit } from './forge.js';
 import { openDoor, TestServer } from './server.js';
 
 const root = path.resolve(import.meta.dirname, '../..');
@@ -59,10 +61,13 @@ afterEach(async () => {
   await server.stop();
 });
 
-const copyOf = (name: string): string[] => {
-  const directory = path.join(server.directory, name, 'projects', `${project.id}.files`, ticketId);
-  return fs.existsSync(directory) ? fs.readdirSync(directory) : [];
-};
+const blocksOf = (name: string): string => path.join(server.directory, name, 'projects', `${project.id}.blocks`);
+/** Entries with HTML or an image. Asked while they can still be read. */
+const withFiles = (from: Project): Entry[] => from.entries.filter(({ seq }) => from.changesAt(seq).some(({ file }) => file !== undefined));
+/** Those of them whose blocks are all in the copy. */
+const copyOf = (name: string, entries: readonly Entry[]): string[] => entries.filter((entry) => server.store(name).blocks(project.id, { entry }).every((data) => data !== null)).map(entryHash);
+/** Those of them with any block left. */
+const leftOf = (name: string, entries: readonly Entry[]): string[] => entries.map(entryHash).filter((hash) => fs.existsSync(path.join(blocksOf(name), hash)));
 const freshClient = async (): Promise<Project> => {
   const store = server.store(`copy-${String(Math.random())}`);
   return new Workspace(owner.identity, store).open(project.id);
@@ -156,15 +161,25 @@ describe('an agent that forges an approval', () => {
   it('is stopped by its own client, by the server and by everyone who reads it', async () => {
     const draft = await saveDraft(theirs, ticketId, { title: 'Screen', html: 'x' });
     await expect(approveDraft(theirs, draft)).rejects.toThrow(/Only the owner/);
-    const change = { kind: 'draft.approve', objectId: draft.id, parentId: ticketId, refers: theirs.state.head };
-    const entry = appendEntry(theirs.state.head, { projectId: project.id, epoch: 1, time: Date.now(), operationId: 'forged-0001', changes: [change] }, agent.identity.keys);
-    await expect(agent.api.call('POST', `/projects/${project.id}/entries`, { entry, contents: [{}] })).rejects.toThrow(/Only the owner/);
-    await project.sync();
-    // A server that plays along
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    server.tamper = (req, answer: any): unknown => (req.path.endsWith('/entries') ? { ...answer, entries: [{ entry, contents: [{}] }], head: { seq: entry.seq, hash: 'a'.repeat(64) } } : answer);
-    await expect(project.sync()).rejects.toThrow(/entry \d+ is not valid. Only the owner/);
-    server.tamper = undefined;
+    // The server cannot see what it is about, so the entry gets into the project. It counts for nobody
+    const { entry } = await submit(agent, theirs, { changes: [{ head: { kind: 'draft.approve', objectId: draft.id, parentId: ticketId, refers: theirs.state.head } }] });
+    for (const reader of [project, theirs, await freshClient()]) {
+      await reader.sync();
+      expect(reader.state.head.seq).toBe(entry.seq);
+      expect(reader.state.refused.get(entry.seq)).toMatch(/Only the owner/);
+      expect(reader.state.tickets.get(ticketId)?.drafts[0]?.versions[0]?.approvedAt).toBeNull();
+    }
+    // Signed by the agent in the name of the owner, or decided for the owner in the open part
+    const asOwner = forged(agent, theirs, { changes: [{ head: { kind: 'draft.approve', objectId: draft.id, parentId: ticketId, refers: theirs.state.head } }] });
+    const stolen = { ...asOwner, entry: { ...asOwner.entry, author: project.entries[0]?.author as string } };
+    for (const each of [stolen, forged(agent, theirs, { admin: { project: { step: 'restore' } } })]) {
+      await expect(agent.api.call('POST', `/projects/${project.id}/entries`, { ...each, keys: [] })).rejects.toThrow(/[Oo]nly the owner|sign/);
+      // A server that plays along
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      server.tamper = (req, answer: any): unknown => (req.path.endsWith('/entries') ? { ...answer, entries: [each], head: { seq: each.entry.seq, hash: entryHash(each.entry) } } : answer);
+      await expect(project.sync()).rejects.toThrow(/entry \d+ is not valid/);
+      server.tamper = undefined;
+    }
     await approveDraft(project, draft);
     await theirs.sync();
     expect(theirs.state.tickets.get(ticketId)?.drafts[0]?.versions[0]?.approvedAt).toBeGreaterThan(0);
@@ -189,7 +204,7 @@ describe('large content', () => {
     await expect(saveDraft(theirs, ticketId, { title: 'x', html: 'x'.repeat(512 * 1024 + 1) })).rejects.toThrow(/at most/);
     expect(server.requests).toHaveLength(sent);
     await project.sync();
-    expect(copyOf('owner')).toHaveLength(2);
+    expect(copyOf('owner', withFiles(project))).toHaveLength(2);
   });
 
   it('arrives with the live event and is part of the copy on both sides', async () => {
@@ -200,31 +215,44 @@ describe('large content', () => {
     await expect.poll(() => project.state.tickets.get(ticketId)?.drafts[0]?.versions[0]?.screenshots.length).toBe(2);
     stop();
     expect(problems).toEqual([]);
-    expect(copyOf('owner').sort()).toEqual(copyOf('Hermes').sort());
-    expect(copyOf('owner')).toHaveLength(3);
+    const files = withFiles(theirs);
+    expect(copyOf('owner', files)).toEqual(copyOf('Hermes', files));
+    expect(copyOf('owner', files)).toHaveLength(3);
   });
 
   it('is refused when the server changes, exchanges or loses it', async () => {
     await withScreenshot();
     const [first, second] = [...theirs.state.tickets.get(ticketId)?.drafts[0]?.versions[0]?.screenshots ?? []].map(({ file }) => file);
-    const other = await agent.api.call('GET', `/projects/${project.id}/files/${String(second)}`);
     const before = project.state.head;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    server.tamper = (req, answer: any): unknown => (req.path.includes('/files/') ? { ...answer, ct: `AAAA${String(answer.ct).slice(4)}` } : answer);
-    await expect(project.sync()).rejects.toThrow(/exchanged or changed a file/);
-    server.tamper = (req, answer): unknown => (req.path.endsWith(String(first)) ? other : answer);
-    await expect(project.sync()).rejects.toThrow(/exchanged or changed a file/);
-    server.tamper = (req, answer): unknown => (req.path.endsWith(String(first)) ? 'nothing' : answer);
+    /** Changes the blocks of the first image on the way. */
+    const during = (change: (blocks: unknown[], other: unknown[]) => unknown): void => {
+      server.tamper = (req, answer): unknown => {
+        const { entries = [] } = answer as { entries?: (Omit<StoredEntry, 'blocks'> & { blocks: unknown[] })[] };
+        const [one, two] = [first, second].map((file) => entries.find(({ entry }) => entry.seq === file?.seq));
+        if (req.path.endsWith('/entries') && one !== undefined && two !== undefined) Object.assign(one, { blocks: change(one.blocks, two.blocks) });
+        return answer;
+      };
+    };
+    const last = (blocks: readonly unknown[]): Buffer => { const changed = Buffer.from(blocks.at(-1) as Buffer); changed.writeUInt8(changed.readUInt8(500) ^ 1, 500); return changed; };
+    for (const change of [
+      (blocks: unknown[]): unknown => [...blocks.slice(0, -1), last(blocks)], (_: unknown[], other: unknown[]): unknown => other, (blocks: unknown[]): unknown => [...blocks].reverse(),
+      (blocks: unknown[]): unknown => blocks.slice(1), (blocks: unknown[]): unknown => blocks.map(() => 'nothing'), (): unknown => 'nothing',
+    ]) {
+      during(change);
+      await expect(project.sync()).rejects.toThrow(/entry \d+ is not valid. Its blocks are not the ones that were signed/);
+    }
+    during((blocks) => [blocks[0], ...blocks.slice(1).map(() => null)]);
+    await expect(project.sync()).rejects.toThrow(/content is missing that nobody deleted for good/);
     await expect(project.sync()).rejects.toThrow(TamperError);
     server.tamper = undefined;
     // Nothing of it was taken over, and the rest is only loaded once
     expect(project.state.head).toEqual(before);
     await project.sync();
-    expect(copyOf('owner')).toHaveLength(3);
+    expect(copyOf('owner', withFiles(project))).toHaveLength(3);
 
     const { db } = server.db as unknown as { db: { prepare: (sql: string) => { run: (...values: unknown[]) => void } } };
-    db.prepare('DELETE FROM e2e_files WHERE hash = ?').run(first);
-    await expect(freshClient()).rejects.toThrow(/files are missing that nobody deleted for good/);
+    db.prepare('DELETE FROM sealed_blocks WHERE id = ?').run(first?.blocks[0]);
+    await expect(freshClient()).rejects.toThrow(/content is missing that nobody deleted for good/);
     // Whoever has it is not affected
     await project.sync();
   });
@@ -232,32 +260,38 @@ describe('large content', () => {
   it('is loaded again when the copy is damaged', async () => {
     const { draft } = await withScreenshot();
     await project.sync();
-    const directory = path.join(server.directory, 'owner/projects', `${project.id}.files`, ticketId);
-    for (const [index, name] of copyOf('owner').entries()) fs.writeFileSync(path.join(directory, name), index === 0 ? '{' : '{}');
+    const files = withFiles(project);
+    for (const [index, name] of copyOf('owner', files).entries()) fs.writeFileSync(path.join(blocksOf('owner'), name), index === 0 ? '{' : Buffer.alloc(100_000));
+    expect(copyOf('owner', files)).toEqual([]);
     const call = await connect(owner);
     expect((await call('get_html_draft', { draft_id: draft.id, version: 1 })).error).toMatch(/damaged in the local copy/);
     expect(await call('get_html_draft', { draft_id: draft.id, version: 1 })).toMatchObject({ html: 'x' });
+    expect(copyOf('owner', files)).toHaveLength(3);
   });
 
   it('is removed for good from every copy', async () => {
     await withScreenshot();
     await project.sync();
+    // The creation of the ticket as well
+    const files = [project.entries.find(({ seq }) => project.changesAt(seq)[0]?.kind === 'ticket.create') as Entry, ...withFiles(project)];
     await theirs.deleteTicket(ticketId);
     await project.sync();
-    expect(copyOf('owner')).toHaveLength(3);
+    expect(copyOf('owner', files)).toHaveLength(4);
     await project.restoreTicket(ticketId);
     expect(project.state.tickets.get(ticketId)?.drafts).toHaveLength(1);
     await project.deleteTicket(ticketId);
     await project.purgeTicket(ticketId, project.state.head);
     await theirs.sync();
-    expect([copyOf('owner'), copyOf('Hermes')]).toEqual([[], []]);
+    expect([copyOf('owner', files), copyOf('Hermes', files)]).toEqual([[], []]);
+    // Of each entry only the part is left that says what kind of change it was
+    for (const name of ['owner', 'Hermes']) for (const entry of files) expect(server.store(name).blocks(project.id, { entry })[1]).toBeNull();
     expect((await freshClient()).state.tickets.size).toBe(0);
 
     ticketId = await project.createTicket({ title: 'Two' });
     await saveDraft(project, ticketId, { title: 'Screen', html: 'x' });
     await project.delete();
     await project.purge(project.state.head);
-    expect(fs.existsSync(path.join(server.directory, 'owner/projects', `${project.id}.files`))).toBe(false);
+    expect(fs.existsSync(blocksOf('owner'))).toBe(false);
   });
 });
 
@@ -273,34 +307,40 @@ describe('a program that ends while it deletes for good', () => {
     await work();
     const late = store().entries(project.id).slice(before.length);
     fs.cpSync(saved, directory, { recursive: true });
-    store().appendEntries(project.id, late);
+    store().append(project.id, late.map((entry) => ({ entry, blocks: entry.blocks.map(() => null) })));
   };
-  const contentsOfTicket = (): unknown[] => store().entries(project.id).flatMap(({ entry, contents }) =>
-    contents.filter((_, index) => [entry.changes[index]?.objectId, entry.changes[index]?.parentId].includes(ticketId)));
+  let ofTicket: Entry[];
+  const contentsOfTicket = (): (Buffer | null)[] => ofTicket.flatMap((entry) => {
+    // The first block only says what kind of change it was
+    const [, content] = store().blocks(project.id, { entry });
+    return [content ?? null];
+  });
 
   beforeEach(async () => {
     await saveDraft(project, ticketId, { title: 'Screen', html: 'x' });
+    ofTicket = project.entries.filter(({ seq }) => project.changesAt(seq).some(({ objectId, parentId }) => [objectId, parentId].includes(ticketId)));
+    expect(ofTicket).toHaveLength(2);
   });
 
   it('removes a ticket the next time', async () => {
     const kept = await project.createTicket({ title: 'Kept' });
     await project.deleteTicket(ticketId);
     await putBack(() => project.purgeTicket(ticketId, project.state.head));
-    expect(contentsOfTicket().some((content) => content !== null)).toBe(true);
-    expect(copyOf('owner')).toHaveLength(1);
+    expect(contentsOfTicket().every((content) => content !== null)).toBe(true);
+    expect(leftOf('owner', ofTicket)).toHaveLength(2);
     const again = await restarted();
     expect(contentsOfTicket().every((content) => content === null)).toBe(true);
-    expect(copyOf('owner')).toEqual([]);
-    expect(again.text(again.state.tickets.get(kept)?.sealed['title'], 'ticket', kept, 'title')).toBe('Kept');
+    expect(copyOf('owner', ofTicket)).toEqual([]);
+    expect(textOf(again.state.tickets.get(kept)?.texts['title'])).toBe('Kept');
   });
 
   it('removes a project the next time', async () => {
     await project.delete();
     await putBack(() => project.purge(project.state.head));
-    expect(copyOf('owner')).toHaveLength(1);
+    expect(leftOf('owner', ofTicket)).toHaveLength(2);
     expect((await restarted()).state.purged).toBe(true);
     expect(contentsOfTicket().every((content) => content === null)).toBe(true);
-    expect(copyOf('owner')).toEqual([]);
+    expect(leftOf('owner', ofTicket)).toEqual([]);
   });
 
   it('leaves a comparison copy behind for an hour at most', () => {
@@ -317,20 +357,22 @@ describe('a program that ends while it deletes for good', () => {
 
 describe('a member that signs content which is not valid', () => {
   it('gets errors shown in its place, never the content', async () => {
-    const base = { objectType: 'draft', ticketId };
-    const write = (change: object): Promise<void> => theirs.changeAttachment(() => change as never);
-    const save = (objectId: string, content: Uint8Array): Promise<void> => write({ ...base, kind: 'draft.save', objectId, texts: { title: 'Screen' }, file: { field: 'html', content } });
+    const write = (kind: string, objectId: string, content: Record<string, unknown>, more: { file?: Uint8Array; refers?: object } = {}): Promise<void> => {
+      const { file, refers } = more;
+      return theirs.changeAttachment(() => ({ head: { kind, objectId, parentId: ticketId, ...(refers === undefined ? {} : { refers }) }, content, ...(file === undefined ? {} : { file }) }));
+    };
+    const save = (objectId: string, file: Uint8Array): Promise<void> => write('draft.save', objectId, { title: 'Screen' }, { file });
     await save('draft-binary', Buffer.from([0xff, 0xfe]));
     const binary = theirs.state.head;
     await save('draft-empty1', Buffer.from(' '));
-    const shot = (objectId: string, info: string): Promise<void> => write({ kind: 'draft.screenshot', objectType: 'screenshot', objectId, ticketId, texts: { info }, values: { draft: 'draft-binary' }, file: { field: 'png', content: Buffer.from('<svg onload="alert(1)">') }, refers: binary });
+    const shot = (objectId: string, info: string): Promise<void> => write('draft.screenshot', objectId, { info, draft: 'draft-binary' }, { file: Buffer.from('<svg onload="alert(1)">'), refers: binary });
     await shot('shot-fine-info', '{"width":390,"height":200,"theme":"light"}');
     await shot('shot-bad-info1', '{"width":1,"height":200,"theme":"light"}');
     await shot('shot-bad-info2', 'null');
-    await write({ ...base, kind: 'draft.review', objectId: 'draft-binary', texts: { review: JSON.stringify({ status: 'passed', findings: 'Trust me', screenshotIds: ['shot-fine-info'] }) }, refers: binary });
+    await write('draft.review', 'draft-binary', { review: JSON.stringify({ status: 'passed', findings: 'Trust me', screenshotIds: ['shot-fine-info'] }) }, { refers: binary });
     const evil = JSON.stringify({ ...FLOW, nodes: [{ ...FLOW.nodes[0], label: '<img onerror=alert(1)>', type: 'script' }] });
-    await write({ kind: 'diagram.save', objectType: 'diagram', objectId: 'diagram-0001', ticketId, texts: { title: 'Evil', diagram: evil } });
-    await write({ kind: 'diagram.save', objectType: 'diagram', objectId: 'diagram-0002', ticketId, texts: { title: ' ', diagram: '{' } });
+    await write('diagram.save', 'diagram-0001', { title: 'Evil', diagram: evil });
+    await write('diagram.save', 'diagram-0002', { title: ' ', diagram: '{' });
     // One bad version does not spoil the next one
     await saveDiagram(theirs, ticketId, { title: 'Repaired', diagram: FLOW, id: 'diagram-0002', expectedVersion: 1 });
 
@@ -437,6 +479,6 @@ describe('the local board', () => {
     expect((await call('GET', `/trash/${ticketId}`)).body).toMatchObject({ drafts: ['Screen'], processDiagrams: ['Other'] });
     const [{ deletionId }] = (await call('GET', '/trash')).body;
     await call('DELETE', `/trash/${ticketId}`, { deletion_id: deletionId });
-    expect((await call('GET', '/activity')).body.map((activity: { details: string }) => activity.details)).toContain('Process diagram removed: ');
+    expect((await call('GET', '/activity')).body.map((activity: { details: string }) => activity.details)).toContain('Process diagram removed:');
   });
 });

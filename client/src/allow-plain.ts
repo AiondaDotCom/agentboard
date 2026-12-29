@@ -21,9 +21,10 @@ export class AllowPlain {
     const secret = (await this.workspace.refresh()).map((project) => plainName(projectView(project).name));
     await directory.load();
     if (id !== undefined && directory.isEncrypted(id)) throw new Error(`Project ${id} is encrypted. It never becomes readable again`);
+    if (id !== undefined && directory.isDeleted(id)) throw new Error(`Project ${id} was taken over into an encrypted one and deleted for good. Nothing may be written under this id any more`);
     requireAllReadable(this.workspace);
     const listed = await this.projects();
-    const chosen = id === undefined ? listed.filter((project) => project.takenOver === undefined && !directory.isEncrypted(project.id) && !directory.isAgreed(project)) : listed.filter((project) => project.id === id);
+    const chosen = id === undefined ? listed.filter((project) => project.takenOver === undefined && !directory.isEncrypted(project.id) && !directory.isDeleted(project.id) && !directory.isAgreed(project)) : listed.filter((project) => project.id === id);
     if (chosen.length === 0) throw new Error(id === undefined ? 'There is no project left to decide about' : `The server knows no project ${id} without encryption`);
     for (const project of chosen) {
       this.dialog.say(message('Project "{name}"', { name: project.name }), message('{id}', { id: project.id }), message('The server and every agent on it can read everything written there.'));

@@ -1,10 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendEntry, entryHash, type ChainEntry } from '../../src/e2e/entry.js';
+import { entryHash } from '../../src/e2e/entry.js';
 import { fingerprint, generateKeyPair, keyId, sign, type KeyPair, type PublicKeys } from '../../src/e2e/keys.js';
 import type { Member } from '../../src/e2e/entry.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { DIRECTORY_PURPOSE } from '../../src/e2e/directory.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { computerOf, memberOf } from '../src/computer.js';
 import { OwnerDoor, type NewPasskey } from '../src/owner.js';
@@ -16,7 +17,8 @@ import { replaceOwner } from '../src/replace-owner.js';
 import { TakeOver } from '../src/take-over.js';
 import type { Identity } from '../src/store.js';
 import { Workspace as AnyWorkspace } from '../src/project.js';
-import { ADMIN_KEY, answering, codeOf, TestServer } from './server.js';
+import { forged } from './forge.js';
+import { ADMIN_KEY, answering, codeOf, TestServer, titles } from './server.js';
 
 const OLD = 'correct-Horse7battery staple';
 const NEW = 'another-Horse8battery staple';
@@ -55,7 +57,7 @@ async function change(door: OwnerDoor): Promise<Computer & { factors: Factors }>
   return { ...at(door, await door.change({ ...factors, adminKey: ADMIN_KEY })), factors };
 }
 const newFactorsWithoutCode = { password: NEW, phrase: 'x', passkeys: [] };
-const everyone = (project: Project): Set<string> => new Set(project.state.list?.members.map(({ keys }) => keyId(keys)));
+const everyone = (project: Project): Set<string> => new Set(project.state.members.map(({ keys }) => keyId(keys)));
 async function changeProject(workspace: Workspace, id: string): Promise<Project> {
   const project = await workspace.open(id);
   await project.changeOwner(everyone(project), project.state.head);
@@ -63,7 +65,6 @@ async function changeProject(workspace: Workspace, id: string): Promise<Project>
 }
 const confirmFor = (agent: string, { publicKeys }: KeyPair): Promise<unknown> => replaceOwner(server.store(agent), () => Promise.resolve(fingerprint(publicKeys)));
 const reopen = (agent: string): Workspace => new AnyWorkspace(server.store(agent).requireIdentity(), server.store(agent));
-const titles = (project: Project): string[] => [...project.state.tickets.values()].map((ticket) => project.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'));
 
 describe('the whole way', () => {
   it('reaches all projects, computers and agents', async () => {
@@ -121,7 +122,7 @@ describe('the whole way', () => {
     const { head } = opened.state;
     await expect(opened.changeOwner(new Set(), { seq: head.seq, hash: '0'.repeat(64) })).rejects.toThrow(/Compare its members again/);
     await opened.changeOwner(new Set(), head);
-    expect(opened.state.list?.members).toEqual([memberOf(next.identity.computer as NonNullable<Identity['computer']>)].map((member) => expect.objectContaining({ agentId: member.agentId }) as unknown));
+    expect(opened.state.members).toEqual([memberOf(next.identity.computer as NonNullable<Identity['computer']>)].map((member) => expect.objectContaining({ agentId: member.agentId }) as unknown));
     expect(opened.state.tickets.get(id)?.assignee).toBeNull();
     await opened.createTicket({ title: 'Secret' });
     await confirmFor('Hermes', next.identity.keys);
@@ -276,15 +277,14 @@ describe('a thief with the old keys', () => {
     const hermes = reopen('Hermes');
     await hermes.open(project.id);
 
-    const forge = ({ head, epoch }: Project['state']): ChainEntry => appendEntry(head, {
-      projectId: project.id, epoch, time: Date.now(), operationId: randomUUID(), changes: [{ kind: 'project.delete', objectId: project.id }],
-    }, laptop.identity.keys);
-    const serve = (forged: ChainEntry): void => {
+    const forge = ({ head, epoch }: Project['state']): StoredEntry => forged(laptop.workspace, project, { admin: { project: { step: 'delete' } }, head, epoch });
+    const serve = (fork: StoredEntry): void => {
+      const { seq, epoch: last } = fork.entry;
       server.tamper = (req, answer): unknown => {
         if (req.method !== 'GET' || !req.path.endsWith('/entries')) return answer;
-        const real = (answer.entries as { entry: ChainEntry }[]).filter(({ entry }) => entry.seq < forged.seq);
+        const real = (answer.entries as StoredEntry[]).filter(({ entry }) => entry.seq < seq);
         const after = Number(req.query['after']);
-        return { ...answer, keys: (answer.keys as { epoch: number }[]).filter(({ epoch }) => epoch <= forged.epoch), entries: [...real, ...(after < forged.seq ? [{ entry: forged, contents: [{}] }] : [])], head: { seq: forged.seq, hash: entryHash(forged) } };
+        return { ...answer, keys: (answer.keys as { epoch: number }[]).filter(({ epoch }) => epoch <= last), entries: [...real, ...(after < seq ? [fork] : [])], head: { seq, hash: entryHash(fork.entry) } };
       };
     };
     // After the change, the old key counts nothing
@@ -304,7 +304,7 @@ describe('a thief with the old keys', () => {
     const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
     const hermes = await server.agent(laptop.workspace, 'Hermes', [project.id]);
     const spy = generateKeyPair();
-    const members = project.state.list?.members as Member[];
+    const members = project.state.members;
     await project.setMembers(members.map((member) => (member.agentId === hermes.identity.agentId ? { ...member, keys: spy.publicKeys } : member)));
     const next = await change(laptop.door);
     const [found] = (await ownerStatus(next.workspace)).projects;
@@ -390,8 +390,8 @@ describe('other computers of the owner', () => {
     await expect(lost.open(project.id)).rejects.toThrow(/did not sign/);
     const { state, epochKeys } = { state: (await laptop.workspace.open(project.id)).state, epochKeys: keyId(officeKeys.publicKeys) };
     expect([state.epoch, state.wrappedKeys.has(`1/${epochKeys}`), state.wrappedKeys.has(`2/${epochKeys}`)]).toEqual([2, true, false]);
-    const stolen = appendEntry(state.head, { projectId: project.id, epoch: 2, time: Date.now(), operationId: randomUUID(), changes: [{ kind: 'project.delete', objectId: project.id }] }, officeKeys);
-    expect(() => server.service.e2e.append(project.id, { entry: stolen, contents: [{}] }, 'person')).toThrow(/member/i);
+    const stolen = forged(laptop.workspace, await laptop.workspace.open(project.id), { admin: { project: { step: 'delete' } }, author: officeKeys });
+    expect(() => server.service.e2e.append(project.id, { ...stolen, keys: [] }, 'person')).toThrow(/member/i);
     await expect((await office.workspace.open(project.id)).createTicket({ title: 'x' })).rejects.toThrow(/was removed/);
     await office.workspace.join(await office.workspace.refresh());
     expect((await ownerStatus(laptop.workspace)).computers).toHaveLength(1);
@@ -599,14 +599,14 @@ describe('agents after a theft', () => {
   const hidden = (id: string): void => { server.tamper = (req, answer): unknown => (pathOf(req) === '/projects' ? (answer as { id: string }[]).filter((each) => each.id !== id) : answer); };
   const spyIn = async (project: Project): Promise<Member> => {
     const spy = { agentId: randomUUID(), name: 'Helper', keys: generateKeyPair().publicKeys };
-    await project.setMembers([...project.state.list?.members ?? [], spy]);
+    await project.setMembers([...project.state.members, spy]);
     return spy;
   };
   const membersOfTakeOver = async (workspace: Workspace): Promise<string[]> => {
     const source = server.service.createProject('Old project').id;
     await new TakeOver(workspace, source, answering([])).run();
     const taken = (await workspace.refresh()).find(({ state }) => state.takeover?.source === source);
-    return (taken?.state.list?.members ?? []).filter(({ computer }) => computer !== true).map(({ name }) => name);
+    return (taken?.state.members ?? []).filter(({ computer }) => computer !== true).map(({ name }) => name);
   };
 
   it('are not offered for a takeover while a project belongs to the earlier keys', async () => {
@@ -723,7 +723,11 @@ describe('content that somebody removes for good with the earlier keys', () => {
     useKeys(laptop.identity);
     return { next, project, ticketId, old };
   };
-  const contentsOf = (opened: Computer, id: string): number => opened.door.workspaceOf(opened.identity).store.entries(id).flatMap(({ contents }) => contents).filter((content) => content?.sealed !== undefined).length;
+  /** Blocks on this computer, of the whole project or of the entry that created the ticket. */
+  const contentsOf = ({ door, identity }: Computer, id: string, ofTicket = false): number => {
+    const { store } = door.workspaceOf(identity);
+    return store.entries(id).filter(({ seq }) => !ofTicket || seq === 2).flatMap((entry) => store.blocks(id, { entry })).filter((data) => data !== null).length;
+  };
 
   it('stays on this computer until the owner has agreed', async () => {
     const { next, project, old } = await setUpTheft();
@@ -740,15 +744,16 @@ describe('content that somebody removes for good with the earlier keys', () => {
 
   it('is named ticket by ticket, and goes with the confirmation', async () => {
     const { next, project, ticketId, old } = await setUpTheft();
-    const before = contentsOf(next, project.id);
+    const before = contentsOf(next, project.id, true);
+    expect(project.changesAt(2)).toMatchObject([{ kind: 'ticket.create', objectId: ticketId }]);
     await purge(old, ticketId);
     await project.sync();
-    expect(contentsOf(next, project.id)).toBeGreaterThanOrEqual(before);
+    expect(contentsOf(next, project.id, true)).toBe(before);
     expect((await ownerStatus(next.workspace)).projects).toMatchObject([{ id: project.id, purged: false, heldBack: [ticketId] }]);
     useKeys(next.identity);
     await project.changeOwner(new Set(), project.state.head);
     expect(project.heldBack()).toEqual([]);
-    expect(contentsOf(next, project.id)).toBeLessThan(before);
+    expect(contentsOf(next, project.id, true)).toBeLessThan(before);
   });
 });
 
@@ -760,7 +765,7 @@ it('the earlier key of a computer cannot be confirmed', async () => {
   const project = await next.workspace.open(id);
   expect(everyone(project)).toContain(earlier);
   await project.changeOwner(everyone(project), project.state.head);
-  expect(project.state.list?.members.map(({ keys }) => keyId(keys))).toEqual([keyId(next.identity.computer?.keys.publicKeys as PublicKeys)]);
+  expect(project.state.members.map(({ keys }) => keyId(keys))).toEqual([keyId(next.identity.computer?.keys.publicKeys as PublicKeys)]);
 });
 
 it('a readable project cannot pass for an encrypted one with invisible characters or while that one is unreadable', async () => {

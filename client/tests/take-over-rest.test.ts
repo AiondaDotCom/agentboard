@@ -157,7 +157,7 @@ describe('deleting the old project', () => {
     expect(projectView(project)).toMatchObject({ name: 'Old project (2)', description: 'About' });
     expect(said()).toContain(project.id);
     // Whoever was in the old or the new project gets no access by itself
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
     expect(said()).toContain('Only you have access to it');
     const tickets = Object.fromEntries(ticketViews(project).map((ticket) => [ticket.title, ticket]));
     expect(Object.keys(tickets).sort()).toEqual(['Base', 'Three', 'Two']);
@@ -289,6 +289,6 @@ describe('content that is gone in the new project', () => {
     await remove(['each', 'give-up', 'give-up']);
     expect(isThere()).toBe(false);
     expect(purged.state).toMatchObject({ purged: true, takeover: { status: 'released', sourceDeleted: true } });
-    expect(purged.entries.at(-1)?.changes).toEqual([{ kind: 'takeover.delete-source', objectId: project.id, parentId: old.id }]);
+    expect(purged.entries.at(-1)).toMatchObject({ blocks: [], admin: { takeover: { step: 'delete-source', source: old.id } } });
   });
 });

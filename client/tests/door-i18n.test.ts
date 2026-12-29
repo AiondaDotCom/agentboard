@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
+import { PRIORITIES, WORK_TYPES } from '../../src/types.js';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const read = (file: string): string => fs.readFileSync(path.join(root, file), 'utf8');
@@ -131,5 +132,34 @@ describe('the language', () => {
 
   it('ignores what is not a language', () => {
     expect(load(['fr'], { 'agentboard.language': 'constructor', 'agentboard.language.more': 'toString' }).language).toBe('fr');
+  });
+});
+
+describe('texts of the local client on the board', () => {
+  const german = load(['de'], {}, false);
+  german.setLanguage('de');
+  const missing = (texts: readonly string[]): string[] => [...new Set(texts)].filter((text) => german.t(text) === text);
+  const unquoted = (text: string): string => text.replace(/\\(.)/g, '$1');
+
+  it('of the entries that do not count are translated, with every reason', () => {
+    const page = read('client/public/uncounted.js');
+    const texts = textsIn(page).concat([...page.matchAll(/\bt\('((?:[^'\\]|\\.)+)'/g)].map(([, text]) => text as string), [...page.matchAll(/\/, '([^']+)'\]/g)].map(([, text]) => text as string));
+    expect(texts.length).toBeGreaterThan(8);
+    expect(missing(texts)).toEqual([]);
+    const reasons = ['board', 'history', 'attachments', 'payload'].flatMap((name) => [...read(`src/e2e/${name}.ts`).matchAll(/(?:\brule\(.*|new BoardRuleError\(|new E2eError\(|: )'((?:[A-Z]|")(?:[^'\\\n]|\\.)* (?:[^'\\\n]|\\.)*)'\)/g)].map(([, text]) => unquoted(text as string)));
+    expect(reasons.length).toBeGreaterThan(45);
+    // An entry of the owner that ends a loss is explained at the top of the page
+    expect(missing(reasons)).toEqual([]);
+    expect(missing(['"priority" must be one of low, medium, high, critical', '"work_type" must be one of mechanical, judgment'])).toEqual([]);
+    expect([PRIORITIES.join(', '), WORK_TYPES.join(', ')]).toEqual(['low, medium, high, critical', 'mechanical, judgment']);
+  });
+
+  it('of the takeover are translated', () => {
+    const texts = ['take-over', 'take-over-plan', 'take-over-rest'].flatMap((name) => {
+      const code = read(`client/src/${name}.ts`);
+      return [...code.matchAll(/\b(?:message|add)\((?:[^'()]*\? )?'((?:[^'\\\n]|\\.)+)'/g), ...code.matchAll(/name: '((?:[^'\\\n]|\\.)+)', label: true/g)].map(([, text]) => unquoted(text as string));
+    });
+    expect(texts.length).toBeGreaterThan(60);
+    expect(missing(texts)).toEqual([]);
   });
 });
