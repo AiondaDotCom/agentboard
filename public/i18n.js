@@ -879,6 +879,7 @@
     "Not saved: someone else was faster. Your text is still here. Saving again replaces the text shown.": "Nicht gespeichert: Jemand anderes war schneller. Dein Text ist noch da. Erneutes Speichern ersetzt den angezeigten Text.",
     "The state you have opened no longer exists, probably because a backup was restored. Close this and read the ticket again.": "Den Stand, den du geöffnet hast, gibt es nicht mehr, wahrscheinlich weil ein Backup eingespielt wurde. Schließe das hier und lies das Ticket neu.",
     "Changed since you opened the ticket:": "Geändert, seit du das Ticket geöffnet hast:",
+    "This project uses newer rules. Update agentboard-client": "Dieses Projekt nutzt neuere Regeln. Aktualisiere agentboard-client",
     "Moved to the trash": "In den Papierkorb verschoben",
     "Restored": "Wiederhergestellt",
     "Not deleted.": "Nicht gelöscht.",

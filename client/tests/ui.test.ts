@@ -173,11 +173,11 @@ it('restores deleted things or removes them for good', async () => {
   const { body: [deleted] } = await call('GET', `${base}/trash`);
   expect((await call('DELETE', trash, { deletion_id: `1:${'a'.repeat(64)}` })).status).toBe(409);
   expect((await call('DELETE', trash, { deletion_id: deleted.deletionId })).status).toBe(200);
-  await call('DELETE', base);
+  expect((await call('DELETE', base, { expected_version: (await call('GET', base)).body.version_id })).status).toBe(200);
   expect((await call('GET', '/api/projects')).body).toEqual([]);
   await call('POST', `/api/trash/${String(project.id)}/restore`);
   expect((await call('POST', `/api/trash/${String(project.id)}/restore`)).status).toBe(404);
-  await call('DELETE', base);
+  expect((await call('DELETE', base, { expected_version: (await call('GET', base)).body.version_id })).status).toBe(200);
   const { body: [gone] } = await call('GET', '/api/trash');
   expect((await call('DELETE', `/api/trash/${String(project.id)}`, { deletion_id: gone.deletionId })).status).toBe(200);
   expect((await call('GET', '/api/trash')).body).toEqual([]);

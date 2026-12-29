@@ -47,6 +47,10 @@ export function hasTimeLeft(): boolean {
   const call = calls.getStore();
   return call === undefined || (!call.isGone && Date.now() - call.since < PATIENCE);
 }
+/** A call that nobody waits for must not begin or send anything: the same call may be running again. */
+export function requireAgent(): void {
+  if (calls.getStore()?.isGone === true) throw new Error('This call was cancelled');
+}
 const MOST_ATTEMPTS = 3;
 /** Waits before the next attempt after a lost connection. `false`: there should be none. */
 export async function isWorthAnotherAttempt(attempt: number): Promise<boolean> {
@@ -119,7 +123,7 @@ export class PlainOperations {
   }
 
   private take(pending: Pending[], key: string, isAdding: boolean, created: Pick<Pending, 'objectId' | 'dataSet'>): Ids {
-    this.requireAgent();
+    requireAgent();
     const index = pending.findIndex((other) => other.key === key && (other.by === null || (other.by.startsWith(PROGRAM) ? !awaited.has(other.by) : hasEnded(other.by))));
     const [lost] = index < 0 ? [] : pending.splice(index, 1);
     const isReused = lost !== undefined && (isAdding || !isTooOld(lost.operationId));
@@ -130,11 +134,6 @@ export class PlainOperations {
     awaited.add(by);
     calls.getStore()?.begun.add(by);
     return { ...ids, by, isReused };
-  }
-
-  /** A call that nobody waits for must not begin anything: the same call may be running again. */
-  private requireAgent(): void {
-    if (calls.getStore()?.isGone === true) throw new Error('This call was cancelled');
   }
 
   /** The answer has arrived. */
@@ -169,7 +168,7 @@ export class PlainOperations {
   renew(ids: Ids): Promise<Ids> {
     const operationId = v7();
     return this.change((pending) => {
-      this.requireAgent();
+      requireAgent();
       pending.splice(0, pending.length, ...pending.map((each) => (each.by === ids.by ? { ...each, operationId } : each)));
       return { ...ids, operationId };
     });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AccessError, type AccessState } from '../../src/e2e/access.js';
+import { AccessError, RULES, type AccessState } from '../../src/e2e/access.js';
 import { blockHash, FORMAT } from '../../src/e2e/block.js';
 import {
   BoardRuleError, boundsOf, emptyBoard, instructionField, ORIGIN, parseChange, titleField, type BoardState, type BoardTicket, type Change, type FileRef, type Text,
@@ -22,7 +22,7 @@ import { Directory } from './directory.js';
 import { memberOf } from './computer.js';
 import { Past, reportBack, serverAside } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
-import { hasTimeLeft, isWorthAnotherAttempt } from './plain-operations.js';
+import { hasTimeLeft, isWorthAnotherAttempt, requireAgent } from './plain-operations.js';
 import { recovering, repaired } from './repaired.js';
 import { checkSize } from './size.js';
 import { route } from './route.js';
@@ -101,6 +101,8 @@ export const LOST = '⚠ This content was lost when a backup was restored';
 /** A text of the board, as people and agents see it. */
 export const textOf = (text: Text | undefined): string => (text === null ? LOST : text ?? '');
 const RESTORED = 'The server was restored from a backup, and the owner has decided how this project goes on. This copy was changed to that. Look at the project again before you change anything';
+const NEWER = 'This project uses newer rules. Update agentboard-client';
+const TOO_LATE = 'Somebody else was faster, and this call has taken too long for another attempt. Nothing was changed. Make the same call again';
 const TEXTS = ['title', 'description', 'blockedReason'];
 
 /** Without `instruction`, the stored one stays. */
@@ -200,11 +202,21 @@ export class Project {
     if (!this.isOutdated) this.past.removeTickets(this.current);
   }
 
-  get state(): BoardState { return this.current; }
+  /** With newer rules only who belongs to it, and whether it is deleted: nobody here knows what the content means. */
+  get state(): BoardState {
+    if (!this.isNewer) return this.current;
+    const { projectId } = this.current;
+    return { ...this.current, columns: [], texts: { name: projectId }, tickets: new Map(), pending: [], refused: new Map() };
+  }
+  private get isNewer(): boolean { return this.current.rules > RULES; }
+  /** Before content is shown or changed. */
+  requireKnownRules(): void { if (this.isNewer) throw new BoardRuleError('forbidden', NEWER); }
   get entries(): readonly Entry[] { return this.chain.entries; }
 
   /** What an entry did to the board. Nothing if it does not count or cannot be read. */
-  changesAt(seq: number): readonly Change[] {
+  changesAt(seq: number): readonly Change[] { return this.isNewer ? [] : this.changesIn(seq); }
+
+  private changesIn(seq: number): readonly Change[] {
     const step = this.steps[seq - 1];
     if (step === undefined || step.content === 'gone' || !('changes' in step.content) || this.current.refused.has(seq)) return [];
     try {
@@ -286,6 +298,7 @@ export class Project {
 
   /** HTML or an image from the local copy. */
   content(ref: FileRef): Buffer {
+    this.requireKnownRules();
     const staged = this.staged.get(ref.blocks[0] ?? '');
     if (staged !== undefined) return Buffer.from(staged);
     const entry = this.chain.entries[ref.seq - 1];
@@ -619,6 +632,7 @@ export class Project {
   }
 
   requireTicket(id: string): BoardTicket {
+    this.requireKnownRules();
     const wanted = id.trim().replace(/^#/, '').toLowerCase();
     const exact = this.current.tickets.get(wanted);
     const hits = exact === undefined && wanted.length >= 8 ? [...this.current.tickets.values()].filter((other) => other.deleted === null && other.id.startsWith(wanted)) : [];
@@ -729,13 +743,14 @@ export class Project {
         if (earlier !== undefined) return counted(earlier);
         // The change was meant for another state
         if (isOther) throw new BoardRuleError('changed', RESTORED);
-        // The owner can still delete, and write the board down again
-        if (this.warning !== null && by !== 'new owner' && (this.isOutdated || by !== 'owner')) throw new BoardRuleError('forbidden', this.warning);
+        // The owner can still delete, and write the board down again. With newer rules everybody can do what has no content
+        if (this.warning !== null && by !== 'new owner' && (this.isOutdated || (by !== 'owner' && !this.isNewer))) throw new BoardRuleError('forbidden', this.warning);
         // The owner could, but then the copy would not be complete any more and could not be released
         if (by === 'member' && this.current.takeover?.status === 'running') throw takeoverRunning();
         const author = by === 'member' ? this.writer() : this.identity.keys;
         const draft = await build({ author, changes: [], epoch: this.current.epoch, keys: [] });
         if (draft.changes.length === 0 && draft.admin === undefined) return undefined;
+        if (draft.changes.length > 0) this.requireKnownRules();
         const key = draft.key ?? this.projectKeys.get(draft.epoch);
         if (key === undefined && draft.changes.length > 0) throw new E2eError('The project key is missing');
         checkSize(draft.changes, by === 'member', isState(draft.admin));
@@ -750,6 +765,9 @@ export class Project {
           applyEntry(this.current, next.access, openEntry(stored, key), true);
           return next;
         });
+        // Loading and building can have taken long, and up to here nothing was saved
+        requireAgent();
+        if (attempt > 1 && !hasTimeLeft()) throw new BoardRuleError('changed', TOO_LATE);
         let problem: unknown = new TamperError('it confirms a change that is not in the project');
         try {
           const body = { ...stored, keys: draft.keys };
@@ -761,14 +779,16 @@ export class Project {
         } catch (error) {
           if (error instanceof ServerError && error.code === 'version_conflict' && attempt < 8) {
             if (hasTimeLeft()) continue;
-            problem = new BoardRuleError('changed', 'Somebody else was faster, and this call has taken too long for another attempt. Nothing was changed. Make the same call again');
+            problem = new BoardRuleError('changed', TOO_LATE);
           } else problem = error;
         }
         const refusal = problem instanceof ServerError && problem.code === 'owner_changed' ? unconfirmed(this.identity.role) : isRefusal(problem) ? problem : undefined;
-        // There is nothing to look at, and the next attempt gets another project id
-        if (isNew && refusal !== undefined) throw refusal;
         // The answer was lost, a refusal, or about an earlier call. Only the project itself tells whether the entry has arrived
-        try { await this.fetchNew(); } catch (second) { throw new UncertainError(second instanceof TamperError || second instanceof OwnerChangedError ? second : problem); }
+        try { await this.fetchNew(); } catch (second) {
+          // It says that there is no such project
+          if (isNew && refusal !== undefined && second instanceof ServerError && second.status === 404) throw refusal;
+          throw new UncertainError(second instanceof TamperError || second instanceof OwnerChangedError ? second : problem);
+        }
         const arrived = done();
         if (arrived !== undefined) return entryHash(arrived) === entryHash(entry) ? undefined : counted(arrived);
         throw refusal ?? new UncertainError(problem);
@@ -976,7 +996,7 @@ export class Project {
     const isHere = (id: string): boolean => !this.absent.has(id);
     return this.chain.entries.flatMap(({ seq, admin }) => {
       if (admin?.project?.step === 'purge') return this.chain.entries.some(({ blocks }) => blocks.some(({ id }) => isHere(id))) ? [this.id] : [];
-      return admin?.remove?.blocks.some(isHere) === true ? this.changesAt(seq).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId) : [];
+      return admin?.remove?.blocks.some(isHere) === true ? this.changesIn(seq).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId) : [];
     });
   }
 

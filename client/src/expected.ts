@@ -201,11 +201,19 @@ export function checkProjectFields(project: Project, expected: Expected): (field
 /** How many of the latest changes are named. */
 const MOST_CHANGES = 20;
 
+/** What an entry did, also if no activity names it. */
+function describeEntry(project: Project, entry: Entry): { ticketId: string | null; agentId: string | null; details: string }[] {
+  const activities = activityViews(project, entry).map(({ ticketId, agentId, details }) => ({ ticketId, agentId, details }));
+  if (activities.length > 0) return activities;
+  const details = entry.admin?.access !== undefined ? 'Changed the members or keys of the project' : project.state.refused.has(entry.seq) ? 'Wrote an entry that does not count' : 'Changed something else about the project';
+  return [{ ticketId: null, agentId: agentOf(project, entry.author), details }];
+}
+
 /** Before a project is deleted with everything in it: nothing at all may have happened there. */
 export function checkProject(project: Project, expected: Expected): () => void {
   return () => {
     const known = projectReadAt(project, expected);
-    const changes = typeof known === 'string' ? undefined : project.saved.entries.slice(known).flatMap((entry) => activityViews(project.saved, entry)).map(({ ticketId, agentId, details }) => ({ ticketId, agentId, details }));
+    const changes = typeof known === 'string' ? undefined : project.saved.entries.slice(known).flatMap((entry) => describeEntry(project.saved, entry));
     if (changes?.length === 0) return;
     const present = presentProject(project);
     throw new ConflictError(typeof known === 'string' ? known : CHANGED, { project: present, ...(changes === undefined ? {} : { changes: changes.slice(-MOST_CHANGES) }) }, present.version_id);
