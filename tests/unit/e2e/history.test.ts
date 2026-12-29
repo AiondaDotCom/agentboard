@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { sealBlock } from '../../../src/e2e/block.js';
 import type { BoardState, BoardTicket } from '../../../src/e2e/board.js';
 import { signCard, type Member } from '../../../src/e2e/entry.js';
-import { applyEntry, buildBoard, openEntry, stateChanges } from '../../../src/e2e/history.js';
+import { applyEntry, buildBoard, openEntry, stateChanges, type Step } from '../../../src/e2e/history.js';
 import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
 import type { PackedChange } from '../../../src/e2e/payload.js';
 import type { StoredEntry } from '../../../src/e2e/wire.js';
@@ -151,13 +151,14 @@ describe('a takeover', () => {
   });
 
   it.each<[string, readonly PackedChange[], RegExp]>([
-    ['another kind of change', [update(T1, {})], /does not belong to a takeover/],
+    ['another kind of change', [update(T1, { order: 1 })], /does not belong to a takeover/],
     ['no place', [change('ticket.create', T1, { title: 'x', order: 'x', ...origin })], /has no place/],
+    ['no place at all', [change('ticket.create', T1, { title: 'x', ...origin })], /has no place/],
     ['no origin', [change('ticket.create', T1, { title: 'x', order: 1 })], /needs its origin/],
-    ['an unknown dependency', [change('ticket.create', T1, { title: 'x', dependsOn: [T2], ...origin })], /another ticket/],
-    ['a circle', [change('ticket.create', T1, { title: 'x', dependsOn: [T2], ...origin }), change('ticket.create', T2, { title: 'x', dependsOn: [T1], ...origin })], /circle/],
-    ['a strange assignee', [change('ticket.create', T1, { title: 'x', assignee: 1, ...origin })], /only be assigned/],
-    ['a group with two agents', [change('ticket.create', T1, { title: 'x', group: 'g', assignee: 'agent-iris', ...origin }), change('ticket.create', T2, { title: 'x', group: 'g', assignee: 'agent-hermes', ...origin })], /already belongs/],
+    ['an unknown dependency', [change('ticket.create', T1, { title: 'x', order: 1, dependsOn: [T2], ...origin })], /another ticket/],
+    ['a circle', [change('ticket.create', T1, { title: 'x', order: 1, dependsOn: [T2], ...origin }), change('ticket.create', T2, { title: 'x', order: 1, dependsOn: [T1], ...origin })], /circle/],
+    ['a strange assignee', [change('ticket.create', T1, { title: 'x', order: 1, assignee: 1, ...origin })], /only be assigned/],
+    ['a group with two agents', [change('ticket.create', T1, { title: 'x', order: 1, group: 'g', assignee: 'agent-iris', ...origin }), change('ticket.create', T2, { title: 'x', order: 1, group: 'g', assignee: 'agent-hermes', ...origin })], /already belongs/],
   ])('does not count at all with %s', (_name, given, reason) => {
     const world = start(given);
     release(world);
@@ -207,6 +208,43 @@ describe('the board as the owner writes it down', () => {
     expect(shown(world.board)).toEqual(shown(without(beforeSecond, T1)));
   });
 
+  it('gives new and old copies the same, also about what did not count before', () => {
+    const world = full();
+    world.write(hermes, { changes: [update(T1, { column: 'x' })] });
+    let state = world.board;
+    world.close(state, MEMBERS, { remove: { blocks: [], rejected: [world.head.seq] } });
+    const step = world.steps.at(-1) as Step;
+    state = applyEntry(state, step.access, step);
+    expect(state).toEqual(world.board);
+    expect([...state.refused.keys()]).toEqual([6]);
+  });
+
+  it('keeps ids inside of tickets, even if the owner forgot to list them', () => {
+    const world = full();
+    const [project, ...tickets] = stateChanges(world.board) as [PackedChange, ...PackedChange[]];
+    world.close(world.board, MEMBERS, { changes: [{ ...project, content: { ...project.content, usedIds: [] } }, ...tickets] });
+    expect(world.board.stuck).toBeNull();
+    for (const id of ['comment-01', 'draft-0001', 'shot-00001', 'diagram-0001', T1]) {
+      world.write(hermes, { changes: [ticket(id)] });
+      expect(world.refusal).toMatch(/already used/);
+    }
+  });
+
+  it('names its own project', () => {
+    const world = full();
+    const [project, ...tickets] = stateChanges(world.board) as [PackedChange, ...PackedChange[]];
+    world.close(world.board, MEMBERS, { changes: [{ ...project, head: { ...project.head, objectId: 'project-0002' } }, ...tickets] });
+    expect(world.board.stuck).toMatch(/incomplete/);
+  });
+
+  it('does not make this version understand newer rules', () => {
+    const world = full();
+    const before = world.board;
+    world.write(owner, { admin: { rules: 2 } });
+    world.close(before, MEMBERS);
+    expect(world.board.stuck).toMatch(/Update agentboard-client/);
+  });
+
   it('is needed as well if new owner keys give up an epoch', () => {
     const world = full();
     const before = world.board;
@@ -228,6 +266,10 @@ describe('the board as the owner writes it down', () => {
       withTicket({ column: 'nowhere' }), withTicket({ assignee: 'agent-nobody' }), withTicket({ dependsOn: ['ticket-0009'] }), withTicket({ dependsOn: [T2] }), withTicket({ texts: { title: 1 } }), withTicket({ comments: [{}] }), withTicket({ comments: null }),
       withTicket({ drafts: [{ id: 'x', versions: [] }] }), withTicket({ drafts: [{ id: 'x', versions: [null] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, seq: 99 } }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, screenshots: [{}] }] }] }),
       withTicket({ diagrams: [{ id: 'x', versions: [{}] }] }), withTicket({ revisions: [1] }), withTicket({ deleted: { seq: 1, hash: 'x', time: 1, author: 'x' } }),
+      withTicket({ priority: 'urgent' }), withTicket({ workType: 'x' }), withTicket({ group: ' ' }), withTicket({ texts: { title: '' } }), withTicket({ texts: { title: 'x', note: 'x' } }), withTicket({ dependsOn: [1] }),
+      withTicket({ drafts: [{ ...draft, versions: [{ ...version, approvedAt: 'x' }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, review: 1 }] }] }), withTicket({ drafts: [{ ...draft, versions: [{ ...version, file: { ...version?.file, blocks: ['x'] } }] }] }),
+      // An id that is somewhere inside belongs to that, for good
+      withTicket({ comments: [...content.comments, ...content.comments] }), withTicket({ comments: [{ ...content.comments[0], id: 'X' }] }),
     ];
     for (const changes of wrong) {
       const world = full();
@@ -300,6 +342,60 @@ describe('newer rules', () => {
     world.write(owner, { admin: { project: { step: 'delete' } } });
     expect(world.board).toMatchObject({ stuck: expect.stringMatching(/Update agentboard-client/) as string, deleted: { seq: 5 } });
     expect(world.board.tickets.size).toBe(1);
+  });
+});
+
+describe('an agent that becomes a computer of the owner', () => {
+  it('loses its tickets', () => {
+    const world = new World(owner).start(MEMBERS);
+    world.write(hermes, { changes: [ticket(T1, { assignee: 'agent-iris' })] });
+    world.write(owner, { admin: { access: world.members([HERMES, { ...IRIS, computer: true }]) } });
+    expect(world.ticket(T1)).toMatchObject({ assignee: null, revisions: [{ field: 'assignee', before: 'agent-iris' }] });
+  });
+});
+
+describe('a project that was removed for good', () => {
+  it('is as empty for old copies as for new ones', () => {
+    const world = new World(owner).start(MEMBERS);
+    world.write(hermes, { changes: [ticket(T1), ticket(T2, { column: 'x' })] });
+    world.write(hermes, { changes: [ticket(T3)] });
+    let state = world.board;
+    for (const project of [{ step: 'delete' }, { step: 'purge' }] as const) {
+      world.write(owner, { admin: { project: project.step === 'purge' ? { ...project, refers: { seq: world.head.seq, hash: world.head.hash } } : project } });
+      const step = world.steps.at(-1) as Step;
+      state = applyEntry(state, step.access, step);
+    }
+    expect(state).toEqual(world.board);
+    expect(state).toMatchObject({ columns: [], tickets: new Map(), texts: {} });
+  });
+});
+
+describe('after a border', () => {
+  it('a failed change leaves nothing behind, and the others stay', () => {
+    const world = new World(owner).start(MEMBERS);
+    world.write(hermes, { changes: [ticket(T1), ticket(T2, { dependsOn: [T1] }), ticket(T3)] });
+    // The owner has forgotten to list this one
+    world.write(hermes, { changes: [update(T1, { dependsOn: [T2] }), ticket('ticket-0004', { column: 'done', dependsOn: [T1] }), update(T2, { title: 'Second' })] });
+    world.write(hermes, { changes: [remove(T3)] });
+    const { seq, hash } = world.head;
+    world.write(owner, { changes: [change('ticket.purge', T3, undefined, { refers: { seq, hash } })], admin: { remove: { blocks: world.blocksOf(T3), rejected: [] } } });
+    const { tickets, usedIds } = world.board;
+    expect([...tickets.keys()]).toEqual([T1, T2]);
+    expect([tickets.get(T1)?.dependsOn, tickets.get(T2)?.texts['title'], usedIds.has('ticket-0004')]).toEqual([[], 'Second', false]);
+  });
+
+  it('many changes do not take long', () => {
+    const world = new World(owner).start(MEMBERS);
+    const id = (index: number): string => `ticket-${String(index).padStart(6, '0')}`;
+    world.write(hermes, { changes: Array.from({ length: 4000 }, (_, index) => ticket(id(index))) });
+    world.write(hermes, { changes: Array.from({ length: 4000 }, (_, index) => update(id(index), { priority: 'high' })) });
+    world.write(hermes, { changes: [remove(id(0))] });
+    world.purge(id(0));
+    const { steps } = world;
+    const start = performance.now();
+    expect(buildBoard(world.projectId, owner.publicKeys, steps).tickets.size).toBe(3999);
+    // Copying the board for each change took seconds
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });
 

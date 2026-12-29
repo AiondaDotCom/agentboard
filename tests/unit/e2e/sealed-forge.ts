@@ -59,12 +59,13 @@ export class SealedForge {
   }
 
   /** Project keys of these epochs for the owner, and of the last one for everybody. */
-  access(members: readonly Member[], epochs: readonly number[] = [this.state.epoch], removed = this.state.members.map(({ agentId }) => agentId).filter((id) => !members.some(({ agentId }) => agentId === id))): { access: Access; keys: WrappedKey[] } {
+  access(members: readonly Member[], epochs: readonly number[] = [this.state.epoch], removed = this.state.members.map(({ agentId }) => agentId).filter((id) => !members.some(({ agentId }) => agentId === id)), lost: readonly number[] = [...this.state.lostEpochs]): { access: Access; keys: WrappedKey[] } {
     const wrap = (epoch: number, keys: PublicKeys): WrappedKey => {
       if (!this.keys.has(epoch)) this.keys.set(epoch, newKey());
       return wrapProjectKey(this.keys.get(epoch) as Buffer, this.projectId, epoch, keys);
     };
-    const wrapped = [...epochs.map((epoch) => wrap(epoch, this.owner.publicKeys)), ...members.map(({ keys }) => wrap(epochs.at(-1) as number, keys))];
+    const newest = epochs.at(-1) as number;
+    const wrapped = [...epochs.map((epoch) => wrap(epoch, this.owner.publicKeys)), ...members.flatMap(({ keys }) => Array.from({ length: newest }, (_, index) => index + 1).filter((epoch) => epoch === newest || (this.keys.has(epoch) && !lost.includes(epoch) && !this.state.wrappedKeys.has(`${String(epoch)}/${keyId(keys)}`))).map((epoch) => wrap(epoch, keys)))];
     return { access: { members, removed, keys: Object.fromEntries(wrapped.map((key) => [`${String(key.epoch)}/${key.recipient}`, wrappedKeyHash(key)])) }, keys: wrapped };
   }
 
@@ -92,7 +93,7 @@ export class SealedForge {
     if (this.state.purged) return this.sign(this.owner, { admin: { owner: true, card } });
     const epoch = this.state.epoch + 1;
     const epochs = Array.from({ length: epoch }, (_, index) => index + 1).filter((each) => !lost.includes(each) && !this.state.lostEpochs.has(each));
-    const { access, keys } = this.access(members, epochs);
+    const { access, keys } = this.access(members, epochs, undefined, [...lost, ...this.state.lostEpochs]);
     return this.sign(this.owner, { admin: { owner: true, card, access, ...(lost.length === 0 ? {} : { lostEpochs: lost }), ...(remove === undefined ? {} : { remove: { blocks: remove, rejected: [] } }) }, keys, epoch, count: lost.length === 0 ? 0 : 2 });
   }
 
@@ -100,7 +101,7 @@ export class SealedForge {
     const close: Closing = { number, set, lost, dropped };
     if (this.state.purged) return this.sign(this.owner, { admin: { close } });
     const epoch = this.state.epoch + 1;
-    const { access, keys } = this.access(members, [epoch], []);
+    const { access, keys } = this.access(members, [epoch], [], [...lostEpochs ?? [], ...this.state.lostEpochs]);
     return this.sign(this.owner, {
       admin: {
         close, access, ...(lostEpochs === undefined ? {} : { lostEpochs }), ...(remove === undefined ? {} : { remove: { blocks: remove, rejected: [] } }),
@@ -146,7 +147,7 @@ export class SealedForge {
 export const idsOf = ({ entry }: { readonly entry: Entry }): string[] => entry.blocks.map(({ id }) => id);
 
 /** A request as clients send it, with bytes in both directions. */
-export async function callServer(app: express.Express, method: 'get' | 'post' | 'put' | 'delete', route: string, headers: object, body?: object): Promise<{ status: number; body: any; size: number }> { // eslint-disable-line @typescript-eslint/no-explicit-any
+export async function callServer(app: express.Express, method: 'get' | 'post' | 'put' | 'delete', route: string, headers: Readonly<Record<string, string>>, body?: object): Promise<{ status: number; body: any; size: number }> { // eslint-disable-line @typescript-eslint/no-explicit-any
   const asked = request(app)[method](`/api/e2e${route}`).set(headers).buffer(true).parse((answer, done) => {
     const chunks: Buffer[] = [];
     answer.on('data', (chunk: Buffer) => { chunks.push(chunk); });

@@ -57,6 +57,8 @@ describe('content of an entry', () => {
     expect([priority, comment, deleted].map((blocks) => blocks.length)).toEqual([2, 2, 2]);
     expect(read(comment)).toEqual([{ head: { kind: 'comment.create' }, content: { body: 'ü'.repeat(3000) }, blocks: [(comment[1] as Block).id] }]);
     expect(read(deleted)).toEqual([{ head: { kind: 'ticket.delete' }, blocks: [] }]);
+    // The empty block at the end says nothing, so it is not missed
+    expect(read(deleted, [1])).toEqual(read(deleted));
   });
 
   it('can be large, with a file, and with more blocks than needed', () => {
@@ -93,12 +95,15 @@ describe('content of an entry', () => {
     expect(() => read(forged({ changes: [{ content: { blocks: [0], length: 2 } }] }))).toThrow('used twice');
     expect(() => read(forged({ changes: [{ content: place }, { content: place }] }))).toThrow('used twice');
     expect(() => read(forged({ changes: [{ content: { ...place, length: 1 } }] }))).toThrow('another length');
-    for (const wrong of [null, { blocks: [], length: 0 }, { blocks: ['1'], length: 2 }, { blocks: [1], length: -1 }, { blocks: [1, 2], length: 2 }]) expect(() => read(forged({ changes: [{ content: wrong }] }))).toThrow('Malformed place');
-    for (const wrong of ['no json', '[]', { changes: 1 }, { changes: [1] }]) expect(() => read(forged(wrong))).toThrow('Malformed');
+    for (const wrong of [null, { blocks: [], length: 0 }, { blocks: ['1'], length: 2 }, { blocks: [1], length: -1 }, { blocks: [1, 2], length: 2 }, { ...place, note: 'x' }]) expect(() => read(forged({ changes: [{ content: wrong }] }))).toThrow('Malformed place');
+    for (const wrong of ['no json', '[]', { changes: 1 }, { changes: [1] }, { changes: [], note: 'x' }]) expect(() => read(forged(wrong))).toThrow('Malformed');
     expect(() => read(forged({ changes: [] }, 1, 0))).toThrow('Malformed head');
     expect(() => read(forged({ changes: [] }, 1, 9))).toThrow('Malformed head');
     expect(() => read([sealBlock(Buffer.of(1), context, key)])).toThrow('Malformed head');
     expect(() => unpack([], [], context, key)).toThrow('not in its entry');
+    // No ticket would name it, so nobody could remove it for good
+    expect(() => read([...forged({ changes: [{}] }), sealBlock(Buffer.from('hidden'), context, key)])).toThrow('belongs to nothing');
+    expect(() => pack([{ head: {}, file: Buffer.alloc(8192 * 8188) }], context, key)).toThrow('too much for one entry');
   });
 
   it('keeps any text as it is', () => {

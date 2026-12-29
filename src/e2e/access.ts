@@ -1,5 +1,5 @@
 import { E2eError } from './encoding.js';
-import { EMPTY_CHAIN, entryHash, isCardSigned, isEntrySigned, type Access, type Admin, type ChainHead, type Entry, type Member } from './entry.js';
+import { EMPTY_CHAIN, entryHash, isBoardWritten, isCardSigned, isEntrySigned, type Access, type Admin, type ChainHead, type Entry, type Member } from './entry.js';
 import { FORMAT } from './block.js';
 import { keyId, type PublicKeys } from './keys.js';
 import { OwnerChangedError } from './owner-change.js';
@@ -110,11 +110,12 @@ function checkForm({ seq, blocks, admin = {} }: Entry, state: AccessState): void
   rule(lostEpochs === undefined || owner === true || close !== undefined, 'invalid', 'Only new owner keys or the end of a restore can give up project keys');
   if (state.purged) {
     // Nothing is left to read there, so nobody needs a key. None of these opens it again
-    const isDecision = owner === true ? only(admin, 'owner', 'card') : close !== undefined ? only(admin, 'close') : takeover?.step === 'reject' || takeover?.step === 'delete-source' ? only(admin, 'takeover') : false;
+    const isDecision = owner === true ? card !== undefined && only(admin, 'owner', 'card') : close !== undefined ? only(admin, 'close') : takeover?.step === 'reject' || takeover?.step === 'delete-source' ? only(admin, 'takeover') : false;
     rule(isDecision && isEmpty, 'project_deleted', 'The project was removed for good');
     return;
   }
   if (owner === true) {
+    rule(card !== undefined, 'invalid', 'New owner keys need a project card of their own');
     rule(access !== undefined && only(admin, 'owner', 'card', 'access', 'lostEpochs', 'remove') && isEmpty === (lostEpochs === undefined), 'invalid', 'New owner keys need new members in the same entry, and nothing else');
     return;
   }
@@ -131,7 +132,7 @@ function checkForm({ seq, blocks, admin = {} }: Entry, state: AccessState): void
   else rule(parts === 0 || isEmpty, 'invalid', 'This decision is an entry of its own');
 }
 
-function checkAccess(access: Access, { epoch }: Entry, state: AccessState, owner: PublicKeys, isClosing: boolean): void {
+function checkAccess(access: Access, { epoch, admin = {} }: Entry, state: AccessState, owner: PublicKeys, isClosing: boolean): void {
   const { members, keys, removed } = access;
   const ids = [...members.map(({ agentId }) => agentId), ...members.map((member) => keyId(member.keys)), keyId(owner)];
   rule(new Set(ids).size === ids.length, 'invalid', 'A member is listed twice');
@@ -145,6 +146,12 @@ function checkAccess(access: Access, { epoch }: Entry, state: AccessState, owner
   rule(!hasLeft || epoch === state.epoch + 1, 'invalid', 'Removing a member needs a new epoch');
   const needed = [owner, ...members.map((member) => member.keys)].map((each) => `${String(epoch)}/${keyId(each)}`);
   rule(needed.every((place) => Object.hasOwn(keys, place)), 'invalid', 'A member would not get the project key');
+  const lost = new Set([...state.lostEpochs, ...(admin.lostEpochs ?? [])]);
+  const hasAll = (each: string): boolean => Array.from({ length: epoch }, (_, index) => index + 1).every((every) => lost.has(every) || Object.hasOwn(keys, `${String(every)}/${each}`) || state.wrappedKeys.has(`${String(every)}/${each}`));
+  rule(members.every((member) => hasAll(keyId(member.keys))), 'invalid', 'A member would not get the keys for the earlier entries');
+  // Whoever had the old folder and two factors can open its key pair
+  const computers = new Set(state.members.filter(({ computer }) => computer === true).map((member) => keyId(member.keys)));
+  rule(admin.owner !== true || members.every((member) => !computers.has(keyId(member.keys))), 'invalid', 'Computers of the owner need new keys as well');
   rule(Object.keys(keys).every((place) => Number(place.split('/')[0]) <= epoch), 'invalid', 'A project key is for a later epoch');
 }
 
@@ -204,6 +211,8 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
   rule(isOwner || entry.admin === undefined || (isHiding && only(admin, 'project')), 'forbidden', 'Only the owner may do this');
   checkForm(entry, state);
   rule(isOwner || state.takeover?.status !== 'running', 'takeover_running', 'This project is still being taken over. Nothing can be changed until the owner releases it');
+  // Its board was written down before the takeover was complete, so nothing more can be added to either
+  rule(state.takeover?.status !== 'running' || state.takeover.interrupted !== true || entry.admin !== undefined, 'takeover_running', 'A backup was restored during this takeover. It can only be rejected and started again');
   rule(card === undefined || (card.format === FORMAT && isCardSigned(card, state.projectId, owner)), 'invalid', 'The project card is not signed by the owner');
 
   const isNewEpoch = admin.owner === true || close !== undefined;
@@ -243,7 +252,7 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
   const isEnded = takeover?.status === 'rejected' && state.takeover?.status !== 'rejected';
   const purged = state.purged || project?.step === 'purge';
   // The end of a restore, or new keys after a loss, write the whole board down again
-  const isBaseline = !purged && (close !== undefined || lostEpochs.length > 0) && entry.blocks.length > 0;
+  const isBaseline = !purged && isBoardWritten(entry);
   const authors = new Map(seq === 1 ? emptyAccess(state.projectId, owner).authors : state.authors);
   if (admin.owner === true) authors.set(author, { agentId: null, name: '', keys: owner });
   for (const { agentId, name, keys: publicKeys, computer } of access?.members ?? []) authors.set(keyId(publicKeys), { agentId, name, keys: publicKeys, ...(computer === undefined ? {} : { computer }) });
@@ -262,6 +271,6 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
     lost: close === undefined ? state.lost : new Set([...state.lost, ...close.lost]),
     lostEpochs: allLost,
     border: isBaseline ? seq : remove === undefined ? state.border : seq - 1,
-    rejected: isBaseline ? new Set() : remove === undefined ? state.rejected : new Set([...state.rejected, ...remove.rejected]),
+    rejected: remove === undefined ? state.rejected : new Set([...state.rejected, ...remove.rejected]),
   };
 }
