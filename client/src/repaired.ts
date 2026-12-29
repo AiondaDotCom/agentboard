@@ -1,7 +1,9 @@
-import { boundsOf, revise, titleField, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
+import { boundsOf, isObjectId, MAX_COLUMNS, newTicket, revise, titleField, type BoardState, type BoardTicket, type Change } from '../../src/e2e/board.js';
 import type { Member } from '../../src/e2e/entry.js';
+import { applyEntry } from '../../src/e2e/history.js';
 import { keyId, type KeyPair } from '../../src/e2e/keys.js';
-import { DEFAULT_COLUMNS } from '../../src/types.js';
+import { COLUMN_ID_RE, DEFAULT_COLUMNS } from '../../src/types.js';
+import { changesIn, ticketOf } from './reading.js';
 
 /**
  * The board as the owner is going to write it down after a loss. Whatever is known stays. Where a
@@ -32,10 +34,55 @@ export function repaired(board: BoardState, members: readonly Member[], away: Re
   return { ...board, columns, texts, tickets: new Map(tickets.map((ticket) => [ticket.id, ticket])), usedIds: new Set([...board.usedIds, ...purged]) };
 }
 
-/** If even the start of the project is gone, the columns the tickets name are all that is left. */
+/** If even the start of the project is gone, the usual columns and those the tickets name are all that is left. */
 function columnsOf({ projectId, columns, texts }: BoardState, tickets: readonly BoardTicket[]): Pick<BoardState, 'columns' | 'texts'> {
-  if (columns.length >= 2) return { columns, texts };
-  const named = [...new Set([...DEFAULT_COLUMNS.map(({ id }) => id), ...tickets.map(({ column }) => column)])].filter((id) => id !== '').slice(0, 20);
-  const titles = new Map(DEFAULT_COLUMNS.map(({ id, title }) => [id, title]));
-  return { columns: named, texts: { ...Object.fromEntries(named.map((id) => [titleField(id), titles.get(id) ?? id])), name: projectId, ...texts } };
+  return columns.length >= 2 ? { columns, texts } : withColumns({ projectId, columns, texts }, tickets.map(({ column }) => column));
+}
+
+const USUAL = new Map(DEFAULT_COLUMNS.map(({ id, title }) => [id, title]));
+
+/** The last column stays the last one: there, tickets are finished. */
+function withColumns({ projectId, columns, texts }: Pick<BoardState, 'projectId' | 'columns' | 'texts'>, named: readonly string[]): Pick<BoardState, 'columns' | 'texts'> {
+  const known = columns.length >= 2 ? columns : DEFAULT_COLUMNS.map(({ id }) => id);
+  const added = [...new Set(named)].filter((id) => COLUMN_ID_RE.test(id) && !known.includes(id)).slice(0, MAX_COLUMNS - known.length);
+  const all = [...known.slice(0, -1), ...added, known.at(-1) as string];
+  return { columns: all, texts: { name: projectId, ...Object.fromEntries(all.map((id) => [titleField(id), USUAL.get(id) ?? id])), ...texts } };
+}
+
+/**
+ * Behind a loss, entries that count can name columns and tickets nobody knows any more. The rules
+ * refuse them, and what they say would be gone with the rest. So whatever they need is assumed to have been there.
+ */
+export function recovering(): typeof applyEntry {
+  let isIncomplete = false;
+  return (state, access, opened) => {
+    const { seq, time, admin } = opened.entry;
+    const next = applyEntry(state, access, opened);
+    const changes = changesIn(opened);
+    const isLacking = isIncomplete;
+    isIncomplete ||= opened.content === 'gone' || changes.some(({ content }) => content === null);
+    // Up to the border nothing is refused: what does not fit is only left out
+    if (!isLacking || access.purged || (!next.refused.has(seq) && seq > access.border)) return next;
+    const again = applyEntry(withNamed(state, changes, time), access, opened);
+    if (!again.refused.has(seq)) return again;
+    // Even if the deletion before it is gone: this order counts
+    const purged = admin?.remove === undefined ? [] : changes.filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId);
+    return { ...next, tickets: new Map([...next.tickets].filter(([id]) => !purged.includes(id))), usedIds: new Set([...next.usedIds, ...purged]) };
+  };
+}
+
+/** `changes` as if everything they name had been there before. */
+function withNamed(state: BoardState, changes: readonly Change[], time: number): BoardState {
+  const created = new Set(changes.filter(({ kind }) => kind === 'ticket.create').map(({ objectId }) => objectId));
+  const strings = (field: string): string[] => changes.flatMap(({ content }) => content?.[field] ?? []).filter((value) => typeof value === 'string');
+  const { columns, texts } = withColumns(state, strings('column'));
+  const titles = Object.fromEntries(strings('columns').map((id) => [titleField(id), USUAL.get(id) ?? id]));
+  const tickets = new Map(state.tickets);
+  const named = [...changes.flatMap((change) => ticketOf(change) ?? []), ...strings('dependsOn')];
+  const mark = { seq: 0, hash: '', time, author: '' };
+  for (const id of named) {
+    if (created.has(id) || state.usedIds.has(id) || !isObjectId(id)) continue;
+    tickets.set(id, { ...newTicket({ draft: { ...state, columns, tickets, usedIds: new Set() }, change: { kind: 'ticket.create', objectId: id }, mark }), texts: { title: null }, incomplete: true });
+  }
+  return { ...state, columns, texts: { ...titles, ...texts }, tickets, usedIds: new Set([...state.usedIds, ...tickets.keys()]) };
 }

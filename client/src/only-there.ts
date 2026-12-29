@@ -56,7 +56,10 @@ export async function onlyThere(workspace: Workspace, projectId: string, source:
     const title = all.filter(({ change, texts }) => change.objectId === id && texts['title'] !== undefined).at(-1)?.texts['title'] ?? id;
     return parts.length === 0 ? [] : [{ id, title, parts }];
   });
-  const project = changes.some(({ change }) => change.kind === 'project.update' || change.kind === 'project.state');
+  // The end of a restore writes everything down again, also what nobody has changed
+  const stateOf = ({ texts, values }: Pick<Read, 'texts' | 'values'>): string => JSON.stringify([Object.entries(texts).filter(([field]) => field !== ORIGIN).sort(([a], [b]) => (a < b ? -1 : 1)), values['columns']]);
+  const isChanged = (each: Read): boolean => each.change.kind === 'project.update' || (each.change.kind === 'project.state' && (start === undefined || stateOf(each) !== stateOf(start)));
+  const project = changes.some(isChanged);
   const all = project ? [{ id: projectId, title: changes.filter(({ change, texts }) => change.objectId === projectId && texts['name'] !== undefined).at(-1)?.texts['name'] ?? projectId, parts: ['name, description or columns of the project'] }, ...tickets] : tickets;
   return { digest: createHash('sha256').update(JSON.stringify([old !== null, all, changes.length])).digest('hex'), isOldThere: old !== null, tickets: all };
 }

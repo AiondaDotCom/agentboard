@@ -151,7 +151,7 @@ interface Loaded {
 /** Agents whose number the owner has compared since the restore. Only their new keys become members. */
 interface Restored { readonly set: string; readonly agents: readonly { readonly agentId: string; readonly projects: readonly string[] }[] }
 const FILE = 'restored-agents.json';
-const FIRST_LIST = 'The first member list of this project is missing or damaged in every copy so far. Without it nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy';
+const UNCHECKABLE = 'The history of this project is damaged or incomplete in every copy so far. Nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy';
 const OUTDATED = 'This project still belongs to earlier owner keys. Change it first under "Owner keys and computers"';
 
 const DISPUTED = 'This history contains deletions for good, or a finished restore, signed with a former owner key. They may be forged. Confirm each of them, or continue with another history';
@@ -246,7 +246,7 @@ export class Restore {
     if (status.head === null) {
       const stuck = await this.stuck(status.id);
       const withheld = !stuck.givenUp && await this.isWithheld(status.id);
-      return { view: { ...empty, problem: withheld ? WITHHELD : FIRST_LIST, withheld, stuck: withheld ? null : stuck }, agents: [] };
+      return { view: { ...empty, problem: withheld ? WITHHELD : UNCHECKABLE, withheld, stuck: withheld ? null : stuck }, agents: [] };
     }
     let loaded: Loaded;
     try {

@@ -182,8 +182,7 @@ describe('Zwei Verläufe, das neue Projekt endgültig gelöscht', () => {
     await close(id, view.onlyHere?.digest, view.orders.map(({ hash }) => hash));
     expect(server.service.e2e.takeoverOf(source)?.projectId ?? null).toBe(wanted === 'released' ? id : null);
     expect(isWritable()).toBe(wanted === 'rejected');
-    const contents = (server.db as unknown as { db: Database }).db.prepare("SELECT count(*) AS count FROM e2e_contents WHERE project_id = ? AND content LIKE '%sealed%'").get(id);
-    expect(contents).toEqual({ count: 0 });
+    expect((server.db as unknown as { db: Database }).db.prepare('SELECT count(*) AS count FROM sealed_blocks WHERE project_id = ? AND data IS NOT NULL').get(id)).toEqual({ count: 0 });
     expect((await new Rescue(owner).view(id)).tickets).toEqual([]);
   });
 });
@@ -220,7 +219,7 @@ describe('a takeover that ended after the backup', () => {
     expect(server.db.getProject(source)).toBeUndefined();
     const saved = (await again().refresh()).filter(({ state }) => state.takeover === null);
     expect(saved.map(titles)).toEqual([['Readable']]);
-    expect(server.db.e2e.entries(project.id, 0, 200).at(-1)?.entry.changes[0]?.kind).toBe('takeover.delete-source');
+    expect(server.db.e2e.entries(project.id, 0).at(-1)?.entry.admin).toEqual({ takeover: { step: 'delete-source', source } });
   });
 
   it('Neues Projekt nach der Freigabe als gelöscht markiert: stays hidden after the closing entry, and can be written after it was restored', async () => {
@@ -305,7 +304,7 @@ describe('a rejected takeover deleted for good', () => {
     const { found, message } = await refusal();
     expect(message).toMatch(/Unknown work/);
     expect(found.tickets).toHaveLength(1);
-    expect(found.tickets[0]?.parts).toEqual(['fields', 'comments', 'drafts', 'process diagrams']);
+    expect([...found.tickets[0]?.parts ?? []].sort()).toEqual(['comments', 'drafts', 'fields', 'process diagrams']);
     const saved = await new Rescue(owner).bring(await new Rescue(owner).view(id), 'Saved', found.tickets.map((each) => each.id));
     expect(ticketViews(saved)).toMatchObject([{ title: 'Readable' }]);
     await refusal('something else');

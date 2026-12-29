@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ORIGIN } from '../../src/e2e/board.js';
 import { fingerprint } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { OwnerDoor, type NewPasskey } from '../src/owner.js';
@@ -10,6 +11,7 @@ import { pairAgent } from '../src/pairing.js';
 import { Workspace, type Project } from '../src/project.js';
 import { Restore, type ReviewedHead } from '../src/restore.js';
 import { LocalUi } from '../src/ui.js';
+import { contentOf, damageEntry, forgetProject, loseBlocks } from './losing.js';
 import { ADMIN_KEY, codeOf, openDoor, TestServer } from './server.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- answers of the routes as the page reads them */
@@ -124,22 +126,18 @@ describe('the routes for the page after a restore', () => {
     expect(await projectOf()).toMatchObject({ open: false });
   });
 
-  it('close with lost content only after a confirmation and with a new value', async () => {
+  it('close with lost content only after a confirmation, and go on with the last known value', async () => {
     const ticket = await add(owner, 'Moved');
     await (await owner.open(id)).updateTicket(ticket, { column: 'done' });
     owner = await server.restore(server.backup(), owner);
     // Gone on the server and in the only copy that has reported
-    const lost = owner.store.entries(id).find(({ entry }) => entry.changes.some(({ kind }) => kind === 'ticket.update'))?.entry.seq;
-    (server.db as unknown as { db: Database.Database }).db.prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND seq = ?').run(id, lost);
-    const rows = owner.store.entries(id).map((local) => (local.entry.seq === lost ? { ...local, contents: local.contents.map(() => null) } : local));
-    owner.store.write(`projects/${id}.jsonl`, {});
-    fs.writeFileSync(path.join(owner.store.directory, `projects/${id}.jsonl`), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    loseBlocks(server, id, contentOf(await owner.open(id), ({ kind }) => kind === 'ticket.update'), owner.store);
     await start();
     const { head, missing } = await projectOf();
-    expect(missing).toMatchObject([{ ticketId: ticket, title: 'Moved', needed: { column: 'concept_backlog' } }]);
-    expect((await call('POST', `/projects/${id}/close`, { head, values: { [ticket]: { column: 'done' } } })).body.error).toMatch(/Content is missing/);
-    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true })).status).toBeGreaterThanOrEqual(400);
-    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true, values: { [ticket]: { column: 'done' } } })).status).toBe(200);
+    expect(missing).toMatchObject([{ kind: 'ticket.update', ticketId: ticket, title: 'Moved' }]);
+    expect((await call('POST', `/projects/${id}/close`, { head })).body.error).toMatch(/Content is missing/);
+    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true })).status).toBe(200);
+    expect((await new Workspace(owner.identity, owner.store).open(id)).state.tickets.get(ticket)?.column).toBe(DEFAULT_COLUMNS[0]?.id);
   });
 
   it('refuse an unknown project and a wrong fingerprint, and let an agent bring back more', async () => {
@@ -170,17 +168,14 @@ describe('decisions about projects that cannot come back as they were', () => {
   const sqlite = (): Database.Database => (server.db as unknown as { db: Database.Database }).db;
   const takeOver = async (): Promise<{ source: string; target: Project }> => {
     const source = server.service.createProject('Old').id;
-    return { source, target: await owner.create('New', '', DEFAULT_COLUMNS, [], { source, origin: '{}' }) };
+    const target = await owner.create('New', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
+    await target.addTakenOver([{ kind: 'ticket.create', objectId: '11111111-1111-4111-8111-111111111111', texts: { title: 'Readable', [ORIGIN]: '{}' }, values: { column: 'backlog' } }], 2);
+    return { source, target };
   };
-  const loseList = (projectId: string): void => {
-    sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE seq = 1 AND change_index = 1 AND project_id = ?').run(projectId);
-    owner.store.remove(`projects/${projectId}.jsonl`);
-  };
-
-  it.each([true, false])('give up a project without its beginning, and say whether the old one is still there (%s)', async (exists) => {
+  it.each([true, false])('give up a project nobody can check, and say whether the old one is still there (%s)', async (exists) => {
     const { source, target } = await takeOver();
     owner = await server.restore(server.backup(), owner);
-    loseList(target.id);
+    damageEntry(server, target.id, 2, owner.store);
     if (!exists) {
       sqlite().pragma('foreign_keys = OFF');
       sqlite().prepare('DELETE FROM projects WHERE id = ?').run(source);
@@ -198,13 +193,11 @@ describe('decisions about projects that cannot come back as they were', () => {
 
   it('choose one of two projects that follow the same old one', async () => {
     const { source, target: first } = await takeOver();
-    await first.addTakenOver([{ kind: 'takeover.release', objectId: first.id }]);
+    await first.releaseTakeover(first.state.head);
     owner = await server.restore(server.backup(), owner);
-    for (const table of ['e2e_contents', 'e2e_entries', 'e2e_wrapped_keys', 'e2e_restores']) sqlite().prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(first.id);
-    sqlite().prepare('DELETE FROM e2e_projects WHERE id = ?').run(first.id);
-    server.replace(server.backup());
+    forgetProject(server, first.id);
     const second = await owner.create('Again', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
-    await second.addTakenOver([{ kind: 'takeover.release', objectId: second.id }]);
+    await second.releaseTakeover(second.state.head);
     await start();
     const [found] = (await page()).targets;
     expect(found).toMatchObject({ source, name: 'Old' });
@@ -218,11 +211,11 @@ describe('decisions about projects that cannot come back as they were', () => {
 
   it('close with a lost project key only after a confirmation, and say when it was in use', async () => {
     const project = await owner.open(id);
-    const own = project.state.list?.members ?? [];
+    const own = project.state.members;
     await project.setMembers(own.slice(1));
     await project.createTicket({ title: 'With the second key' });
     owner = await server.restore(server.backup(), owner);
-    sqlite().prepare('DELETE FROM e2e_wrapped_keys WHERE epoch = 1 AND project_id = ?').run(id);
+    sqlite().prepare('DELETE FROM sealed_keys WHERE epoch = 1 AND project_id = ?').run(id);
     const { store } = owner;
     store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as { epoch: number }[]).filter(({ epoch }) => epoch !== 1));
     await start();

@@ -1,9 +1,18 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type * as Access from '../../src/e2e/access.js';
+import { applyAccess } from '../../src/e2e/access.js';
+import type { Entry } from '../../src/e2e/entry.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
-import { checkTips, opens, readHistory } from '../src/past.js';
+import { Chain } from '../src/chain.js';
+import { checkTips } from '../src/past.js';
 import { Workspace } from '../src/project.js';
-import type { LocalEntry } from '../src/store.js';
+import { openKeys } from '../src/reading.js';
 import { TestServer } from './server.js';
+
+vi.mock('../../src/e2e/access.js', async (original) => {
+  const access = await original<typeof Access>();
+  return { ...access, applyAccess: vi.fn(access.applyAccess) };
+});
 
 let server: TestServer;
 beforeEach(async () => { server = await new TestServer().start(); });
@@ -16,32 +25,33 @@ it('Viele Verläufe mit gemeinsamem Anfang: each entry is checked once, and a da
   for (let count = 0; count < 6; count++) await project.createTicket({ title: String(count) });
   const base = server.backup();
   const start = project.state.head.seq;
-  /** Counted whenever its content is looked at. */
-  let checks = 0;
-  const counted = ({ entry, contents }: LocalEntry): LocalEntry => ({ entry, get contents(): LocalEntry['contents'] { checks++; return contents; } });
-  const main = owner.store.entries(id).map(counted);
-  const tips: LocalEntry[][] = [];
+  const main = owner.store.entries(id);
+  const tips: Entry[][] = [];
   for (let count = 0; count < 5; count++) {
     owner.store.shorten(id, start, () => undefined);
     server.replace(base);
     const other = await new Workspace(owner.identity, owner.store).open(id);
     await other.createTicket({ title: `One of ${String(count)}` });
     await other.createTicket({ title: `Two of ${String(count)}` });
-    tips.push(owner.store.entries(id).slice(start).map(counted));
+    tips.push(owner.store.entries(id).slice(start));
   }
-  const reach = checkTips(id, [...main, ...tips.flat()], main, owner.identity);
-  for (const tip of tips) {
-    const { state, length } = reach([...main, ...tip]);
-    expect(length).toBe(start + 2);
-    expect(state).toEqual(readHistory(id, [...owner.store.entries(id).slice(0, start), ...tip.map(({ entry, contents }) => ({ entry, contents }))], [], owner.identity).state);
-  }
-  // `toEqual` above has read each of the others once more, the common part has not been read again
-  expect(checks).toBe(main.length + tips.flat().length * 2);
+  const chain = Chain.start(id, owner.identity).with(main);
+  vi.mocked(applyAccess).mockClear();
+  const reach = checkTips([...main, ...tips.flat()], chain);
+  const reached = tips.map((tip) => reach([...main, ...tip]));
+  // The common part has not been checked again
+  expect(applyAccess).toHaveBeenCalledTimes(tips.flat().length);
+  reached.forEach(({ entries, access }, index) => {
+    const whole = [...main, ...tips[index] ?? []];
+    expect(entries).toEqual(whole);
+    expect(access).toEqual(Chain.start(id, owner.identity).with(whole).access);
+  });
 
-  const [first, second] = tips[0] as [LocalEntry, LocalEntry];
-  const broken = { ...first, entry: { ...first.entry, sig: { ...first.entry.sig } }, contents: [{ sealed: {} }] } as LocalEntry;
-  expect(checkTips(id, main, main, owner.identity)([...main, broken, second])).toMatchObject({ length: start, isWhole: false });
-  expect(reach([first, second]).length).toBe(0);
+  const [first, second] = tips[0] as [Entry, Entry];
+  const broken = { ...first, time: first.time + 1 };
+  expect(checkTips([...main, broken, second], chain)([...main, broken, second]).entries).toHaveLength(start);
+  expect(reach([first, second]).entries).toHaveLength(start + 2);
+  expect(checkTips([first, second], chain.until(start - 1))([first, second]).entries).toHaveLength(0);
 });
 
 it('a damaged project key opens nothing, and says so', async () => {
@@ -49,7 +59,10 @@ it('a damaged project key opens nothing, and says so', async () => {
   const { id } = await owner.create('Keys', '', DEFAULT_COLUMNS);
   const [key] = (await owner.open(id)).past.keys();
   if (key === undefined) throw new Error('No key');
-  expect(opens(id, key, owner.identity)).toBe(true);
-  expect(opens('another-project', key, owner.identity)).toBe(false);
-  expect(opens(id, { ...key, recipient: 'somebody' }, owner.identity)).toBe(false);
+  const opens = (projectId: string, given: typeof key): boolean => openKeys(projectId, [given], owner.identity).size > 0;
+  expect(opens(id, key)).toBe(true);
+  expect(opens('another-project', key)).toBe(false);
+  expect(opens(id, { ...key, recipient: 'somebody' })).toBe(false);
+  // Another copy may have it undamaged
+  expect(openKeys(id, [{ ...key, epoch: 2 }, key], owner.identity)).toEqual(new Map([[1, [expect.any(Uint8Array)]]]));
 });

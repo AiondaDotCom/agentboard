@@ -107,12 +107,14 @@
     'comment.create': 'Comment written', 'members.update': 'Members changed', 'owner.change': 'Owner keys changed', 'restore.close': 'Earlier restore finished',
     'draft.save': 'HTML draft saved', 'draft.screenshot': 'Screenshot added', 'draft.review': 'HTML draft reviewed', 'draft.approve': 'HTML draft approved',
     'diagram.save': 'Process diagram saved', 'diagram.delete': 'Process diagram deleted',
+    'project.state': 'Project after an earlier restore', 'state.project': 'Project after an earlier restore', 'state.ticket': 'Ticket after an earlier restore',
+    'takeover.start': 'Takeover of a readable project started', 'takeover.delete-source': 'Deletion of the readable project ordered', 'takeover.release': 'Takeover released', 'takeover.reject': 'Takeover rejected',
   };
   const FIELDS = {
     title: 'Title', description: 'Description', body: 'Comment', name: 'Name', column: 'Column', columns: 'Columns', priority: 'Priority', workType: 'Work type', group: 'Group',
     assignee: 'Assignee', dependsOn: 'Depends on', blockedReason: 'Blocked because', file: 'File', review: 'Review', info: 'Screenshot', diagram: 'Process diagram', html: 'HTML draft', origin: 'Origin', history: 'History',
   };
-  const kindName = (kind) => t(KINDS[kind] ?? (kind.startsWith('takeover.') ? 'Takeover of another project' : kind));
+  const kindName = (kind) => t(kind === null ? 'A change nobody can tell anything about' : KINDS[kind] ?? kind);
   const fieldName = (field) => (field.startsWith('column:') ? t('Column title') : field.startsWith('instruction:') ? t('Instruction for AI agents') : t(FIELDS[field] ?? field));
 
   /** Titles also of tickets that only another history has. */
@@ -332,15 +334,11 @@
     const about = JSON.stringify([project.head, project.histories.map(({ hash }) => hash), project.missing, project.missingEpochs, project.gaps, project.orders, project.steps, project.onlyHere?.digest]);
     const known = drafts.get(project.id);
     if (known?.about === about) return known;
-    const values = {};
-    for (const { objectId, ticketId, needed } of project.missing) for (const [field, value] of Object.entries(needed)) (values[ticketId ?? objectId] ??= {})[field] = startValue(project, field, value);
-    const draft = { about, at: 0, choice: known?.choice, confirmed: [], owner: false, computers: new Set(), orders: new Set(), values, lost: false, gaps: false, dropped: false, alone: false, onlyHere: false };
+    const draft = { about, at: 0, choice: known?.choice, confirmed: [], owner: false, computers: new Set(), orders: new Set(), lost: false, gaps: false, dropped: false, alone: false, onlyHere: false };
     drafts.set(project.id, draft);
     return draft;
   }
   const readyAgents = (project) => project.agents.filter(({ ready }) => ready);
-  /** Only members can be assigned, and an agent becomes one when it is set up again. */
-  const startValue = (project, field, value) => (field === 'assignee' && !readyAgents(project).some(({ id }) => id === value) ? null : value);
 
   const letter = (index) => String.fromCharCode(65 + index);
   const orderText = (order) => (order.project ? [t('The whole project')] : order.tickets.map(({ id, title }) => (id === title ? t('a ticket whose title is gone too, ID: {id}', { id }) : title))).join(', ');
@@ -436,35 +434,9 @@
       check(t('All later changes no longer count.'), false, () => undefined, { must: true }), submit), () => choose(project, start().hash, [...mine]));
   }
 
-  function askValue(project, draft, objectId, field, label) {
-    const set = (value) => { draft.values[objectId][field] = value; };
-    const value = draft.values[objectId][field];
-    const choose = (options) => {
-      const select = make('select', {}, options.map(({ id, title }) => make('option', { value: id ?? '', text: title, selected: id === value })));
-      select.addEventListener('change', () => { set(select.value === '' ? null : select.value); });
-      return make('label', {}, ...[label].flat(), select);
-    };
-    if (field === 'column') return choose(project.columns);
-    if (field === 'assignee') {
-      const last = project.missing.find((each) => (each.ticketId ?? each.objectId) === objectId && each.needed.assignee)?.needed.assignee;
-      if (last && !readyAgents(project).some(({ id }) => id === last)) label = [label, make('small', { text: t('Last known: {name}. Only agents that are set up again can be chosen.', { name: project.agents.find(({ id }) => id === last)?.name ?? last }) })];
-    }
-    if (field === 'assignee') return choose([{ id: null, title: t('Unassigned') }, ...readyAgents(project).map(({ id, name }) => ({ id, title: name }))]);
-    if (field === 'dependsOn') {
-      const tickets = Object.entries(project.tickets).filter(([id]) => id !== objectId);
-      return make('fieldset', {}, make('legend', { text: label }), box(label, tickets.map(([id, title]) => check(title, (value ?? []).includes(id), (isOn) => {
-        const now = draft.values[objectId][field] ?? [];
-        set(isOn ? [...now, id] : now.filter((other) => other !== id));
-      }))));
-    }
-    const isList = field === 'columns';
-    const input = make('input', { value: isList ? (value ?? []).join(', ') : value ?? '', autocomplete: 'off', required: isList });
-    input.addEventListener('input', () => { set(isList ? input.value.split(',').map((id) => id.trim()).filter(Boolean) : input.value.trim() === '' ? null : input.value.trim()); });
-    return make('label', {}, label, input);
-  }
-
-  const neededIn = (draft) => Object.entries(draft.values).flatMap(([objectId, fields]) => Object.keys(fields).map((field) => [objectId, field]));
   const lostCount = ({ missing, missingEpochs }) => missing.length + missingEpochs.length;
+
+  const lostText = ({ kind, ticketId, title, time: at }) => [...(ticketId === null ? [] : [make('strong', { text: title }), ': ']), kindName(kind), ' ', make('time', { dateTime: at, text: `(${time(at)})` })];
 
   function askMissing(project, draft) {
     return [
@@ -475,13 +447,11 @@
           const period = project.missingPeriods.find((each) => each.epoch === epoch);
           return period === undefined ? t('Key {epoch}', { epoch }) : t('Key {epoch}, used from {from} until {until}', { epoch, from: time(period.from), until: time(period.until) });
         }))]),
-      ...(project.missing.length === 0 ? [] : [box(t('Missing content'), list(project.missing.map(({ title, ticketId, fields }) => [make('strong', { text: ticketId === null ? project.name : title }), `: ${fields.map(fieldName).join(', ')}`])))]),
+      ...(project.missing.length === 0 ? [] : [box(t('Missing content'), list(project.missing.map(lostText))),
+        say('Where a value is needed, the last known one takes its place, or else the usual one. You can change it afterwards.')]),
       check(t('I give up this content. It will be shown as lost.'), draft.lost, (isOn) => { draft.lost = isOn; }, { must: true }),
     ];
   }
-
-  const askValues = (project, draft) => [say('Some of the lost content has to have a value. The last known one is filled in. Check each of them.'),
-    ...neededIn(draft).map(([objectId, field]) => askValue(project, draft, objectId, field, `${project.tickets[objectId] ?? project.name}: ${fieldName(field)}`))];
 
   const askOnlyHere = (project, draft) => [
     say(project.onlyHere.isOldThere ? 'This project was taken over from a readable one and released later. The state you go on with has no release. So the new project is hidden once you reject the takeover, and this is only in the new one:'
@@ -575,7 +545,6 @@
       ...(project.formerOwner ? [{ title: 'Is this your project?', ask: askOwner }] : []),
       ...(project.gaps.length > 0 ? [{ title: 'Changes that nobody can put together', ask: askGaps, canSearch: true }] : []),
       ...(lostCount(project) > 0 ? [{ title: 'Content that nobody has any more', ask: askMissing, canSearch: true }] : []),
-      ...(neededIn(draft).length > 0 ? [{ title: 'New values', ask: askValues }] : []),
       ...(doubtfulIn(project).length > 0 ? [{ title: 'Was this deleted for good by you?', ask: askOrders }] : []),
       ...(!project.purged && project.computers.some(({ own }) => !own) ? [{ title: 'Which computers are yours?', ask: askComputers }] : []),
       ...(silentIn(project).length > 0 ? [{ title: 'Some agents have not reported yet', ask: askSilent, canSearch: true }] : []),
@@ -671,7 +640,7 @@
       requireCompared();
       const orders = [...new Set([...project.orders.filter(({ certain, hash }) => certain || draft.orders.has(hash)).map(({ hash }) => hash), ...draft.confirmed])];
       await send('POST', `/projects/${encodeURIComponent(project.id)}/close`, {
-        head: project.head, computers: [...draft.computers], orders, values: draft.values, accept_lost: draft.lost, accept_gaps: draft.gaps, ...(project.onlyHere === null ? {} : { accept_only_here: project.onlyHere.digest }), ...(project.formerOwner ? { confirm_owner: draft.owner } : {}),
+        head: project.head, computers: [...draft.computers], orders, accept_lost: draft.lost, accept_gaps: draft.gaps, ...(project.onlyHere === null ? {} : { accept_only_here: project.onlyHere.digest }), ...(project.formerOwner ? { confirm_owner: draft.owner } : {}),
       });
       hasClosed = true;
       drafts.delete(project.id);
