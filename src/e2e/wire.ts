@@ -12,6 +12,9 @@ export interface StoredEntry { readonly entry: Entry; readonly blocks: readonly 
 /** What a client sends to add an entry. */
 export interface Submission { readonly entry: Entry; readonly blocks: readonly Buffer[]; readonly keys: readonly WrappedKey[] }
 
+/** Content type of such a body in requests and answers. */
+export const BODY_TYPE = 'application/vnd.agentboard.body';
+
 const LENGTH_BYTES = 4;
 /** Stands in the JSON for bytes, with their length. */
 const BYTES = '$bytes';

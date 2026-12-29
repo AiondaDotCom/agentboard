@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { hashSecret } from '../credentials.js';
+import { FORMAT } from './block.js';
 import { decrypt, deriveKey, encrypt, NONCE_LENGTH } from './cipher.js';
 import { E2eError, fromBase64, hash, toBase64 } from './encoding.js';
 import {
@@ -12,7 +13,10 @@ import {
  * way (a CDN, a company proxy) sees neither keys nor paths nor content.
  */
 
-const VERSION = 1;
+/** Rises when the messages themselves change. Version 1 had everything in JSON and Base64. */
+const VERSION = 2;
+/** Formats of encrypted projects this version can read and write. */
+export const FORMATS: readonly number[] = [FORMAT];
 const ALGORITHMS = 'x25519+mlkem1024/ed25519+mldsa65/hkdf-sha256/aes-256-gcm';
 const RANDOM_LENGTH = 32;
 
@@ -20,6 +24,8 @@ export interface Hello {
   readonly v: number;
   readonly keys: KemPublicKeys;
   readonly random: string;
+  /** Formats of encrypted projects the client knows. */
+  readonly formats: readonly number[];
   /** Shows that the client has a credential, without saying which. Only for the limits, see `provenBy`. */
   readonly proof?: string;
   /** Belongs to the proof, so that nobody can use it again later. */
@@ -31,6 +37,7 @@ export interface HelloAnswer {
   readonly server: PublicKeys;
   readonly sent: Encapsulated;
   readonly random: string;
+  readonly formats: readonly number[];
   readonly sig: Signature;
 }
 
@@ -42,19 +49,53 @@ type Direction = 'to-server' | 'to-client';
 export interface Frame {
   readonly n: number;
   readonly re?: number;
-  readonly ct: string;
+  readonly ct: Buffer;
+}
+
+const NUMBER_BYTES = 8;
+/** Both numbers, then the ciphertext. No message has the number 0. */
+export function encodeFrame({ n, re = 0, ct }: Frame): Buffer {
+  const head = Buffer.alloc(2 * NUMBER_BYTES);
+  head.writeBigUInt64BE(BigInt(n));
+  head.writeBigUInt64BE(BigInt(re), NUMBER_BYTES);
+  return Buffer.concat([head, ct]);
+}
+
+export function decodeFrame(message: unknown): Frame {
+  if (!Buffer.isBuffer(message) || message.length < 2 * NUMBER_BYTES) throw new E2eError('Malformed message');
+  const [n, re] = [Number(message.readBigUInt64BE()), Number(message.readBigUInt64BE(NUMBER_BYTES))];
+  return { n, ...(re === 0 ? {} : { re }), ct: message.subarray(2 * NUMBER_BYTES) };
+}
+
+/** Client and server have no format in common, or not even this encryption. */
+export class OutdatedError extends E2eError {
+  constructor(readonly code: 'client_outdated' | 'server_outdated') {
+    super(code === 'client_outdated' ? 'This version of agentboard-client is too old for the server. Update agentboard-client' : 'The server is too old for this version of agentboard-client. Update the server');
+    this.name = 'OutdatedError';
+  }
+}
+
+/** Who has to be updated, if there is no common format. */
+function outdated(client: readonly number[], server: readonly number[]): OutdatedError | undefined {
+  if (client.some((format) => server.includes(format))) return undefined;
+  return new OutdatedError(Math.max(...client) < Math.max(...server) ? 'client_outdated' : 'server_outdated');
+}
+
+function parseFormats(value: unknown): number[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100 || !value.every((format) => Number.isSafeInteger(format))) throw new E2eError('Malformed list of formats');
+  return value as number[];
 }
 
 // ---- Handshake ----
 
-function transcriptOf(hello: Hello, { sessionId, server, sent, random }: Omit<HelloAnswer, 'sig'>): string {
+function transcriptOf(hello: Hello, { sessionId, server, sent, random, formats }: Omit<HelloAnswer, 'sig'>): string {
   return hash('handshake-transcript', {
-    v: VERSION, algorithms: ALGORITHMS, client: { ...hello.keys }, clientRandom: hello.random,
-    sessionId, server: keyId(server), sent: { ...sent }, serverRandom: random,
+    v: VERSION, algorithms: ALGORITHMS, client: { ...hello.keys }, clientRandom: hello.random, clientFormats: [...hello.formats],
+    sessionId, server: keyId(server), sent: { ...sent }, serverRandom: random, serverFormats: [...formats],
   });
 }
 
-const helloHash = ({ keys, random, time }: Pick<Hello, 'keys' | 'random'> & { time: number }): string => hash('handshake-proof', { keys: { ...keys }, random, time });
+const helloHash = ({ keys, random, formats, time }: Pick<Hello, 'keys' | 'random' | 'formats'> & { time: number }): string => hash('handshake-proof', { keys: { ...keys }, random, formats: [...formats], time });
 const proofOf = (credentialHash: string, hello: string): string => createHmac('sha256', Buffer.from(credentialHash, 'hex')).update(hello, 'hex').digest('hex');
 
 /**
@@ -78,9 +119,9 @@ export function provenBy(input: object, credentialHashes: () => readonly string[
  * through this connection. With a `credential` the server takes the client also when
  * strangers have used up the limits.
  */
-export function startHandshake(credential?: string, time = Date.now()): { hello: Hello; finish: (answer: unknown, expected: string) => Session } {
+export function startHandshake(credential?: string, time = Date.now(), formats = FORMATS): { hello: Hello; finish: (answer: unknown, expected: string) => Session } {
   let pair: KemPair | undefined = generateKemPair();
-  const fresh = { keys: pair.publicKeys, random: toBase64(randomBytes(RANDOM_LENGTH)) };
+  const fresh = { keys: pair.publicKeys, random: toBase64(randomBytes(RANDOM_LENGTH)), formats };
   const hello: Hello = { v: VERSION, ...fresh, ...(credential === undefined ? {} : { time, proof: proofOf(hashSecret(credential), helloHash({ ...fresh, time })) }) };
   return {
     hello,
@@ -102,24 +143,34 @@ function encapsulated(keys: KemPublicKeys): ReturnType<typeof encapsulate> {
   }
 }
 
-export function answerHandshake(input: unknown, server: KeyPair): { answer: HelloAnswer; session: Session } {
-  const { v, keys, random } = (input ?? {}) as Record<string, unknown>;
-  if (v !== VERSION) throw new E2eError('Unknown version of the transport encryption');
-  const hello: Hello = { v, keys: parseKemPublicKeys(keys), random: toBase64(fromBase64(random, RANDOM_LENGTH)) };
+/**
+ * Without a common format there is an answer but no session: the client gets the signed
+ * formats of the server, and says itself who has to be updated. Whoever is too old for
+ * that gets an error.
+ */
+export function answerHandshake(input: unknown, server: KeyPair, formats = FORMATS): { answer: HelloAnswer; session: Session | undefined } {
+  const { v, keys, random, formats: given } = (input ?? {}) as Record<string, unknown>;
+  if (!Number.isSafeInteger(v)) throw new E2eError('Unknown version of the transport encryption');
+  if (v !== VERSION) throw new OutdatedError((v as number) < VERSION ? 'client_outdated' : 'server_outdated');
+  if (given === undefined) throw new OutdatedError('client_outdated');
+  const hello: Hello = { v, keys: parseKemPublicKeys(keys), random: toBase64(fromBase64(random, RANDOM_LENGTH)), formats: parseFormats(given) };
   const { secret, sent } = encapsulated(hello.keys);
-  const unsigned = { sessionId: randomUUID(), server: server.publicKeys, sent, random: toBase64(randomBytes(RANDOM_LENGTH)) };
+  const unsigned = { sessionId: randomUUID(), server: server.publicKeys, sent, random: toBase64(randomBytes(RANDOM_LENGTH)), formats };
   const transcript = transcriptOf(hello, unsigned);
   return {
     answer: { ...unsigned, sig: sign('handshake', transcript, server.secretKeys) },
-    session: new Session(unsigned.sessionId, transcript, secret, 'to-client'),
+    session: outdated(hello.formats, formats) === undefined ? new Session(unsigned.sessionId, transcript, secret, 'to-client') : undefined,
   };
 }
 
 function finishHandshake(hello: Hello, pair: KemPair, answer: HelloAnswer, expected: string): Session {
   const server = parsePublicKeys(answer.server);
   if (keyId(server) !== expected) throw new E2eError('This is not the server this client was set up with');
+  const formats = parseFormats(answer.formats);
   const transcript = transcriptOf(hello, answer);
   if (!isSigned('handshake', transcript, answer.sig, server)) throw new E2eError('The server did not sign this connection');
+  const problem = outdated(hello.formats, formats);
+  if (problem !== undefined) throw problem;
   return new Session(answer.sessionId, transcript, decapsulate(answer.sent, pair), 'to-server');
 }
 
@@ -190,17 +241,16 @@ export class Session {
   seal(channel: Channel, content: Uint8Array, re?: number): Frame {
     const n = ++this.sent[channel];
     const sealed = encrypt(this.keys[`${this.outgoing}/${channel}`], nonceOf(n), pad(content), 'transport', this.context(this.outgoing, channel, n, re));
-    return { n, ...(re === undefined ? {} : { re }), ct: toBase64(sealed) };
+    return { n, ...(re === undefined ? {} : { re }), ct: sealed };
   }
 
   /** Accepts every number once. With `re` only the answer to exactly that request. */
-  open(channel: Channel, frame: unknown, re?: number): { n: number; content: Buffer } {
-    const { n, re: answered, ct } = (frame ?? {}) as Record<string, unknown>;
-    if (!Number.isSafeInteger(n) || (n as number) < 1) throw new E2eError('Malformed message');
+  open(channel: Channel, frame: Frame, re?: number): { n: number; content: Buffer } {
+    const { n: number, re: answered, ct } = frame;
+    if (!Number.isSafeInteger(number) || number < 1) throw new E2eError('Malformed message');
     if (answered !== re) throw new E2eError('This message answers another request');
-    const number = n as number;
     if (!this.received[channel].isNew(number)) throw new E2eError('This message has already arrived');
-    const padded = decrypt(this.keys[`${this.incoming}/${channel}`], nonceOf(number), fromBase64(ct), 'transport', this.context(this.incoming, channel, number, re));
+    const padded = decrypt(this.keys[`${this.incoming}/${channel}`], nonceOf(number), ct, 'transport', this.context(this.incoming, channel, number, re));
     // Only now: a forged message must not use up the number of the real one
     this.received[channel].add(number);
     return { n: number, content: unpad(padded) };

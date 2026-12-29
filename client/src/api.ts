@@ -1,10 +1,12 @@
+import { BODY_TYPE, decodeBody, encodeBody, type StoredEntry } from '../../src/e2e/wire.js';
 import { signInWith } from './access.js';
 import { Connection, ServerError, type Answer, type SignIn } from './connection.js';
 import { Live } from './live.js';
-import type { Identity, LocalEntry, Store } from './store.js';
+import type { Identity, Store } from './store.js';
 
 export { ServerError, serverAddress } from './connection.js';
 
+const hasBytes = (value: unknown): boolean => value instanceof Uint8Array || (typeof value === 'object' && value !== null && Object.values(value).some(hasBytes));
 
 /** Talks to the encrypted part of the server only, and only through `/e`. */
 export class Api {
@@ -27,27 +29,31 @@ export class Api {
   serverKey(): Promise<string> { return this.connection.serverKey(); }
 
   send(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Answer> {
+    const isBytes = hasBytes(body);
     return this.connection.send({
-      method, path, headers: { 'Content-Type': 'application/json', ...this.credentials, ...headers },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      method, path, headers: { 'Content-Type': isBytes ? BODY_TYPE : 'application/json', ...this.credentials, ...headers },
+      ...(body === undefined ? {} : { body: isBytes ? encodeBody(body) : JSON.stringify(body) }),
     });
   }
 
+  /** Blocks are sent and returned as `Buffer`, see `src/e2e/wire.ts`. */
   call<T>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
     return this.request(method, `/api/e2e${route}`, body, headers);
   }
 
   /** The same for any path, for projects without encryption. */
   async request<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
-    const { status, body: text } = await this.send(method, path, body, headers);
+    const received = await this.send(method, path, body, headers);
+    const { status } = received;
+    if (status === 200 && received.headers['content-type'] === BODY_TYPE) return decodeBody(received.bytes) as T;
     let answer: { error?: string; code?: string } = {};
-    try { answer = JSON.parse(text) as typeof answer; } catch { /* No JSON: the status says enough */ }
+    try { answer = JSON.parse(received.body) as typeof answer; } catch { /* No JSON: the status says enough */ }
     if (status < 200 || status > 299) throw new ServerError(status, answer.error ?? `no reason, status ${String(status)}`, answer.code);
     return answer as T;
   }
 
-  /** Follows new entries. They arrive encrypted; the caller checks and opens them. */
-  follow(projectId: string, onEntry: (entry: LocalEntry) => void, onConnected: () => void): () => void {
+  /** Follows new entries. They arrive encrypted; the caller checks and opens them. Undefined for large ones: there is something new to fetch. */
+  follow(projectId: string, onEntry: (entry: StoredEntry | undefined) => void, onConnected: () => void): () => void {
     return this.live.follow(projectId, onEntry, onConnected);
   }
 
