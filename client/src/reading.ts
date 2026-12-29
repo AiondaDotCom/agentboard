@@ -1,5 +1,6 @@
 import { parseChange, ticketIdOf, type BoardState, type BoardTicket, type Change, type FileRef, type Text } from '../../src/e2e/board.js';
 import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import { RULES, type AccessState } from '../../src/e2e/access.js';
 import { unwrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { buildBoard, openEntry, type OpenedEntry, type Step } from '../../src/e2e/history.js';
 import { keyId, type KeyPair } from '../../src/e2e/keys.js';
@@ -15,6 +16,10 @@ export interface ChangeView {
 
 /** Two histories can have different keys for the same epoch. */
 export type Keys = ReadonlyMap<number, readonly Uint8Array[]>;
+
+export const NEWER = 'This project uses newer rules. Update agentboard-client';
+/** Nobody here knows what the content means, so nothing of it is shown. Members, deletions and removals still count. */
+export const isNewer = ({ rules, purged }: Pick<AccessState, 'rules' | 'purged'>): boolean => rules > RULES && !purged;
 
 const TICKET_STATE = 'state.ticket';
 const PROJECT_STATE = 'state.project';
@@ -102,7 +107,7 @@ export function decisionsOf({ admin = {} }: Entry): string[] {
   ];
 }
 
-/** Everything a checked history says. `blocksOf` gets the hash of an entry. */
+/** Everything a checked history says. `blocksOf` gets the hash of an entry. With newer rules, `board` is only for finding out what is deleted. */
 export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry) => readonly (Buffer | null)[], keys: readonly WrappedKey[], identity: Identity): { steps: Step[]; board: BoardState; changes: ChangeView[] } {
   const opened = keysOf(chain, keys, identity);
   const steps = chain.steps((entry, hash) => blocksOf(hash, entry), new Map([...opened].map(([epoch, [key]]) => [epoch, key as Uint8Array])));
@@ -112,7 +117,7 @@ export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry)
     const { entry } = step;
     const about = { seq: entry.seq, time: iso(entry.time), author: authors.get(entry.author)?.name ?? '' };
     const decisions = decisionsOf(entry).map((kind) => ({ ...about, kind, objectId: entry.projectId, ticketId: null, texts: {}, values: {} }));
-    if (board.refused.has(entry.seq)) return decisions;
+    if (isNewer(board) || board.refused.has(entry.seq)) return decisions;
     // The state after a loss says nothing new
     const said = changesIn(step).filter(({ kind }) => kind !== TICKET_STATE && kind !== PROJECT_STATE);
     return [...decisions, ...said.map((change) => ({ ...about, kind: change.kind, objectId: change.objectId, ticketId: ticketIdOf(change), ...split(change.content ?? {}) }))];
@@ -123,7 +128,7 @@ export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry)
 /** Last known title of every ticket. */
 export function titlesOf(changes: readonly ChangeView[], board?: BoardState): Map<string, string> {
   const said = changes.flatMap(({ kind, objectId, texts }) => (kind.startsWith('ticket.') && texts['title'] !== undefined ? [[objectId, texts['title']] as const] : []));
-  const shown = [...board?.tickets.values() ?? []].flatMap(({ id, texts }) => (typeof texts['title'] === 'string' ? [[id, texts['title']] as const] : []));
+  const shown = (board === undefined || isNewer(board) ? [] : [...board.tickets.values()]).flatMap(({ id, texts }) => (typeof texts['title'] === 'string' ? [[id, texts['title']] as const] : []));
   return new Map([...said, ...shown]);
 }
 

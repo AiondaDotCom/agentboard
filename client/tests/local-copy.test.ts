@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BoardState, BoardTicket } from '../../src/e2e/board.js';
 import { entryHash, type Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
@@ -183,7 +184,220 @@ describe('an interruption', () => {
   });
 });
 
+describe('an error while something new is saved', () => {
+  /** Another computer has deleted a ticket for good, and `project` does not know it yet. */
+  const purged = async (): Promise<{ project: Project; store: Store; other: Project }> => {
+    const other = await owner.open(id);
+    const [ticket] = [await other.createTicket({ title: 'Goes' }), await other.createTicket({ title: 'Stays' })];
+    const store = copyOf(owner.store, 'second');
+    const project = await at(store).open(id);
+    await other.deleteTicket(ticket);
+    await other.purgeTicket(ticket, other.state.tickets.get(ticket)?.deleted as { seq: number; hash: string });
+    return { project, store, other };
+  };
+  const isOne = (project: Project): void => {
+    const { steps } = project as unknown as { steps: readonly { entry: Entry }[] };
+    expect(steps.map(({ entry }) => entry.seq)).toEqual(project.entries.map(({ seq }) => seq));
+    expect(project.state.head).toEqual(headAt(project.entries, project.entries.length));
+  };
+
+  it.each(['append', 'removeBlocks', 'fillBlocks', 'update'] as const)('in "%s" leaves chain and board together, and the copy is read again before anything else', async (step) => {
+    const { project, store, other } = await purged();
+    // Every place of this kind, before and after it has done its work
+    for (const isDone of [false, true]) {
+      if (step === 'fillBlocks') store.removeBlocks(id, store.entries(id).slice(0, 1), () => true);
+      const own = step === 'fillBlocks' ? new Project(id, owner.identity, owner.api, store) : project;
+      const work = store[step].bind(store) as (...given: unknown[]) => unknown;
+      const spy = vi.spyOn(store, step as 'append').mockImplementationOnce((...given: unknown[]) => { if (isDone) work(...given); throw new Error('Busy'); });
+      await own.sync().catch(() => undefined);
+      expect(spy).toHaveBeenCalled();
+      spy.mockRestore();
+      isOne(own);
+      // The server has nothing new, but this copy may
+      await own.sync();
+      isOne(own);
+      expect(own.state).toEqual(other.state);
+      expect(titles(own)).toEqual(['Stays']);
+      expect(own.state).toEqual(read(store).state);
+      await other.createTicket({ title: 'Next' });
+      await other.deleteTicket([...other.state.tickets.keys()].at(-1) as string);
+      const { deleted, id: next } = [...other.state.tickets.values()].at(-1) as { deleted: { seq: number; hash: string }; id: string };
+      await other.purgeTicket(next, deleted);
+    }
+  });
+
+  it('refuses a change that was meant for the state before', async () => {
+    const { project, store } = await purged();
+    const [gone] = [...project.state.tickets.keys()] as [string];
+    vi.spyOn(store, 'removeBlocks').mockImplementationOnce(() => { throw new Error('Busy'); });
+    await expect(project.sync()).rejects.toThrow('Busy');
+    expect(titles(project)).toEqual(['Goes', 'Stays']);
+    await expect(project.updateTicket(gone, { title: 'Again' })).rejects.toThrow(/not found/i);
+  });
+
+  it('while following the owner does not leave the history that was given up', async () => {
+    const { store } = await decided();
+    const slow = read(store);
+    vi.spyOn(store, 'removeBlocks').mockImplementationOnce(() => { throw new Error('Busy'); });
+    const shorten = store.shorten.bind(store);
+    vi.spyOn(store, 'shorten').mockImplementationOnce((...given) => { shorten(...given); throw new Error('Busy'); });
+    await expect(slow.sync()).rejects.toThrow('Busy');
+    isOne(slow);
+    await slow.sync();
+    isOne(slow);
+    expect(titles(slow)).toEqual([]);
+    expect(slow.state).toEqual(read(store).state);
+  });
+
+  it('of whoever listens changes nothing about what was saved', async () => {
+    const project = await owner.open(id);
+    const heard: number[] = [];
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    project.onEntry(() => { throw new Error('Closed'); });
+    project.onEntry(({ seq }) => { heard.push(seq); });
+    await project.createTicket({ title: 'One' });
+    expect(titles(project)).toEqual(['One']);
+    expect(heard).toEqual([2]);
+  });
+});
+
+describe('whoever listens', () => {
+  const heardBy = (project: Project): number[] => { const heard: number[] = []; project.onEntry(({ seq }) => { heard.push(seq); }); return heard; };
+
+  it('hears of every entry once and in order, also of those another program has saved first', async () => {
+    const elsewhere = await at(server.store('elsewhere')).open(id);
+    // Two programs of one agent, each with its own view of the same directory
+    const [one, two] = [read(server.store('owner')), read(server.store('owner'))];
+    const [first, second] = [heardBy(one), heardBy(two)];
+    await elsewhere.createTicket({ title: 'One' });
+    await one.sync();
+    await elsewhere.createTicket({ title: 'Two' });
+    // The first request of this one. Before its answer is saved, the other program has saved more
+    const { api } = two as unknown as { api: { call: (...given: unknown[]) => Promise<unknown> } };
+    const own = Object.assign(Object.create(api) as typeof api, { call: api.call.bind(api) });
+    Object.assign(two, { api: own });
+    vi.spyOn(own, 'call').mockImplementationOnce(async (...given) => {
+      const answer = await api.call(...given);
+      await elsewhere.createTicket({ title: 'Three' });
+      await one.sync();
+      return answer;
+    });
+    await two.sync();
+    expect(second).toEqual([2, 3, 4]);
+    await one.sync();
+    await two.sync();
+    await two.createTicket({ title: 'Four' });
+    await one.createTicket({ title: 'Five' });
+    await two.sync();
+    expect(first).toEqual([2, 3, 4, 5, 6]);
+    expect(second).toEqual([2, 3, 4, 5, 6]);
+  });
+
+  it('hears of them once after an error as well, and also if the server cannot be reached then', async () => {
+    const elsewhere = await at(server.store('elsewhere')).open(id);
+    const { store } = owner;
+    const project = read(store);
+    const heard = heardBy(project);
+    await elsewhere.createTicket({ title: 'One' });
+    const append = store.append.bind(store);
+    vi.spyOn(store, 'append').mockImplementationOnce((...given) => { append(...given); throw new Error('Busy'); });
+    await expect(project.sync()).rejects.toThrow('Busy');
+    expect(heard).toEqual([]);
+    answers(() => { throw new Error('Down'); });
+    await expect(project.sync()).rejects.toThrow();
+    expect(heard).toEqual([2]);
+    server.tamper = undefined;
+    await project.sync();
+    expect(heard).toEqual([2]);
+  });
+
+  it('hears of what is new in another history, whichever program has followed it', async () => {
+    const { store } = await decided();
+    const [one, two] = [read(store), read(store)];
+    const [first, second] = [heardBy(one), heardBy(two)];
+    await one.sync();
+    await two.sync();
+    expect(first).toEqual([2]);
+    expect(second).toEqual([2]);
+    expect(two.state.closing?.number).toBe(1);
+  });
+});
+
 describe('an entry the server has only named', () => {
+  it.each(['new', 'known'])('stays known also if its content is damaged: %s', async (kind) => {
+    const project = await owner.open(id);
+    const store = kind === 'new' ? server.store('new') : copyOf(owner.store, 'second');
+    // Then the known first entry comes again as well
+    if (kind === 'known') store.removeBlocks(id, store.entries(id), () => true);
+    await project.createTicket({ title: 'One' });
+    const damaged = kind === 'new' ? 2 : 1;
+    answers((answer) => ({ ...answer, entries: answer.entries.map((each) => (each.entry.seq !== damaged ? each : { ...each, blocks: each.blocks.map((data) => Buffer.alloc(data?.length ?? 0)) })) }));
+    await expect(at(store).open(id)).rejects.toThrow(/not the ones that were signed/);
+    upTo(1);
+    await expect(at(store).open(id)).rejects.toThrow(/named entry 2/);
+    server.tamper = undefined;
+    expect(titles(await at(store).open(id))).toEqual(['One']);
+  });
+
+  it('stays known as far as it is signed if the next one is not', async () => {
+    const project = await owner.open(id);
+    await project.createTicket({ title: 'One' });
+    await project.createTicket({ title: 'Two' });
+    const store = server.store('new');
+    for (const wrong of [{ time: 1 }, { format: 'x' }]) {
+      answers((answer) => ({ ...answer, entries: answer.entries.map((each) => (each.entry.seq < 3 ? each : { ...each, entry: { ...each.entry, ...wrong } as never })) }));
+      await expect(at(store).open(id)).rejects.toThrow(/entry 3 is not valid/);
+      upTo(1);
+      await expect(at(store).open(id)).rejects.toThrow(/named entry 2/);
+    }
+  });
+
+  it('stays known if it came by itself with damaged content', async () => {
+    const project = await owner.open(id);
+    const store = copyOf(owner.store, 'second');
+    const second = await at(store).open(id);
+    let arrives: (stored: StoredEntry) => void = () => undefined;
+    vi.spyOn((second as unknown as { api: { follow: (...given: never[]) => unknown } }).api, 'follow').mockImplementation((_: string, given: typeof arrives) => { arrives = given; return (): void => undefined; });
+    const problems: unknown[] = [];
+    second.follow((error) => { problems.push(error); });
+    await project.createTicket({ title: 'One' });
+    const stored = storedIn(owner.store, id).at(-1) as StoredEntry;
+    arrives({ ...stored, blocks: stored.blocks.map((data) => Buffer.alloc(data?.length ?? 0)) });
+    await (second as unknown as { queue: Promise<void> }).queue;
+    expect(problems).toHaveLength(1);
+    upTo(1);
+    await expect(second.sync()).rejects.toThrow(/named entry 2/);
+  });
+
+  it('by another program during an own request is asked for before there is an alarm', async () => {
+    const project = await owner.open(id);
+    const other = await at(owner.store).open(id);
+    const elsewhere = await at(server.store('elsewhere')).open(id);
+    let requests = 0;
+    // The answer to the first program is still on its way
+    const { api } = project as unknown as { api: { call: (...given: unknown[]) => Promise<unknown> } };
+    const call = api.call.bind(api);
+    vi.spyOn(api, 'call').mockImplementation(async (...given) => {
+      const answer = await call(...given);
+      if (++requests === 1) {
+        await elsewhere.createTicket({ title: 'One' });
+        other.past.named(elsewhere.state.head);
+      }
+      return answer;
+    });
+    await project.sync();
+    expect(titles(project)).toEqual(['One']);
+    // Somebody names one that does not exist: asked once more, then it is an alarm
+    requests = 0;
+    vi.mocked(api.call).mockImplementation(async (...given) => {
+      const answer = await call(...given);
+      if (++requests === 1) other.past.named({ seq: 9, hash: 'a'.repeat(64) });
+      return answer;
+    });
+    await expect(project.sync()).rejects.toThrow(/named entry 9/);
+    expect(requests).toBeGreaterThan(1);
+  });
+
   it('stays known until everything up to there is really here', async () => {
     const project = await owner.open(id);
     await project.createTicket({ title: 'One' });
@@ -387,4 +601,23 @@ describe('removing for good', () => {
     expect(read(owner.store).state.tickets.has(ticket)).toBe(false);
     expect(blocksLeft(owner.store, id, [...name, stays, goes], past.aside())).toEqual([...name, stays]);
   });
+});
+
+it('nothing is signed if something the owner has just read would be missing', async () => {
+  const project = await owner.open(id);
+  const ticket = await project.createTicket({ title: 'Read', description: 'Whole' });
+  await project.addComment(ticket, 'Read as well');
+  await project.sync();
+  const { head, members } = project.state;
+  const shown = project.state.tickets.get(ticket) as BoardTicket;
+  const close = (board: BoardState, purged: readonly string[] = []): Promise<void> => project.close({ number: 1, set: 's', dropped: [], missing: [], lostEpochs: [], members, purge: { project: false, tickets: new Set(purged), blocks: [] } }, head, { entries: new Map(), keys: new Map(), board });
+  const withTicket = (each: BoardTicket): BoardState => ({ ...project.state, tickets: new Map([...project.state.tickets, [each.id, each]]) });
+  const other = randomUUID();
+  for (const board of [
+    withTicket({ ...shown, id: other }), withTicket({ ...shown, texts: { ...shown.texts, blockedReason: 'Gone' } }),
+    withTicket({ ...shown, comments: [...shown.comments, ...shown.comments] }), { ...project.state, texts: { ...project.state.texts, description: 'x', more: 'Gone' } },
+  ]) await expect(close(board)).rejects.toThrow(/could still be read would be missing/);
+  expect(server.db.e2e.entries(id, 0)).toHaveLength(head.seq);
+  // What was deleted for good, or could not be read before either, is no reason. Only the server has something against it now
+  for (const [board, purged] of [[withTicket({ ...shown, id: other }), [other]], [withTicket({ ...shown, texts: { ...shown.texts, blockedReason: null } }), []]] as const) await expect(close(board, purged)).rejects.not.toThrow(/could still be read/);
 });

@@ -6,7 +6,7 @@ import { fingerprint } from '../../src/e2e/keys.js';
 import { OWNER_ROUTES } from './owner-routes.js';
 import { Chain } from './chain.js';
 import { Past, serverEntries } from './past.js';
-import { readHistory, titlesOf, type ChangeView } from './reading.js';
+import { isNewer, readHistory, titlesOf, type ChangeView } from './reading.js';
 import type { Workspace } from './project.js';
 import { Rescue } from './rescue.js';
 import { Restore, waitingProjects, type Decision, type ProjectRestore, type RestoreView, type Shown } from './restore.js';
@@ -38,7 +38,9 @@ function periodsOf(entries: readonly Entry[]): Period[] {
   });
 }
 
-function historyOf(entries: readonly Entry[], { board: { columns, texts, tickets }, changes }: Pick<ReturnType<typeof readHistory>, 'board' | 'changes'>): History {
+function historyOf(entries: readonly Entry[], { board, changes }: Pick<ReturnType<typeof readHistory>, 'board' | 'changes'>): History {
+  if (isNewer(board)) return { changes, periods: periodsOf(entries), name: undefined, columns: [], tickets: {} };
+  const { columns, texts, tickets } = board;
   const titles = titlesOf(changes);
   return {
     changes, periods: periodsOf(entries), name: texts['name'] ?? changes.filter(({ kind, texts: { name } }) => kind.startsWith('project.') && name !== undefined).at(-1)?.texts['name'],

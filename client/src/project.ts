@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AccessError, RULES, type AccessState } from '../../src/e2e/access.js';
+import { AccessError, type AccessState } from '../../src/e2e/access.js';
 import { blockHash, FORMAT } from '../../src/e2e/block.js';
 import {
   BoardRuleError, boundsOf, emptyBoard, instructionField, ORIGIN, parseChange, titleField, type BoardState, type BoardTicket, type Change, type FileRef, type Text,
@@ -17,14 +17,14 @@ import { openFile, pack, type OpenedChange, type PackedChange } from '../../src/
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { MAX_COLUMN_INSTRUCTION, type ColumnDef } from '../../src/types.js';
 import { Api, ServerError } from './api.js';
-import { Chain, parseStored } from './chain.js';
+import { Chain, entryIn, withBlocks } from './chain.js';
 import { Directory } from './directory.js';
 import { memberOf } from './computer.js';
-import { Past, reportBack, serverAside } from './past.js';
+import { commonOf, Past, reportBack, serverAside } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
 import { hasTimeLeft, isWorthAnotherAttempt, requireAgent } from './plain-operations.js';
-import { openAny, openKeys } from './reading.js';
-import { recovering, repaired } from './repaired.js';
+import { isNewer, NEWER, openAny, openKeys } from './reading.js';
+import { hasLess, recovering, repaired } from './repaired.js';
 import { checkSize } from './size.js';
 import { route } from './route.js';
 import { isRefusal, told, UncertainError } from './repeated.js';
@@ -54,6 +54,21 @@ const unconfirmed = (role: Identity['role']): OwnerChangedError => new OwnerChan
   : 'The owner has new keys, or somebody claims that. Nothing is written until a person has compared the new fingerprint with the owner and entered it here: "agentboard-client replace-owner" in a terminal. An AI must not do this');
 
 /** Whether these orders come with the whole board. */
+/** What the owner has looked at before a signature, put together from the server and this computer. */
+export interface Seen {
+  /** By hash, with every block that is known. */
+  readonly entries: ReadonlyMap<string, StoredEntry>;
+  /** By epoch. A key can be here for former keys of the owner only. */
+  readonly keys: ReadonlyMap<number, Uint8Array>;
+  /** The board all of that leads to. */
+  readonly board: BoardState;
+}
+/** Nobody signs that something is gone which was readable a moment ago, whatever the reason is. `purged` was deleted on purpose. */
+function requireAll(written: BoardState, seen?: Seen, purged: ReadonlySet<string> = new Set()): BoardState {
+  if (seen !== undefined && hasLess(written, seen.board, purged)) throw new BoardRuleError('changed', 'Something that could still be read would be missing in the new board. Nothing was signed. Look at the project again');
+  return written;
+}
+
 const isState = (admin: Admin | undefined): boolean => admin?.close !== undefined || admin?.owner === true;
 
 const takeoverRunning = (): BoardRuleError => new BoardRuleError('takeover_running', 'This project is still being taken over. Nothing can be changed until the owner releases it');
@@ -102,7 +117,6 @@ export const LOST = '⚠ This content was lost when a backup was restored';
 /** A text of the board, as people and agents see it. */
 export const textOf = (text: Text | undefined): string => (text === null ? LOST : text ?? '');
 const RESTORED = 'The server was restored from a backup, and the owner has decided how this project goes on. This copy was changed to that. Look at the project again before you change anything';
-const NEWER = 'This project uses newer rules. Update agentboard-client';
 const TOO_LATE = 'Somebody else was faster, and this call has taken too long for another attempt. Nothing was changed. Make the same call again';
 const TEXTS = ['title', 'description', 'blockedReason'];
 
@@ -165,6 +179,10 @@ export class Project {
   private readonly wantedAgain = new Map<string, number>();
   private readonly askedFor = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
+  /** Something failed between the disk and the memory, so nobody knows how much of it is saved. */
+  private isStale = false;
+  /** What the listeners know. Another program can have saved entries that this one only reads. */
+  private told: Chain;
   private readonly listeners = new Set<(entry: Entry) => void>();
   /** Everything that can open a project key: current and former keys of the owner, or the one of the agent. */
   private readonly ownKeys: ReadonlyMap<string, KeyPair>;
@@ -180,6 +198,39 @@ export class Project {
     this.current = emptyBoard(id, identity.owner);
     this.ownKeys = new Map([identity.keys, ...identity.formerKeys ?? []].map((pair) => [keyId(pair.publicKeys), pair]));
     this.readCopy();
+    this.told = this.chain;
+  }
+
+  /** `work` changes the disk, then the memory. In memory all of it happens or nothing, and after an error the copy is read again before anything else. */
+  private installing(work: () => void): void {
+    const { chain, steps, current, absent } = this;
+    const keys = [...this.projectKeys];
+    this.isStale = true;
+    try {
+      work();
+      this.isStale = false;
+    } catch (error) {
+      Object.assign(this, { chain, steps, current, absent });
+      this.projectKeys.clear();
+      for (const [epoch, key] of keys) this.projectKeys.set(epoch, key);
+      throw error;
+    }
+    this.tellNew();
+  }
+
+  /** Every entry once and in order, wherever it came from. Of another history, everything after the common part is new. */
+  private tellNew(): void {
+    const { told, chain } = this;
+    const isLonger = told.head.seq === 0 || chain.states[told.head.seq - 1]?.head.hash === told.head.hash;
+    this.told = chain;
+    for (const entry of chain.entries.slice(isLonger ? told.head.seq : commonOf(told.entries, chain.entries))) for (const listener of this.listeners) this.tell(listener, entry);
+  }
+
+  private readAgain(): void {
+    this.installing(() => {
+      this.projectKeys.clear();
+      this.readCopy();
+    });
   }
 
   private readCopy(): void {
@@ -215,7 +266,7 @@ export class Project {
     const { projectId } = this.current;
     return { ...this.current, columns: [], texts: { name: projectId }, tickets: new Map(), pending: [], refused: new Map() };
   }
-  private get isNewer(): boolean { return this.current.rules > RULES; }
+  private get isNewer(): boolean { return isNewer(this.current); }
   /** Before content is shown or changed. */
   requireKnownRules(): void { if (this.isNewer) throw new BoardRuleError('forbidden', NEWER); }
   get entries(): readonly Entry[] { return this.chain.entries; }
@@ -251,7 +302,7 @@ export class Project {
   /** The board after this entry. */
   stateAt(seq: number): BoardState { return buildBoard(this.id, this.identity.owner, this.steps.slice(0, seq)); }
 
-  /** Called for every checked entry that arrives, own ones included. */
+  /** Called for every checked entry that arrives, own ones and those of other programs with this copy included. */
   onEntry(listener: (entry: Entry) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -276,14 +327,16 @@ export class Project {
     const stepAt = (seq: number): Step | undefined => (seq > common ? undefined : this.steps[seq - 1]);
     const surplus = this.chain.entries.slice(common);
     this.checkRemovals(server, server.entries.slice(common), stepAt, surplus);
-    if (kept !== null) {
-      this.past.awaitDecision(server);
-      this.past.putAside(kept, this.chain.head);
-    }
-    // Also with check access only, which loads nothing
-    this.removeGone(server, stepAt, surplus);
-    this.projectKeys.clear();
-    this.readCopy();
+    this.installing(() => {
+      if (kept !== null) {
+        this.past.awaitDecision(server);
+        this.past.putAside(kept, this.chain.head);
+      }
+      // Also with check access only, which loads nothing
+      this.removeGone(server, stepAt, surplus);
+      this.projectKeys.clear();
+      this.readCopy();
+    });
     return kept !== null;
   }
 
@@ -295,9 +348,16 @@ export class Project {
         // A new list of members can wrap the key again, and only an answer to a request has that
         const isNext = stored?.entry.seq === this.chain.head.seq + 1 && stored.entry.epoch === this.chain.access.epoch && stored.entry.admin?.access === undefined;
         if (!isNext || stored.blocks.includes(null)) { await this.fetchNew(); return; }
-        const checked = this.check(this.chain, [stored]);
+        const { chain, added: [entry] } = this.check(this.chain, [stored]);
+        let whole: StoredEntry;
         try {
-          this.take(checked.chain, checked.added);
+          whole = this.whole(entry as Entry, stored);
+        } catch (error) {
+          this.past.named(chain.head);
+          throw error;
+        }
+        try {
+          this.take(chain, [whole]);
         } catch (error) {
           if (!(error instanceof OtherCopyError)) throw error;
           await this.fetchNew();
@@ -463,9 +523,9 @@ export class Project {
   /**
    * The new keys of the owner take over from here on. Only members whose key the
    * owner has compared stay. `head` is the end of the chain the owner has seen,
-   * `lostEpochs` are the project keys that are gone everywhere. `known`: see `recovered`.
+   * `lostEpochs` are the project keys that are gone everywhere. `seen`: see `recovered`.
    */
-  changeOwner(confirmed: ReadonlySet<string>, head: ChainHead, lostEpochs: readonly number[] = [], known?: ReadonlyMap<string, StoredEntry>): Promise<void> {
+  changeOwner(confirmed: ReadonlySet<string>, head: ChainHead, lostEpochs: readonly number[] = [], seen?: Seen): Promise<void> {
     return this.write((draft) => {
       // An earlier attempt had arrived after all, or another computer was faster
       if (!this.isOutdated) return draft;
@@ -480,16 +540,16 @@ export class Project {
       const access = next.admin?.access as NonNullable<Admin['access']>;
       if (lostEpochs.length === 0) return { ...next, admin: { owner: true, card, access } };
       const away = new Set([...this.current.away].filter((id) => !access.removed.includes(id)));
-      const board = this.recovered(known);
+      const board = this.recovered(seen);
       return {
-        ...next, changes: stateChanges(repaired(board, members, away, draft.author)),
+        ...next, changes: stateChanges(requireAll(repaired(board, members, away, draft.author), seen)),
         admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs), rejected: this.rejectedIn(board) } },
       };
     }, 'new owner');
   }
 
-  /** Ends a restore, see `restore.ts`: the owner writes down the whole board as it was shown. `known`: see `recovered`. */
-  close({ number, set, dropped, missing, lostEpochs, members, purge }: Ending, head: ChainHead, known?: ReadonlyMap<string, StoredEntry>): Promise<void> {
+  /** Ends a restore, see `restore.ts`: the owner writes down the whole board as it was shown. `seen`: see `recovered`. */
+  close({ number, set, dropped, missing, lostEpochs, members, purge }: Ending, head: ChainHead, seen?: Seen): Promise<void> {
     return this.write((draft) => {
       if (head.hash !== this.chain.head.hash) throw new BoardRuleError('changed', 'The project was changed since you looked at it. Look at it again');
       const close = { number, set, dropped, lost: [] };
@@ -504,7 +564,7 @@ export class Project {
       const blocks = new Set([...this.unreadableBlocks(lostEpochs), ...purge.blocks, ...[...purge.tickets].flatMap((id) => this.blocksOfTicket(id))].filter((id) => !this.current.removed.has(id)));
       const isRunning = this.current.takeover?.status === 'running';
       // What is written down can contain more than the board so far, so its verdict counts
-      const board = isRunning ? this.current : this.recovered(known);
+      const board = isRunning ? this.current : this.recovered(seen);
       const rejected = this.rejectedIn(board);
       const removal = blocks.size === 0 && rejected.length === 0 ? {} : { remove: { blocks: [...blocks], rejected } };
       // Also what the change to new owner keys has removed or given up just before
@@ -512,7 +572,7 @@ export class Project {
       const admin = { close: { ...close, lost }, access, ...epochs, ...removal };
       if (isRunning) return { ...next, admin };
       const away = new Set([...this.current.away, ...this.current.members.map(({ agentId }) => agentId)]);
-      return { ...next, admin, changes: stateChanges(repaired(board, members, away, draft.author, purge.tickets)) };
+      return { ...next, admin, changes: stateChanges(requireAll(repaired(board, members, away, draft.author, purge.tickets), seen, purge.tickets)) };
     }, 'owner');
   }
 
@@ -521,14 +581,14 @@ export class Project {
 
   /**
    * The board with everything that can still be read, also where it needs something that is gone.
-   * `known` are the entries the owner has looked at, by hash: this copy can have less of them.
+   * `seen` is what the owner has looked at: this copy can have fewer blocks and keys.
    */
-  private recovered(known?: ReadonlyMap<string, StoredEntry>): BoardState {
+  private recovered(seen?: Seen): BoardState {
     const { removed } = this.current;
-    const steps = known === undefined ? this.steps : this.chain.steps((entry, hash) => {
-      const seen = known.get(hash)?.blocks;
-      return this.store.blocks(this.id, { entry, hash }).map((data, index) => data ?? (removed.has(entry.blocks[index]?.id as string) ? null : seen?.[index] ?? null));
-    }, this.projectKeys);
+    const steps = seen === undefined ? this.steps : this.chain.steps((entry, hash) => {
+      const known = seen.entries.get(hash)?.blocks;
+      return this.store.blocks(this.id, { entry, hash }).map((data, index) => data ?? (removed.has(entry.blocks[index]?.id as string) ? null : known?.[index] ?? null));
+    }, new Map([...seen.keys, ...this.projectKeys]));
     return buildBoard(this.id, this.identity.owner, steps, recovering(removed));
   }
 
@@ -848,14 +908,14 @@ export class Project {
   private async fetchNew(): Promise<boolean> {
     const { seq, hash } = this.chain.head;
     for (let attempt = 1; ; attempt++) {
+      if (this.isStale) this.readAgain();
       try {
         const isOther = await this.loadOrFollow();
         return isOther || (seq > 0 && this.chain.states[seq - 1]?.head.hash !== hash);
       } catch (error) {
         if (!(error instanceof OtherCopyError) || attempt === 5) throw error;
         // What the other program has saved is checked like any copy, and the server has to go on from there
-        this.projectKeys.clear();
-        this.readCopy();
+        this.isStale = true;
       }
     }
   }
@@ -881,26 +941,30 @@ export class Project {
     const again: StoredEntry[] = [];
     const added: StoredEntry[] = [];
     const keys: WrappedKey[] = [];
+    const expected = this.past.expected();
     for (;;) {
       const answer = await this.api.call<{ entries: unknown[]; keys: WrappedKey[]; head: ChainHead }>('GET', route`/projects/${this.id}/entries?after=${last.seq}`);
       if (answer.head.seq < head.seq || (answer.head.seq === head.seq && answer.head.hash !== head.hash)) {
         throw new TamperError(`it no longer has the last known entry ${String(head.seq)} of this project`);
       }
-      const known = answer.entries.slice(0, Math.max(0, head.seq - last.seq));
-      again.push(...known.map((given, index) => this.known(given, last.seq + index + 1)));
-      const checked = this.check(chain, answer.entries.slice(known.length));
+      const { seq: from } = last;
+      const known = answer.entries.slice(0, Math.max(0, head.seq - from));
+      const entries = known.map((given, index) => this.known(given, from + index + 1));
+      const more = answer.entries.slice(known.length);
+      const checked = this.check(chain, more);
       ({ chain } = checked);
-      added.push(...checked.added);
-      keys.push(...answer.keys);
       const seq = last.seq + answer.entries.length;
       last = { seq, hash: chain.states[seq - 1]?.head.hash ?? '' };
-      // If the rest never arrives or cannot be saved, it is still known that there was more. Not before
-      // the page was checked: it could belong to another history, which the owner may still give up
+      // If the rest never arrives, is damaged or cannot be saved, it is still known that there was more. Not before
+      // the entries were checked: they could belong to another history, which the owner may still give up
       if (answer.head.seq > head.seq) this.past.named(answer.head);
+      again.push(...entries.map((entry, index) => this.whole(entry, known[index])));
+      added.push(...checked.added.map((entry, index) => this.whole(entry, more[index])));
+      keys.push(...answer.keys);
       if (last.seq === answer.head.seq && last.hash === answer.head.hash) break;
       if (answer.entries.length === 0 || last.seq >= answer.head.seq) throw new TamperError('it holds back entries');
     }
-    const named = this.past.checkNamed(chain);
+    const named = this.past.checkNamed(chain, expected);
     this.take(chain, added, keys, new Map(), again);
     this.past.settleNamed(named);
     await this.askForLost();
@@ -913,44 +977,63 @@ export class Project {
       for (const [file, each] of due) if (each === seq) this.askedFor.add(file);
       const { entries: [given] } = await this.api.call<{ entries: unknown[] }>('GET', route`/projects/${this.id}/entries?after=${seq - 1}`);
       if (given === undefined) continue;
-      const { entry, blocks } = this.known(given, seq);
+      const { entry, blocks } = this.whole(this.known(given, seq), given);
       // It can have been removed for good since
       const { removed } = this.chain.access;
-      this.store.fillBlocks(this.id, [{ entry, blocks: blocks.map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)) }]);
-      this.rebuild();
+      this.installing(() => {
+        this.store.fillBlocks(this.id, [{ entry, blocks: blocks.map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)) }]);
+        this.rebuild();
+      });
     }
     this.wantedAgain.clear();
   }
 
   /** An entry this copy already has, sent once more with its blocks. */
-  private known(given: unknown, seq: number): StoredEntry {
+  private known(given: unknown, seq: number): Entry {
     try {
-      const stored = parseStored(given);
-      if (entryHash(stored.entry) !== this.chain.states[seq - 1]?.head.hash) throw new E2eError('It is not the known one');
-      return stored;
+      const entry = entryIn(given);
+      if (entryHash(entry) !== this.chain.states[seq - 1]?.head.hash) throw new E2eError('It is not the known one');
+      return entry;
     } catch (error) {
       throw new TamperError(`entry ${String(seq)} is not valid. ${(error as Error).message}`, { cause: error });
     }
   }
 
-  /** Only calculates. Blocks may be missing here, because their deletion can follow later. */
-  private check(chain: Chain, given: readonly unknown[]): { chain: Chain; added: StoredEntry[] } {
+  /** A checked entry with its blocks. They may be missing here, because their deletion can follow later. */
+  private whole(entry: Entry, given: unknown): StoredEntry {
+    try {
+      return withBlocks(entry, given);
+    } catch (error) {
+      throw new TamperError(`entry ${String(entry.seq)} is not valid. ${(error as Error).message}`, { cause: error });
+    }
+  }
+
+  /** Only the signed entries: they say what there has to be, also if their blocks are damaged. */
+  private check(chain: Chain, given: readonly unknown[]): { chain: Chain; added: Entry[] } {
     const refuse = (seq: unknown, error: unknown): never => {
       if (error instanceof OwnerChangedError) throw unconfirmed(this.identity.role);
       // Not checked yet, so it can be any text
       throw new TamperError(`${Number.isSafeInteger(seq) ? `entry ${String(seq)}` : 'an entry'} is not valid. ${(error as Error).message}`, { cause: error });
     };
-    const added = given.map((each) => {
+    const added: Entry[] = [];
+    let broken: { readonly seq: unknown; readonly error: unknown } | undefined;
+    for (const each of given) {
       try {
-        return parseStored(each);
+        added.push(entryIn(each));
       } catch (error) {
-        return refuse((each as { entry?: { seq?: unknown } } | null)?.entry?.seq, error);
+        broken = { seq: (each as { entry?: { seq?: unknown } } | null)?.entry?.seq, error };
+        break;
       }
-    });
-    return { chain: chain.with(added.map(({ entry }) => entry), ({ seq }, error) => refuse(seq, error)), added };
+    }
+    const { chain: next, problem } = chain.extended(added);
+    const wrong = problem === undefined ? broken : { seq: problem.entry.seq, error: problem.error };
+    if (wrong === undefined) return { chain: next, added };
+    // Up to there it is signed, so it has to come again
+    if (next.head.seq > this.chain.head.seq) this.past.named(next.head);
+    return refuse(wrong.seq, wrong.error);
   }
 
-  /** Takes over checked entries: on disk, in memory, then for whoever listens. `again` fills what was missing in known ones. */
+  /** Takes over checked entries: on disk, then in memory. `again` fills what was missing in known ones. */
   private take(chain: Chain, added: readonly StoredEntry[], keys: readonly WrappedKey[] = [], fresh: ReadonlyMap<number, Uint8Array> = new Map(), again: readonly StoredEntry[] = []): void {
     const absent = new Set(again.length > 0 ? [] : this.absent);
     for (const { entry, blocks } of [...again, ...added]) blocks.forEach((data, index) => { if (data === null) absent.add(entry.blocks[index]?.id as string); });
@@ -972,26 +1055,37 @@ export class Project {
     };
     this.checkRemovals(chain, added.map(({ entry }) => entry), stepAt);
     this.requireOwnKeys(chain.access, keys);
-    // The entries come last: they say that everything else is there
-    if (again.length > 0) this.store.fillBlocks(this.id, again);
-    this.past.addKeys(chain.access, keys);
-    this.store.append(this.id, added, chain.head);
     const { border, purged } = this.chain.access;
     const isWider = opened.size > 0 && this.steps.some(({ content }) => content === 'gone');
     // After each of these, every client calculates the board as a new one would
     const isDecision = added.some(({ entry: { admin } }) => admin?.remove !== undefined || admin?.close !== undefined || admin?.owner !== undefined);
     const isAgain = isDecision || again.length > 0 || isWider || chain.access.border !== border || chain.access.purged !== purged || chain.isOutdated !== this.chain.isOutdated;
-    this.chain = chain;
-    this.absent = absent;
-    for (const [epoch, key] of opened) this.projectKeys.set(epoch, key);
-    if (isAgain) {
-      this.removeGone(chain, stepAt);
-      this.rebuild();
-    } else {
-      this.steps.push(...newSteps());
-      this.current = newSteps().reduce((state, step) => applyEntry(state, step.access, step), this.current);
+    this.installing(() => {
+      // The entries come last: they say that everything else is there
+      if (again.length > 0) this.store.fillBlocks(this.id, again);
+      this.past.addKeys(chain.access, keys);
+      this.store.append(this.id, added, chain.head);
+      this.chain = chain;
+      this.absent = absent;
+      for (const [epoch, key] of opened) this.projectKeys.set(epoch, key);
+      if (isAgain) {
+        this.removeGone(chain, stepAt);
+        this.rebuild();
+      } else {
+        this.current = newSteps().reduce((state, step) => applyEntry(state, step.access, step), this.current);
+        // Last, because nothing takes this back
+        this.steps.push(...newSteps());
+      }
+    });
+  }
+
+  /** It is saved already. Whoever only looks at it must not make that a failure, or keep it from others. */
+  private tell(listener: (entry: Entry) => void, entry: Entry): void {
+    try {
+      listener(entry);
+    } catch (error) {
+      console.error(`Entry ${String(entry.seq)} of project ${this.id} is saved, but could not be passed on. ${(error as Error).message}`);
     }
-    for (const { entry } of added) for (const listener of this.listeners) listener(entry);
   }
 
   /**
@@ -1108,7 +1202,10 @@ export class Project {
   }
 
   private inOrder<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(work);
+    const result = this.queue.then(() => {
+      if (this.isStale) this.readAgain();
+      return work();
+    });
     this.queue = result.catch(() => undefined);
     return result;
   }

@@ -969,3 +969,31 @@ it('Inhalt, den ein anderer Verlauf entfernt hat, fehlt beim letzten Lesen: the 
   expect(reads).toBeGreaterThan(1);
   expect([...closed.state.tickets.values()].map((each) => each.texts['title'])).toEqual(['First epoch', 'Second epoch']);
 });
+
+it('Neu umhüllter Projektschlüssel fehlt in der Sicherung: what can be read with the former one is in the board that is written down', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const ticket = await project.createTicket({ title: 'First epoch', description: 'Readable' });
+  await project.addComment(ticket, 'Also readable');
+  const own = project.state.members;
+  await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+  await project.setMembers(own);
+  await project.createTicket({ title: 'Second epoch' });
+  const back = await newKeys(laptop);
+  // This computer was off when another one changed the owner of the project
+  const putBack = snapshot(back.workspace.store);
+  const changing = await back.workspace.open(id);
+  await changing.changeOwner(new Set(changing.state.members.map(({ keys }) => keyId(keys))), changing.state.head);
+  (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM sealed_keys WHERE epoch = 1').run();
+  const backup = server.backup();
+  server.replaceAndRun(backup);
+  putBack();
+  const { workspace } = await enter('laptop', back.factors);
+  const restore = new Restore(workspace);
+  const found = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+  expect(found).toMatchObject({ missingEpochs: [1], withheld: false, formerOwner: false, name: 'One' });
+  const closed = await restore.close(id, { head: found.head as ReviewedHead, acceptLost: true });
+  expect(ticketViews(closed).map(({ title }) => title).sort()).toEqual(['First epoch', 'Second epoch']);
+  expect(closed.state.tickets.get(ticket)).toMatchObject({ texts: { description: 'Readable' }, comments: [{ body: 'Also readable' }] });
+});

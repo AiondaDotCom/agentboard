@@ -3,7 +3,8 @@ import { BoardRuleError, type BoardState } from '../../src/e2e/board.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { entryHash, isEntrySigned, type ChainHead, type DroppedClosing, type Entry, type Member } from '../../src/e2e/entry.js';
 import { fingerprint, keyId, parsePublicKeys, sign, type PublicKeys } from '../../src/e2e/keys.js';
-import type { Step } from '../../src/e2e/history.js';
+import { RULES } from '../../src/e2e/access.js';
+import { buildBoard, type Step } from '../../src/e2e/history.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { RestoreProject, RestoreStatus } from '../../src/services/restore.js';
 import { Chain } from './chain.js';
@@ -12,8 +13,9 @@ import { disputedOf, disputedViews, isRemoving, type DisputedView } from './disp
 import { OwnCopy } from './own-copy.js';
 import { checkTips, commonOf, Past, serverAside, serverEntries } from './past.js';
 import { onlyThere, type OnlyThere } from './only-there.js';
-import { ownerOf, type Project, TamperError, type Workspace } from './project.js';
-import { blocksOfTickets, changesIn, decisionsOf, isPurgedIn, openAny, openKeys, readHistory, ticketOf, titlesOf, type ChangeView } from './reading.js';
+import { ownerOf, type Project, type Seen, TamperError, type Workspace } from './project.js';
+import { blocksOfTickets, changesIn, decisionsOf, isNewer, isPurgedIn, keysOf, NEWER, openAny, openKeys, readHistory, ticketOf, titlesOf, type ChangeView } from './reading.js';
+import { recovering } from './repaired.js';
 import { route } from './route.js';
 
 /** One complete, checked history. */
@@ -22,6 +24,8 @@ export interface HistoryView {
   readonly hash: string;
   readonly seq: number;
   readonly closing: number;
+  /** With rules this version does not know. Then `changes` has only what is not encrypted. */
+  readonly newer: boolean;
   readonly current: boolean;
   /** The highest closing number counts, then the longest one. */
   readonly recommended: boolean;
@@ -142,6 +146,8 @@ interface Loaded {
   readonly withheld: boolean;
   /** Every entry by its hash, with everything the server or this computer has of it. */
   readonly known: ReadonlyMap<string, StoredEntry>;
+  /** What the board that is written down is made of. */
+  readonly seen: Seen;
   readonly chain: Chain;
   readonly steps: readonly Step[];
   readonly state: BoardState;
@@ -274,7 +280,7 @@ export class Restore {
       const withheld = !stuck.givenUp && await this.isWithheld(status.id);
       const { histories, isKeyLacking } = withheld ? { histories: [], isKeyLacking: false } : await this.beginnings(status.id);
       if (isKeyLacking) return { view: { ...empty, problem: WITHHELD, withheld: true }, agents: [] };
-      if (histories.length > 0) return { view: { ...empty, problem: null, name: histories[0]?.board.texts['name'] ?? status.id, histories: this.beginningViews(histories) }, agents: [] };
+      if (histories.length > 0) return { view: { ...empty, problem: null, name: histories.find(({ board }) => !isNewer(board))?.board.texts['name'] ?? status.id, histories: this.beginningViews(histories) }, agents: [] };
       return { view: { ...empty, problem: withheld ? WITHHELD : UNCHECKABLE, withheld, stuck: withheld ? null : stuck }, agents: [] };
     }
     let loaded: Loaded;
@@ -293,18 +299,26 @@ export class Restore {
     const others = ready.filter(({ agentId }) => !listed.some((agent) => agent.agentId === agentId));
     const { computer } = this.workspace.identity;
     const later = (id: string, seq: number): boolean => state.tickets.get(id)?.deleted === null && loaded.steps.some((step) => step.entry.seq > seq && !state.refused.has(step.entry.seq) && changesIn(step).some((change) => ticketOf(change) === id));
+    let [onlyHere, isUnknown]: [OnlyThere | null, boolean] = [null, isNewer(state)];
+    try {
+      onlyHere = await this.onlyHere(status.id, loaded);
+    } catch (error) {
+      if (!(error instanceof BoardRuleError)) throw error;
+      // The history it would have to be compared with has newer rules
+      isUnknown = true;
+    }
     const takeoverAt = (seq: number): string | null => chain.states[seq - 1]?.takeover?.status ?? null;
     const view: ProjectRestore = {
       ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main), takeover: state.takeover?.status ?? null,
-      problem: withheld ? WITHHELD : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: isOutdated,
+      problem: withheld ? WITHHELD : isUnknown ? NEWER : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: isOutdated,
       back: loaded.back === null ? null : { ...loaded.back, until: timeAt(main, loaded.back.seq), takeover: takeoverAt(loaded.back.seq) },
-      onlyHere: await this.onlyHere(status.id, loaded),
+      onlyHere,
       steps: this.steps(loaded).map((step) => ({ ...step, until: timeAt(main, step.seq), takeover: takeoverAt(step.seq) })),
       histories: histories.map((each) => {
         const { entries } = each.chain;
         const common = commonOf(entries, main);
         return {
-          hash: each.tip, seq: entries.length, closing: each.board.closing?.number ?? 0, current: each.tip === state.head.hash, recommended: each === best, common: headOf(entries, common),
+          hash: each.tip, seq: entries.length, closing: each.board.closing?.number ?? 0, newer: isNewer(each.board), current: each.tip === state.head.hash, recommended: each === best, common: headOf(entries, common),
           from: timeAt(entries, Math.min(common + 1, entries.length)), until: timeAt(entries), changes: each.changes.filter(({ seq }) => seq > common),
           orders: this.disputed(entries).map(entryHash), disputed: disputedViews(entries, this.workspace.identity.owner, ticketsOf, nameOf), takeover: each.board.takeover?.status ?? null,
         };
@@ -355,7 +369,7 @@ export class Restore {
     return histories.map((each) => {
       const { chain: { entries }, tip, board, changes } = each;
       return {
-        hash: tip, seq: entries.length, closing: board.closing?.number ?? 0, current: false, recommended: each === best, common: headOf(entries, 0), from: timeAt(entries, 1), until: timeAt(entries), changes,
+        hash: tip, seq: entries.length, closing: board.closing?.number ?? 0, newer: isNewer(board), current: false, recommended: each === best, common: headOf(entries, 0), from: timeAt(entries, 1), until: timeAt(entries), changes,
         orders: this.disputed(entries).map(entryHash), disputed: disputedViews(entries, this.workspace.identity.owner, () => new Set(), (ticket) => nameOf.get(ticket) ?? ticket), takeover: board.takeover?.status ?? null,
       };
     });
@@ -440,10 +454,17 @@ export class Restore {
     const isBlocked = histories.every((each) => this.disputed(each.chain.entries).length > 0);
     const shared = Math.min(...histories.map((each) => commonOf(each.chain.entries, chain.entries)), ...isBlocked ? this.disputed(chain.entries).map(({ seq }) => seq - 1) : []);
     const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
-    const name = state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
+    const name = isNewer(state) ? undefined : state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
+    const keysHere = new Map([...keysOf(chain, filled.keys, identity)].map(([epoch, [key]]) => [epoch, key as Uint8Array]));
+    const { removed } = state;
+    // Calculated like the one that is going to be written down, but only from what is here now
+    const whole = chain.steps((entry, hash) => (known.get(hash)?.blocks ?? []).map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)), keysHere);
+    const seen = { entries: known, keys: keysHere, board: buildBoard(id, identity.owner, whole, recovering(removed)) };
+    // A piece belongs to no checked history, so it can come after a change of the rules nobody sees
+    const isHidden = histories.some(({ board }) => isNewer(board)) || pieces.flat().some(({ entry }) => (entry.admin?.rules ?? 0) > RULES && this.isFromOwner(entry));
     return {
-      missing, gone, givenUp, withheld, known, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
-      nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
+      seen, missing, gone, givenUp, withheld, known, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
+      nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...isHidden ? [] : changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
     };
   }
 
@@ -543,8 +564,11 @@ export class Restore {
     const found = status.projects.find((project) => project.id === id);
     if (found === undefined) throw new BoardRuleError('not_found', 'Project not found');
     const loaded = await this.load(found);
-    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits, known } = loaded;
+    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits, seen } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
+    // The whole board is written down, and this version cannot say what belongs to it
+    const isPurging = orders.some(({ entry }) => entry.admin?.project?.step === 'purge' && chosen.includes(entryHash(entry)));
+    if (isNewer(state) && !isPurging) throw new BoardRuleError('forbidden', NEWER);
     const isFormer = chain.isOutdated;
     if (isFormer && !confirmOwner) throw new BoardRuleError('forbidden', OUTDATED);
     const own = this.disputed(chain.entries).map(entryHash);
@@ -584,18 +608,21 @@ export class Restore {
       const named = new Set([...missing.blocks.map((block) => block.id), ...gone]);
       if (!state.purged && !isGone && project.unexplained.some((block) => !named.has(block))) throw new BoardRuleError('invalid', CONTENT_WITHHELD);
       // The change to the new keys comes first and names the lost ones already
-      if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs, known);
+      if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs, seen);
       // Nothing but this change may have come in between
       const last = project.entries.at(-1) as Entry;
       if (isFormer && !(last.admin?.owner === true && last.prev === head.hash)) throw new BoardRuleError('changed', CHANGED);
-      await project.close({ number, set: status.set, missing: missing.blocks.map((block) => block.id), dropped, lostEpochs: isFormer ? [] : epochs, members, purge }, isFormer ? project.state.head : head, known);
+      await project.close({ number, set: status.set, missing: missing.blocks.map((block) => block.id), dropped, lostEpochs: isFormer ? [] : epochs, members, purge }, isFormer ? project.state.head : head, seen);
     }, true);
     return this.workspace.open(id);
   }
 
-  private async onlyHere(id: string, { state: { takeover, purged }, histories }: Loaded): Promise<OnlyThere | null> {
+  private async onlyHere(id: string, { state, histories }: Loaded): Promise<OnlyThere | null> {
+    const { takeover, purged } = state;
     if (purged || takeover?.status === 'released' || !histories.some(({ board }) => board.takeover?.status === 'released')) return null;
     const source = takeover?.source ?? histories.flatMap(({ board }) => board.takeover?.source ?? [])[0] as string;
+    // What only a newer version understands cannot be compared, and `close` refuses such a project
+    if (isNewer(state)) return null;
     const found = await onlyThere(this.workspace, id, source);
     return found.tickets.length === 0 ? null : found;
   }
@@ -705,14 +732,14 @@ export async function waitingProjects(workspace: Workspace): Promise<Set<string>
 }
 
 /** What is known about the missing blocks, by change. Blocks without content do not matter to anybody. */
-function missingViews({ missing, gone, givenUp, steps, nameOf }: Pick<Loaded, 'missing' | 'gone' | 'givenUp' | 'steps' | 'nameOf'>): MissingView[] {
+function missingViews({ missing, gone, givenUp, steps, nameOf, state }: Pick<Loaded, 'missing' | 'gone' | 'givenUp' | 'steps' | 'nameOf' | 'state'>): MissingView[] {
   const found = new Map<string, MissingView>();
   const files = steps.flatMap(({ entry: { seq }, content }) => (content === 'gone' || !('changes' in content) ? [] : content.changes.flatMap(({ file }) => (file?.blocks ?? []).filter((id) => givenUp.has(id)).map((id) => ({ id, seq })))));
   for (const { id, seq } of [...missing.blocks, ...files]) {
     if (gone.has(id) && !givenUp.has(id)) continue;
     const step = steps[seq - 1];
     const about = { seq, time: new Date(step?.entry.time ?? 0).toISOString() };
-    if (step === undefined || step.content === 'gone' || !('changes' in step.content)) {
+    if (step === undefined || isNewer(state) || step.content === 'gone' || !('changes' in step.content)) {
       found.set(String(seq), { ...about, kind: null, ticketId: null, title: '' });
       continue;
     }

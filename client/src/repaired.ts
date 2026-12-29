@@ -34,6 +34,23 @@ export function repaired(board: BoardState, members: readonly Member[], away: Re
   return { ...board, columns, texts, tickets: new Map(tickets.map((ticket) => [ticket.id, ticket])), usedIds: new Set([...board.usedIds, ...purged]) };
 }
 
+/** Whether a text is gone, or something that had one. */
+function isLess(written: unknown, shown: unknown): boolean {
+  if (typeof shown === 'string') return typeof written !== 'string';
+  if (typeof shown !== 'object' || shown === null) return false;
+  if (typeof written !== 'object' || written === null) return true;
+  return Object.entries(shown).some(([field, value]) => isLess((written as Record<string, unknown>)[field], value));
+}
+
+/** Whether `written` lacks a ticket or a text that `shown` has. `purged` were deleted for good. */
+export function hasLess(written: BoardState, shown: BoardState, purged: ReadonlySet<string>): boolean {
+  const textsOf = ({ texts, comments, drafts, diagrams }: BoardTicket): unknown => ({ texts, comments, drafts, diagrams });
+  return isLess(written.texts, shown.texts) || [...shown.tickets.values()].some((ticket) => {
+    const there = written.tickets.get(ticket.id);
+    return !purged.has(ticket.id) && (there === undefined || isLess(textsOf(there), textsOf(ticket)));
+  });
+}
+
 /** If even the start of the project is gone, the usual columns and those the tickets name are all that is left. */
 function columnsOf({ projectId, columns, texts }: BoardState, tickets: readonly BoardTicket[]): Pick<BoardState, 'columns' | 'texts'> {
   return columns.length >= 2 ? { columns, texts } : withColumns({ projectId, columns, texts }, tickets.map(({ column }) => column));

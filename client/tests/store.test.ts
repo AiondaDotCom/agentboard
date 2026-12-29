@@ -7,7 +7,7 @@ import { blockHash, SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
 import { entryHash, signEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
-import { lockContent, OtherCopyError, Store } from '../src/store.js';
+import { hasEnded, lockContent, OtherCopyError, Store } from '../src/store.js';
 
 const ID = 'project-0001';
 const keys = generateKeyPair();
@@ -211,6 +211,22 @@ describe('a lock', () => {
     store.append(ID, [first]);
     expect(wait.mock.calls.length).toBeLessThan(3);
     expect(store.entries(ID)).toEqual([first.entry]);
+  });
+
+  it('of a running program counts also if nobody can say when it began', () => {
+    const { pid } = process;
+    // An older version, a system without that answer, and both next to a program that is just removing it
+    for (const content of [`${String(pid)} ${os.hostname()} x`, `${String(pid)} ${os.hostname()} @ x`]) {
+      fs.writeFileSync(lock(), content);
+      expect(() => { store.append(ID, [first]); }).toThrow(`process ${String(pid)}) is busy and still holds ${lock()}`);
+      expect(fs.readFileSync(lock(), 'utf8')).toBe(content);
+      expect(hasEnded(content)).toBe(false);
+      fs.writeFileSync(lock(), '1 other-container x');
+      fs.writeFileSync(`${lock()}.cleaning`, content);
+      expect(() => { store.append(ID, [first]); }).toThrow(`${lock()}.cleaning`);
+      fs.rmSync(`${lock()}.cleaning`);
+    }
+    expect(store.entries(ID)).toEqual([]);
   });
 
   it('is not removed next to a program that is just doing that', () => {
