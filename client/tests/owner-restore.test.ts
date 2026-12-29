@@ -18,7 +18,7 @@ import type { StoredEntry } from '../../src/e2e/wire.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import type { Identity } from '../src/store.js';
 import { forged } from './forge.js';
-import { blocksLeft, contentOf, storedIn } from './losing.js';
+import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
 import { ADMIN_KEY, codeOf, TestServer, titles } from './server.js';
 
 // Several computers with real keys, next to all other tests
@@ -597,6 +597,35 @@ it('Projektschlüssel fehlt in einem Projekt der früheren Eigentümerschlüssel
   const copy = await new Workspace(back.identity, store).open(id);
   expect(titles(copy)).toEqual(['Second epoch', 'Goes on']);
   await expect(restore.requireUndisputed(id)).resolves.toBeUndefined();
+});
+
+it('Projektschlüssel und Inhalte fehlen zugleich: what the change of the keys has already removed is not called lost as well', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const early = await project.createTicket({ title: 'First epoch' });
+  const own = project.state.members;
+  await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+  await project.setMembers(own);
+  const ticket = await project.createTicket({ title: 'Second epoch' });
+  await project.addComment(ticket, 'Gone as well');
+  const [first, second] = [contentOf(project, ({ kind, objectId }) => kind === 'ticket.create' && objectId === early), contentOf(project, ({ kind }) => kind === 'comment.create')];
+  const back = await newKeys(laptop);
+  const { store } = back.workspace;
+  loseBlocks(server, id, [...first, ...second], store);
+  (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM sealed_keys WHERE epoch = 1').run();
+  store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as { epoch: number }[]).filter(({ epoch }) => epoch !== 1));
+
+  const restore = new Restore(back.workspace);
+  const found = (await restore.view()).projects.find((each) => each.id === id);
+  const closed = await restore.close(id, { head: found?.head as ReviewedHead, confirmOwner: true, acceptLost: true });
+  expect(closed.entries.at(-2)?.admin?.remove?.blocks).toEqual(expect.arrayContaining(first));
+  expect(closed.entries.at(-1)?.admin?.close?.lost).toEqual(second);
+  for (const workspace of [back.workspace, new Workspace(back.identity, server.store('new'))]) {
+    const copy = await workspace.open(id);
+    expect(titles(copy)).toEqual(['Second epoch']);
+    expect(copy.state.tickets.get(ticket)?.comments).toMatchObject([{ body: null }]);
+  }
 });
 
 describe('two owner keys after the same backup', () => {
