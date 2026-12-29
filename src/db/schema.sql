@@ -209,8 +209,20 @@ CREATE TABLE IF NOT EXISTS sealed_blocks (
   PRIMARY KEY (project_id, id, hash)
 );
 CREATE INDEX IF NOT EXISTS idx_sealed_blocks_place ON sealed_blocks(project_id, seq);
-CREATE INDEX IF NOT EXISTS idx_sealed_blocks_author ON sealed_blocks(project_id, author) WHERE data IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_sealed_blocks_empty ON sealed_blocks(project_id) WHERE data IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_id ON sealed_blocks(project_id, id, seq) WHERE seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_author ON sealed_blocks(project_id, author) WHERE data IS NOT NULL AND seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_empty ON sealed_blocks(project_id, id) WHERE data IS NULL;
+
+-- Blocks the owner has removed for good, whichever history counts. '*' stands for
+-- all of a project. Nothing of it is stored again. Orders of an earlier key of the
+-- owner (its key id) count only while a project still names them, because somebody
+-- else could have given them.
+CREATE TABLE IF NOT EXISTS sealed_removed (
+  project_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  PRIMARY KEY (project_id, id)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS sealed_keys (
   project_id TEXT NOT NULL REFERENCES sealed_projects(id) ON DELETE CASCADE,
@@ -268,21 +280,31 @@ CREATE INDEX IF NOT EXISTS idx_operations_time ON operations(time);
 -- which history goes on. They accept nothing but what was lost.
 CREATE TABLE IF NOT EXISTS sealed_restores (
   project_id TEXT PRIMARY KEY REFERENCES sealed_projects(id) ON DELETE CASCADE,
-  -- Hash of the entry the owner went back to. Later ones are not added again
-  stop_at TEXT
+  -- Hash of an entry after which nothing is added: the owner went back to it, or several could follow
+  stop_at TEXT,
+  -- Hash of a closing entry for this data that came back before all it needs
+  closing TEXT,
+  -- It is over, by a closing entry that came back. What followed that may still come, until somebody writes
+  closed INTEGER NOT NULL DEFAULT 0
 );
 
--- Signed entries of other histories. Never deleted, only their blocks.
+-- Signed entries of other histories. Never deleted, only their blocks. Except what
+-- an agent has sent and nobody could check until the restore was closed.
 CREATE TABLE IF NOT EXISTS sealed_aside (
   project_id TEXT NOT NULL,
   hash TEXT NOT NULL,
   seq INTEGER NOT NULL,
+  -- Hash of the entry before it, and how many blocks it names. Both are in the entry
+  prev TEXT NOT NULL,
+  blocks INTEGER NOT NULL,
   entry TEXT NOT NULL,
   -- Who has delivered it, if it was an agent, and whether nobody could check it
   agent_id TEXT,
   unchecked INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (project_id, hash)
 );
+CREATE INDEX IF NOT EXISTS idx_sealed_aside_prev ON sealed_aside(project_id, prev);
+CREATE INDEX IF NOT EXISTS idx_sealed_aside_agent ON sealed_aside(project_id, agent_id);
 CREATE TABLE IF NOT EXISTS sealed_aside_keys (
   project_id TEXT NOT NULL,
   hash TEXT NOT NULL,

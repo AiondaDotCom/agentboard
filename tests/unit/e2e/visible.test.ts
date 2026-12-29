@@ -23,8 +23,9 @@ const TABLES: Record<string, readonly string[]> = {
   sealed_entries: ['project_id', 'seq', 'operation_id', 'entry'],
   sealed_blocks: ['project_id', 'id', 'hash', 'author', 'seq', 'position', 'data'],
   sealed_keys: ['project_id', 'epoch', 'recipient', 'wrapped'],
-  sealed_restores: ['project_id', 'stop_at'],
-  sealed_aside: ['project_id', 'hash', 'seq', 'entry', 'agent_id', 'unchecked'],
+  sealed_removed: ['project_id', 'id', 'owner'],
+  sealed_restores: ['project_id', 'stop_at', 'closing', 'closed'],
+  sealed_aside: ['project_id', 'hash', 'seq', 'prev', 'blocks', 'entry', 'agent_id', 'unchecked'],
   sealed_aside_keys: ['project_id', 'hash', 'wrapped'],
 };
 const ENTRY = ['admin', 'author', 'blocks', 'epoch', 'format', 'operationId', 'prev', 'projectId', 'seq', 'sig', 'time'];

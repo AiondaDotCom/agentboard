@@ -1,12 +1,13 @@
 import type { AgentboardDB } from '../db/database.js';
 import { applyAccess, emptyAccess, type AccessState, type PlaceOf, type Takeover } from '../e2e/access.js';
+import { blockHash } from '../e2e/block.js';
 import { E2eError } from '../e2e/encoding.js';
-import { entryHash, parseEntry, type ChainHead, type Entry } from '../e2e/entry.js';
+import { entryHash, isEntrySigned, parseEntry, type ChainHead, type Entry, type ProjectCard } from '../e2e/entry.js';
 import type { WrappedKey } from '../e2e/wrapped-key.js';
 import { keyId } from '../e2e/keys.js';
 import { isOutdated } from '../e2e/owner-change.js';
 import type { StoredEntry } from '../e2e/wire.js';
-import { checkBlocks, checked, fieldsOf, isListedKey, isRemoving, parseWrappedKey, type Actor, type E2eProjectService, type Missing } from './e2e-projects.js';
+import { checkBlocks, checked, DamagedError, fieldsOf, isListedKey, isRemoving, parseWrappedKey, QuotaError, type Actor, type E2eProjectService, type Missing } from './e2e-projects.js';
 import { ConflictError, NotFoundError, ValidationError } from './errors.js';
 
 /** A state somebody says he knows. Nothing proves it. */
@@ -33,7 +34,7 @@ export interface RestoreStatus {
 /** What an agent with check access learns. */
 export interface CheckStatus { readonly set: string; readonly checks: readonly { readonly id: string; readonly open: boolean }[] }
 
-/** So many missing blocks are named in one answer. The client asks again after it has delivered them. */
+/** So many missing blocks are named in one answer. The client asks for the ones after the last of them. */
 const MAX_WANTED = 10_000;
 const PROJECT_ID = /^[a-z0-9-]{8,64}$/;
 const MAX_CLAIMS = 1000;
@@ -42,9 +43,15 @@ const MAX_HISTORIES = 20;
 const MAX_UNCHECKED = 20;
 /** Checking costs time, and an honest client sends nothing that is refused. Counted until the next start. */
 const MAX_REFUSED = 200;
+/** What one agent may have aside in one project. What continues the history does not stay there. */
+const MAX_ENTRIES = 10_000;
+/** 1 GiB, as much as it may write. Missing blocks count as well, because each of them is asked for. */
+const MAX_BLOCKS = 131_072;
+/** So many known entries are checked again for one agent in a minute, to judge what follows them. */
+const MAX_CHECKED_AGAIN = 5000;
+/** Kept states of other histories, so that the next part of a long one goes on from there. */
+const MAX_KNOWN = 50;
 const TOO_MUCH = 'This agent has delivered too much for this project that does not belong to its history. Nothing of this was kept';
-
-const follows = (head: ChainHead, { seq, prev }: Entry): boolean => seq === head.seq + 1 && prev === head.hash;
 
 /**
  * Brings an encrypted project back after a backup was restored. Clients deliver
@@ -56,6 +63,9 @@ export class RestoreService {
   private readonly claims = new Map<string, Claim[]>();
   /** By agent and project. */
   private readonly refused = new Map<string, number>();
+  private checkedAgain = { minute: 0, entries: new Map<string, number>() };
+  /** By owner, project and hash of the last entry. The one used last is at the end. */
+  private readonly known = new Map<string, AccessState>();
 
   constructor(
     private readonly db: AgentboardDB,
@@ -70,7 +80,14 @@ export class RestoreService {
     restores.suspendAgents();
     this.e2e.suspendOwner();
     restores.renewDataSet();
-    for (const id of e2e.projectIds()) restores.open(id);
+    // Whatever was damaged in the backup is missing, or nobody would bring it again
+    for (const { row, hash, data } of e2e.allBlocks()) if (blockHash(data) !== hash) e2e.dropBlock(row);
+    for (const id of e2e.projectIds()) {
+      restores.open(id);
+      // Put aside before the backup, so it has no right to go first
+      const head = this.stateOf(id)?.head.hash;
+      if (head !== undefined && restores.followers(id, head).length > 0) restores.stopAt(id, head);
+    }
     this.audit(null, 'RESTORE', `data ${restores.dataSet()}`);
   }
 
@@ -79,10 +96,12 @@ export class RestoreService {
     const set = restores.dataSet();
     const checks = restores.checks();
     if (actor !== 'person') return { set, checks: checks.filter(({ agentId }) => agentId === actor.agentId).map(({ projectId }) => ({ id: projectId, open: restores.isOpen(projectId) })) };
-    const projects = e2e.projectIds().map((id): RestoreProject => {
+    const stored = new Set(e2e.projectIds());
+    // Also those the backup does not have, if nobody can say how they begin
+    const projects = [...new Set([...stored, ...restores.asideProjects()])].map((id): RestoreProject => {
       const state = this.stateOf(id);
       return {
-        id, open: restores.isOpen(id), head: state?.head ?? null, closing: state?.closing?.number ?? 0, aside: restores.countAside(id), disputed: state !== undefined && this.isDisputed(state),
+        id, open: !stored.has(id) || restores.isOpen(id), head: state?.head ?? null, closing: state?.closing?.number ?? 0, aside: restores.countAside(id), disputed: state !== undefined && this.isDisputed(state),
         missing: state === undefined ? { blocks: [], epochs: [] } : this.e2e.missingParts(state),
         checkers: checks.filter(({ projectId }) => projectId === id).map(({ agentId }) => agentId),
       };
@@ -122,27 +141,29 @@ export class RestoreService {
     const { restores, e2e } = this.db;
     if (!Number.isSafeInteger(from) || from < 0) throw new ValidationError('Invalid "from" value');
     const isDamaged = this.stateOf(projectId) === undefined;
-    const all = [...isDamaged ? e2e.chain(projectId) : [], ...restores.aside(projectId).values()];
-    const entries = e2e.page(projectId, all.slice(from));
+    const chain = isDamaged ? [...e2e.chain(projectId)] : [];
+    const entries = e2e.page(projectId, from < chain.length ? [...chain.slice(from), ...restores.aside(projectId)] : restores.aside(projectId, from - chain.length));
     const next = from + entries.length;
     const owners = [this.e2e.requireOwner(), ...this.e2e.formerOwners()].map(keyId);
-    return { entries, keys: from === 0 ? [...restores.keys(projectId).values(), ...isDamaged ? e2e.wrappedKeys(projectId) : []].filter(({ recipient }) => owners.includes(recipient)) : [], next: next < all.length ? next : null };
+    return { entries, keys: from === 0 ? [...restores.keys(projectId).values(), ...isDamaged ? e2e.wrappedKeys(projectId) : []].filter(({ recipient }) => owners.includes(recipient)) : [], next: next < chain.length + restores.countAside(projectId) ? next : null };
   }
 
   /**
    * Takes back signed entries, blocks and project keys from the copy of a client. No
    * limit of time: they are old. Can be repeated and sent in parts, also without some
-   * of the blocks. `wanted` are blocks nobody has brought yet.
+   * of the blocks. `wanted` are blocks nobody has brought yet, in the order of their
+   * ids. With `more`, the next ones follow if the last one comes back as `wantedAfter`.
    */
-  deliver(projectId: string, input: unknown, actor: Actor): { head: ChainHead; wanted: string[]; refused: number } {
+  deliver(projectId: string, input: unknown, actor: Actor): { head: ChainHead; wanted: string[]; more: boolean; refused: number } {
     const owner = this.e2e.requireOwner();
     this.requireAccess(projectId, actor);
-    const { entries: given = [], keys = [] } = fieldsOf(input);
-    if (!Array.isArray(given) || !Array.isArray(keys)) throw new ValidationError('Malformed encrypted data');
+    const { entries: given = [], keys = [], wantedAfter = '' } = fieldsOf(input);
+    if (!Array.isArray(given) || !Array.isArray(keys) || typeof wantedAfter !== 'string') throw new ValidationError('Malformed encrypted data');
     const delivered = checked(() => (given as unknown[]).map((each) => parseDelivered(each, projectId)));
     const before = this.stateOf(projectId);
     const isDamaged = before === undefined && this.db.e2e.projectIds().includes(projectId);
     if (before === undefined && !isDamaged) this.e2e.requireFreeId(projectId);
+    const agentId = actor === 'person' ? undefined : actor.agentId;
     let refused = 0;
     const after = checked(() => this.db.transaction(() => {
       let state = before ?? emptyAccess(projectId, owner);
@@ -150,42 +171,58 @@ export class RestoreService {
       const isGone = this.goneIn(state);
       const cleaned = delivered.map(({ entry, blocks }) => ({ entry, blocks: blocks.map((data, index) => (isGone(entry.blocks[index]?.id as string) ? null : data)) }));
       for (const { entry, blocks } of cleaned) blocks.forEach((data, index) => { if (data !== null) this.db.e2e.fillBlock(projectId, entry.blocks[index] as Entry['blocks'][number], data); });
-      refused = this.putAside(projectId, cleaned, actor === 'person' ? undefined : actor.agentId);
+      refused = this.putAside(projectId, isDamaged ? undefined : state, cleaned, agentId);
       this.storeKeys(projectId, keys);
-      if (isDamaged) return state;
-      if (before === undefined || this.db.restores.isOpen(projectId)) state = this.continue(state);
+      if (!isDamaged && (before === undefined || this.db.restores.isOpen(projectId) || this.db.restores.isResumed(projectId))) state = this.continue(state);
       if (state.head.seq > 0) {
         this.updateKeys(state);
         // Perhaps only what was just delivered says so
         this.e2e.removeForGood(state);
       }
+      if (cleaned.length > 0) this.checkAgain(projectId, isDamaged ? undefined : state, agentId);
+      this.finish(state);
+      if (agentId !== undefined && cleaned.length > 0) this.requireLimits(projectId, state, agentId);
       return state;
     }));
     this.e2e.remember(projectId, after.head.seq === 0 ? undefined : after);
     this.db.scrubIfPending();
-    if (delivered.length > 0) this.audit(actor === 'person' ? null : actor.agentId, 'DELIVER', `/e2e/projects/${projectId}`, `${String(delivered.length)} entries, now at ${String(after.head.seq)}${refused === 0 ? '' : `, ${String(refused)} against the rules refused`}`);
+    if (delivered.length > 0) this.audit(agentId ?? null, 'DELIVER', `/e2e/projects/${projectId}`, `${String(delivered.length)} entries, now at ${String(after.head.seq)}${refused === 0 ? '' : `, ${String(refused)} against the rules refused`}`);
     if (after.takeover !== null && after.takeover.status !== before?.takeover?.status) this.takeoverChanged(after.takeover);
-    const isGone = this.goneIn(after);
-    return { head: after.head, wanted: this.db.e2e.emptyBlockIds(projectId).filter((id) => !isGone(id)).slice(0, MAX_WANTED), refused };
+    const wanted = this.db.e2e.emptyBlockIds(projectId, wantedAfter, MAX_WANTED + 1, keyId(owner));
+    return { head: after.head, wanted: wanted.slice(0, MAX_WANTED), more: wanted.length > MAX_WANTED, refused };
   }
 
   /**
    * The owner chooses the history that ends with this entry. It counts for the
    * clients only once the closing entry is signed, so the project is locked until then.
+   * `set` and `head` say what the owner has looked at. A request that arrives late must
+   * not undo what was decided since.
    */
   choose(projectId: string, input: unknown): { head: ChainHead } {
-    const { hash } = fieldsOf(input);
+    const { hash, set, head } = fieldsOf(input);
     this.e2e.requireOwner();
-    if (!this.db.e2e.projectIds().includes(projectId)) throw new NotFoundError('Project not found');
     const { e2e, restores } = this.db;
-    const current = [...e2e.chain(projectId)];
-    const known = new Map([...restores.aside(projectId), ...current.map((entry): [string, Entry] => [entryHash(entry), entry])]);
-    const path: Entry[] = [];
-    for (let next = known.get(hash as string); next !== undefined; next = known.get(next.prev)) path.unshift(next);
-    if (path[0]?.seq !== 1) throw new ConflictError('Entries of this history are missing, so it cannot be checked');
+    const isStored = e2e.projectIds().includes(projectId);
+    if (!isStored && !restores.asideProjects().includes(projectId)) throw new NotFoundError('Project not found');
+    if (set !== undefined && set !== restores.dataSet()) throw new ConflictError('A backup was restored in the meantime. Look at the project again');
     const before = this.stateOf(projectId);
+    if (head !== undefined && head !== (before?.head.hash ?? '')) {
+      // Repeated after a lost answer
+      if (before !== undefined && before.head.hash === hash && restores.isOpen(projectId)) return { head: before.head };
+      throw new ConflictError('The project was changed in the meantime. Look at it again');
+    }
+    if (!isStored) this.e2e.requireFreeId(projectId);
+    const current = [...e2e.chain(projectId)];
+    const known = new Map([...restores.aside(projectId), ...current].map((entry) => [entryHash(entry), entry]));
+    const path: Entry[] = [];
+    for (let next = known.get(hash as string); next !== undefined; next = known.get(next.prev)) path.push(next);
+    path.reverse();
+    const [first] = path;
+    if (first?.seq !== 1) throw new ConflictError('Entries of this history are missing, so it cannot be checked');
+    if (new Set(path.map(({ operationId }) => operationId)).size < path.length) throw new ConflictError('This history contains the same operation twice, so it cannot go on');
     const state = checked(() => this.replay(path, projectId));
     this.db.transaction(() => {
+      if (!isStored) e2e.createProject(projectId, first.admin?.card as ProjectCard);
       let common = 0;
       while (common < current.length && common < path.length && entryHash(current[common] as Entry) === entryHash(path[common] as Entry)) common++;
       for (const entry of current.slice(common)) restores.addAside(entry, []);
@@ -200,10 +237,10 @@ export class RestoreService {
       this.updateKeys(state);
       this.e2e.removeForGood(state);
       restores.open(projectId);
-      restores.stopAt(projectId, [...restores.aside(projectId).values()].some((entry) => follows(state.head, entry)) ? state.head.hash : null);
+      restores.stopAt(projectId, restores.followers(projectId, state.head.hash).length > 0 ? state.head.hash : null);
     });
-    this.db.scrubIfPending();
     this.e2e.remember(projectId, state);
+    this.db.scrubIfPending();
     this.audit(null, 'CHOOSE', `/e2e/projects/${projectId}`, `history up to ${String(state.head.seq)}`);
     if (state.takeover !== null && state.takeover.status !== before?.takeover?.status) this.takeoverChanged(state.takeover);
     return { head: state.head };
@@ -222,15 +259,17 @@ export class RestoreService {
   private stateOf(projectId: string): AccessState | undefined {
     try {
       return this.e2e.stateOf(projectId);
-    } catch {
-      return undefined;
+    } catch (error) {
+      if (error instanceof DamagedError) return undefined;
+      throw error;
     }
   }
 
   /** Which blocks nobody may bring back. Orders of a former key of the owner count only once the owner has confirmed the project. */
   private goneIn(state: AccessState): (id: string) => boolean {
-    if (isOutdated(state, this.e2e.requireOwner())) return () => false;
-    return (id) => state.purged || state.removed.has(id);
+    const isGone = this.e2e.goneIn(state.projectId);
+    if (isOutdated(state, this.e2e.requireOwner())) return isGone;
+    return (id) => state.purged || state.removed.has(id) || isGone(id);
   }
 
   private isDisputed(state: AccessState): boolean {
@@ -251,52 +290,82 @@ export class RestoreService {
 
   /**
    * Keeps every entry that is new. From an agent only what fits the rules: with its key
-   * it can sign as much as it likes, and the owner has to look at all of it. What
-   * nobody can check is only kept while a restore is open, because then a part of the
-   * history can be missing. Returns how many entries were refused.
+   * it can sign as much as it likes, and the owner has to look at all of it. Returns
+   * how many entries were refused.
    */
-  private putAside(projectId: string, delivered: readonly StoredEntry[], agentId: string | undefined): number {
+  private putAside(projectId: string, present: AccessState | undefined, delivered: readonly StoredEntry[], agentId: string | undefined): number {
     const { restores, e2e } = this.db;
-    const aside = restores.aside(projectId);
     const added = new Map<string, StoredEntry>();
-    // Damaged: a whole copy is kept, for the owner to choose
-    const isReadable = this.stateOf(projectId) !== undefined;
-    for (const stored of delivered) {
-      const hash = entryHash(stored.entry);
-      const counting = isReadable ? e2e.entryAt(projectId, stored.entry.seq) : undefined;
-      if (!aside.has(hash) && (counting === undefined || entryHash(counting) !== hash)) added.set(hash, stored);
+    for (const { entry, blocks } of delivered) {
+      const hash = entryHash(entry);
+      // Damaged: a whole copy is kept, for the owner to choose
+      const counting = present === undefined ? undefined : e2e.entryAt(projectId, entry.seq);
+      if (restores.asideAt(projectId, hash) !== undefined || (counting !== undefined && entryHash(counting) === hash)) continue;
+      const twin = added.get(hash)?.blocks;
+      added.set(hash, { entry, blocks: blocks.map((data, index) => data ?? twin?.[index] ?? null) });
     }
     if (agentId === undefined) {
       for (const { entry, blocks } of added.values()) restores.addAside(entry, blocks);
       return 0;
     }
     if (added.size === 0) return 0;
-    const sender = `${agentId}/${projectId}`;
-    const before = this.refused.get(sender) ?? 0;
-    if (before >= MAX_REFUSED) throw new ConflictError(TOO_MUCH);
-    const results = this.examine(projectId, aside, new Map([...added].map(([hash, { entry }]) => [hash, entry])));
+    if (this.countRefused(projectId, agentId, 0) >= MAX_REFUSED) throw new ConflictError(TOO_MUCH);
+    const results = this.examine(projectId, present, new Map([...added].map(([hash, { entry }]) => [hash, entry])), agentId);
     for (const [hash, { entry, blocks }] of added) {
       const result = results.get(hash);
       if (result !== 'refused') restores.addAside(entry, blocks, { agentId, isUnchecked: result === 'unchecked' });
     }
     const refused = [...results.values()].filter((result) => result === 'refused').length;
-    this.refused.set(sender, before + refused);
-    const own = restores.asideFrom(projectId, agentId);
-    const parents = new Set([...restores.aside(projectId).values()].map(({ prev }) => prev));
-    const unchecked = own.filter(({ isUnchecked }) => isUnchecked).length;
-    const histories = own.filter(({ hash, isUnchecked }) => !isUnchecked && !parents.has(hash)).length;
-    const state = this.stateOf(projectId);
-    if (unchecked > (state === undefined || restores.isOpen(projectId) ? MAX_UNCHECKED : 0) || histories > MAX_HISTORIES) {
-      this.refused.set(sender, before + refused + 1);
-      throw new ConflictError(TOO_MUCH);
-    }
-    // Its own blocks count like those it writes
-    for (const [author, known] of state?.authors ?? []) if (known.agentId === agentId) this.e2e.requireShare(projectId, author, 0);
+    this.countRefused(projectId, agentId, refused);
     return refused;
   }
 
+  private countRefused(projectId: string, agentId: string, more: number): number {
+    const sender = `${agentId}/${projectId}`;
+    const count = (this.refused.get(sender) ?? 0) + more;
+    this.refused.set(sender, count);
+    return count;
+  }
+
+  /** What came before may be there now. */
+  private checkAgain(projectId: string, present: AccessState | undefined, agentId: string | undefined): void {
+    const { restores } = this.db;
+    const unchecked = restores.unchecked(projectId);
+    if (unchecked.size === 0) return;
+    const results = this.examine(projectId, present, unchecked, agentId);
+    for (const [hash, result] of results) if (result === 'checked') restores.setChecked(projectId, hash);
+    restores.dropAside(projectId, [...unchecked].filter(([hash]) => results.get(hash) === 'refused'));
+  }
+
+  /**
+   * What an agent has aside at the end of a request. What nobody can check is only kept
+   * while a restore is open, because then a part of the history can be missing.
+   */
+  private requireLimits(projectId: string, state: AccessState, agentId: string): void {
+    const { restores } = this.db;
+    const { entries, blocks, histories, unchecked } = restores.asideFrom(projectId, agentId);
+    if (unchecked > (state.head.seq === 0 || restores.isOpen(projectId) ? MAX_UNCHECKED : 0) || histories > MAX_HISTORIES || entries > MAX_ENTRIES || blocks > MAX_BLOCKS) {
+      this.countRefused(projectId, agentId, 1);
+      throw new ConflictError(TOO_MUCH);
+    }
+    // Its blocks in the history that counts are like those it writes
+    for (const [author, known] of state.authors) if (known.agentId === agentId) this.e2e.requireShare(projectId, author, 0);
+  }
+
+  /** The largest history could keep the server busy with every request, so an agent can only cause so much. */
+  private countChecks(agentId: string | undefined, count: number): void {
+    if (agentId === undefined || count === 0) return;
+    const minute = Math.floor(Date.now() / 60_000);
+    if (this.checkedAgain.minute !== minute) this.checkedAgain = { minute, entries: new Map() };
+    const before = this.checkedAgain.entries.get(agentId) ?? 0;
+    // The first time always, or a long history could never be delivered
+    if (before > 0 && before + count > MAX_CHECKED_AGAIN) throw new QuotaError('too_fast', 'This agent has delivered too many different histories in the last minute. Nothing was changed, try again in a minute');
+    this.checkedAgain.entries.set(agentId, before + count);
+  }
+
   /** Checks what an agent has added as a client would. The part it has in common with the history is checked only once. */
-  private examine(projectId: string, aside: ReadonlyMap<string, Entry>, added: ReadonlyMap<string, Entry>): Map<string, 'checked' | 'unchecked' | 'refused'> {
+  private examine(projectId: string, present: AccessState | undefined, added: ReadonlyMap<string, Entry>, agentId: string | undefined): Map<string, 'checked' | 'unchecked' | 'refused'> {
+    const { e2e, restores } = this.db;
     const line: Parameters<typeof applyAccess>[2] = [this.e2e.requireOwner(), ...this.e2e.formerOwners()];
     const attempt = (work: () => AccessState): AccessState | undefined => {
       try {
@@ -308,24 +377,49 @@ export class RestoreService {
     // With what is aside already, as far as something of it comes before
     const others = new Map(added);
     for (const entry of added.values()) {
-      let hash = entry.prev;
-      for (let next = aside.get(hash); next !== undefined && !others.has(hash); next = aside.get(hash)) {
+      for (let hash = entry.prev; hash !== '' && !others.has(hash);) {
+        const next = restores.asideAt(projectId, hash);
+        if (next === undefined) break;
         others.set(hash, next);
         hash = next.prev;
       }
     }
     // By hash of the entry they end with. Without one, nobody can say
     const states = new Map<string, AccessState | undefined>([['', emptyAccess(projectId, line[0])]]);
-    const present = this.stateOf(projectId);
+    const place = (hash: string): string => `${keyId(line[0])}/${projectId}/${hash}`;
+    const recall = (hash: string): void => {
+      const known = this.known.get(place(hash));
+      if (known === undefined) return;
+      this.known.delete(place(hash));
+      this.known.set(place(hash), known);
+      states.set(hash, known);
+    };
     if (present !== undefined) states.set(present.head.hash, present);
-    const history = new Map([...this.db.e2e.chain(projectId)].map((entry) => [entryHash(entry), entry]));
-    const needed = new Set([...others.values()].map(({ prev }) => prev).filter((hash) => history.has(hash) && !states.has(hash)));
+    for (const hash of others.keys()) if (!added.has(hash)) recall(hash);
+    // Only what comes after the last known state
+    const needed = new Set<string>();
+    for (const entry of added.values()) {
+      for (let hash = entry.prev; others.has(hash) && !added.has(hash) && !states.has(hash) && !needed.has(hash); hash = (others.get(hash) as Entry).prev) needed.add(hash);
+    }
+    // Where they leave the history that counts
+    const forksAt = new Map<number, string>();
+    for (const [hash, { seq, prev }] of others) {
+      if (others.has(prev) || states.has(prev) || !(added.has(hash) || needed.has(hash))) continue;
+      recall(prev);
+      const counting = states.has(prev) ? undefined : e2e.entryAt(projectId, seq - 1);
+      if (counting !== undefined && entryHash(counting) === prev) forksAt.set(seq - 1, prev);
+    }
+    const last = Math.max(0, ...forksAt.keys());
+    this.countChecks(agentId, last + needed.size);
     let state = states.get('');
-    for (const [hash, entry] of history) {
-      if (needed.size === 0) break;
-      const earlier = state;
-      state = earlier === undefined ? undefined : attempt(() => this.e2e.apply(earlier, entry));
-      if (needed.delete(hash)) states.set(hash, state);
+    if (last > 0) {
+      for (const entry of e2e.chain(projectId)) {
+        const earlier = state;
+        state = earlier === undefined ? undefined : attempt(() => this.e2e.apply(earlier, entry));
+        const hash = forksAt.get(entry.seq);
+        if (hash !== undefined) states.set(hash, state);
+        if (entry.seq === last) break;
+      }
     }
 
     const inOrder = [...others].sort(([, a], [, b]) => a.seq - b.seq);
@@ -343,27 +437,46 @@ export class RestoreService {
         const found = candidates.find((each) => each.hash === hash);
         if (found !== undefined) return found;
       }
-      const place = this.db.e2e.placeOf(projectId, id);
-      return place !== undefined && place.seq < (forks.get(own) as number) ? place : undefined;
+      const found = e2e.placeOf(projectId, id);
+      return found !== undefined && found.seq < (forks.get(own) as number) ? found : undefined;
     };
+    const writers = new Map([...present?.authors ?? []].map(([id, { keys }]) => [id, keys]));
+    const isForged = (entry: Entry): boolean => { const keys = writers.get(entry.author); return keys !== undefined && !isEntrySigned(entry, keys); };
     const results = new Map<string, 'checked' | 'unchecked' | 'refused'>();
     for (const [hash, entry] of inOrder) {
+      if (!added.has(hash) && !needed.has(hash)) continue;
       const before = states.get(entry.prev);
       const after = before === undefined ? undefined : attempt(() => applyAccess(before, entry, line, placeIn(hash, entry)));
       states.set(hash, after);
       // The first entry can be from other keys of the owner
-      const isAgainstRules = results.get(entry.prev) === 'refused' || (before !== undefined && after === undefined && entry.seq > 1);
+      const isAgainstRules = results.get(entry.prev) === 'refused' || (before !== undefined && after === undefined && entry.seq > 1) || (before === undefined && isForged(entry));
       if (added.has(hash)) results.set(hash, after !== undefined ? 'checked' : isAgainstRules ? 'refused' : 'unchecked');
     }
+    const ends = new Set(others.keys());
+    for (const { prev } of others.values()) ends.delete(prev);
+    for (const hash of [...forksAt.values(), ...ends]) {
+      const known = states.get(hash);
+      if (known !== undefined) this.known.set(place(hash), known);
+    }
+    for (const oldest of [...this.known.keys()].slice(0, Math.max(0, this.known.size - MAX_KNOWN))) this.known.delete(oldest);
     return results;
   }
 
-  /** Only keys that a signed access list names. They are encrypted for one member each. */
+  /** Only keys that an access list names which the owner has signed. They are encrypted for one member each. */
   private storeKeys(projectId: string, given: readonly unknown[]): void {
     if (given.length === 0) return;
     const keys = given.map(parseWrappedKey);
-    const lists = [...this.db.e2e.chain(projectId), ...this.db.restores.aside(projectId).values()].filter(({ admin }) => admin?.access !== undefined);
-    if (!keys.every((key) => lists.some((entry) => isListedKey(entry, key)))) throw new E2eError('A project key is not in a signed access list');
+    const line = [this.e2e.requireOwner(), ...this.e2e.formerOwners()];
+    const open = new Set(keys);
+    for (const entries of [this.db.e2e.chain(projectId), this.db.restores.aside(projectId)]) {
+      for (const entry of entries) {
+        const listed = [...open].filter((key) => isListedKey(entry, key));
+        if (listed.length > 0 && line.some((owner) => isEntrySigned(entry, owner))) for (const key of listed) open.delete(key);
+      }
+    }
+    if (open.size > 0) throw new E2eError('A project key is not in a signed access list');
+    // Removed for good together with the project
+    if (this.e2e.goneIn(projectId)('')) return;
     for (const key of keys) this.db.restores.addKey(key);
   }
 
@@ -373,10 +486,9 @@ export class RestoreService {
     const { projectId } = start;
     let state = start;
     if (restores.stop(projectId) === state.head.hash) return state;
-    const waiting = [...restores.aside(projectId).values()];
     for (;;) {
       const before = state;
-      const next = waiting.filter((entry) => follows(before.head, entry)).flatMap((entry) => {
+      const next = restores.followers(projectId, before.head.hash).filter(({ operationId }) => e2e.entryOf(projectId, operationId) === undefined).flatMap((entry) => {
         try {
           return [{ entry, applied: this.e2e.apply(before, entry) }];
         } catch {
@@ -389,7 +501,7 @@ export class RestoreService {
       const { entry, applied } = only;
       const { card, close } = entry.admin ?? {};
       if (entry.seq === 1) {
-        e2e.createProject(projectId, card as NonNullable<typeof card>);
+        e2e.createProject(projectId, card as ProjectCard);
         restores.open(projectId);
       } else if (card !== undefined) e2e.setCard(projectId, card);
       // Its blocks are there already
@@ -398,9 +510,22 @@ export class RestoreService {
       state = applied;
       if (isRemoving(entry.admin ?? {})) this.e2e.removeForGood(state);
       // Already closed after this restore, on another copy
-      if (close?.set === restores.dataSet()) restores.close(projectId);
+      if (close?.set === restores.dataSet()) restores.setClosing(projectId, state.head.hash);
       this.e2e.endChecks(before, state, close !== undefined);
     }
+  }
+
+  /** A closing entry that came back ends the restore once everything is there that the owner has not given up. */
+  private finish(state: AccessState): void {
+    const { projectId, closing, members } = state;
+    const { restores, e2e } = this.db;
+    if (closing === null || !restores.isClosing(projectId)) return;
+    const { blocks, epochs } = this.e2e.missingParts(state);
+    if (blocks.length > 0 || epochs.length > 0) return;
+    restores.resumeProject(projectId);
+    restores.dropAside(projectId, restores.unchecked(projectId));
+    // Lists of members after it, which could not end any check access before
+    if ([...e2e.chain(projectId, closing.seq)].some(({ admin }) => admin?.access !== undefined)) restores.keepChecks(projectId, members.map(({ agentId }) => agentId));
   }
 
   /** The epochs of two histories can have the same number, so only the keys this one names count. */
