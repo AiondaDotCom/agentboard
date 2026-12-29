@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BoardRuleError, HISTORY, instructionField, isObjectId, titleField, type FileRef } from '../../src/e2e/board.js';
+import { RULES } from '../../src/e2e/access.js';
 import { entryHash, isEntrySigned, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import type { WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { keyId } from '../../src/e2e/keys.js';
@@ -11,7 +12,7 @@ import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS, DEFAULT_PRIORITY, PRIORITIES, WORK_TYPES, type ColumnDef } from '../../src/types.js';
 import { parseStored } from './chain.js';
 import { serverEntries } from './past.js';
-import { openKeys, readEntry, withoutRepeated, type Keys, type Read } from './reading.js';
+import { NEWER, openKeys, readEntry, withoutRepeated, type Keys, type Read } from './reading.js';
 import { route } from './route.js';
 import { OwnCopy } from './own-copy.js';
 import type { Project, Workspace } from './project.js';
@@ -115,11 +116,27 @@ export class Rescue {
     // Whoever named the blocks also named the ticket, unless the order itself is unreadable
     const removed = new Set(orders.flatMap(({ admin }) => admin?.remove?.blocks ?? []));
     const byHash = new Map(all.map((stored) => [entryHash(stored.entry), stored]));
+    const newer = this.newer(all, byHash);
+    const isHidden = ({ entry }: StoredEntry): boolean => newer.has(entryHash(entry));
+    // The owner has raised the rules. A former key can have done that only to be in the way of the others
+    if (counted.some(isHidden) || all.some((stored) => isHidden(stored) && isEntrySigned(stored.entry, this.workspace.identity.owner))) throw new BoardRuleError('forbidden', NEWER);
     const purged = new Set(orders.flatMap((entry) => readEntry(byHash.get(entryHash(entry)) as StoredEntry, keys)).filter(({ change }) => change.kind === 'ticket.purge').map(({ change }) => change.objectId));
     const without = (stored: StoredEntry): StoredEntry => ({ ...stored, blocks: stored.blocks.map((data, index) => (removed.has(stored.entry.blocks[index]?.id as string) ? null : data)) });
-    const changes = withoutRepeated(all.flatMap((stored) => readEntry(without(stored), keys)))
+    const changes = withoutRepeated(all.filter((stored) => !isHidden(stored)).flatMap((stored) => readEntry(without(stored), keys)))
       .filter(({ change: { objectId, parentId = objectId }, ticketId }) => isObjectId(objectId) && isObjectId(parentId) && !purged.has(ticketId ?? ''));
+    if (changes.length === 0 && newer.size > 0) throw new BoardRuleError('forbidden', NEWER);
     return { all, counted, others, keys, changes };
+  }
+
+  /** Entries, `all` with the lowest number first, that come after the owner has raised the rules beyond those known here. */
+  private newer(all: readonly StoredEntry[], byHash: ReadonlyMap<string, StoredEntry>): Set<string> {
+    const found = new Set<string>();
+    for (const { entry } of all) {
+      const isRaising = (entry.admin?.rules ?? 0) > RULES && this.owners().some((owner) => isEntrySigned(entry, owner));
+      // Without the one before, it can follow any of them
+      if (isRaising || found.has(entry.prev) || (found.size > 0 && entry.seq > 1 && !byHash.has(entry.prev))) found.add(entryHash(entry));
+    }
+    return found;
   }
 
   /**

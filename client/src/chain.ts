@@ -7,15 +7,18 @@ import { keyId } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { Identity } from './store.js';
 
-/** An entry as it comes from outside. Every block has to be the one that was signed. */
-export function parseStored(given: unknown): StoredEntry {
-  const { entry: value, blocks } = (given ?? {}) as { entry?: unknown; blocks?: unknown };
-  const entry = parseEntry(value);
+/** An entry as it comes from outside, without a look at its blocks. */
+export const entryIn = (given: unknown): Entry => parseEntry((given as { entry?: unknown } | null | undefined)?.entry);
+
+/** Every block has to be the one that was signed. */
+export function withBlocks(entry: Entry, given: unknown): StoredEntry {
+  const { blocks } = given as { blocks?: unknown };
   const isWhole = Array.isArray(blocks) && blocks.length === entry.blocks.length
     && blocks.every((data: unknown, index) => data === null || (data instanceof Uint8Array && data.length === SEALED_BLOCK_SIZE && blockHash(data) === entry.blocks[index]?.hash));
   if (!isWhole) throw new E2eError('Its blocks are not the ones that were signed');
   return { entry, blocks: blocks as (Buffer | null)[] };
 }
+export const parseStored = (given: unknown): StoredEntry => withBlocks(entryIn(given), given);
 
 /** Entries that were checked one by one, with the access state after each. Never changes: `with` returns a longer one. */
 export class Chain {

@@ -383,7 +383,7 @@
   function askHistory(project) {
     const card = (history, index) => {
       const orders = disputedIn(project, history);
-      const found = make('details', { open: history.changes.length <= 5 }, make('summary', { text: t('Only in this one: {count}. If you choose another, you lose this', { count: history.changes.length }) }), changeList(project, history.changes));
+      const found = make('details', { open: history.newer || history.changes.length <= 5 }, make('summary', { text: t('Only in this one: {count}. If you choose another, you lose this', { count: history.changes.length }) }), changeList(project, history.changes), ...(history.newer ? [say('This history uses newer rules, so its changes cannot be shown. Update agentboard-client')] : []));
       return submits(make('form', { className: 'restore-card' },
         make('strong', { text: t('History {letter}', { letter: letter(index) }) }), ...(history.current ? [` · ${t('on the server now')}`] : []),
         ...(history.recommended ? [make('small', { text: t(history.closing > 0 ? 'Suggested: it has your latest decision after an earlier restore.' : 'Suggested: it is the longest one.') })] : []),
@@ -624,8 +624,11 @@
     if (project.withheld) return showWithheld(project);
     // Without a project key, the keys of the owner cannot be changed there. Then it is finished here
     if (project.disputed && !project.open && project.histories.length === 1 && project.missingEpochs.length === 0) return showDeletions(project);
-    if (project.problem !== null && !project.formerOwner) {
-      return make('div', { className: 'restore-card' }, ...headingOf(project), make('p', { className: 'restore-state open', text: t(project.problem) }), make('div', { className: 'door-row' }, button('Go on searching', () => { go(2); })),
+    const isNewer = currentOf(project)?.newer === true;
+    if (project.problem !== null && (!project.formerOwner || isNewer)) {
+      // Another history can still be one this version understands
+      const others = project.histories.some(({ newer }) => !newer) && project.histories.length > 1 ? [make('h3', { text: t('There are different histories') }), ...askHistory(project, draftOf(project))] : [];
+      return make('div', { className: 'restore-card' }, ...headingOf(project), make('p', { className: 'restore-state open', text: t(project.problem) }), ...others, make('div', { className: 'door-row' }, button('Go on searching', () => { go(2); })),
         ...(project.stuck === null ? [] : [showRescue(project), make('details', {}, make('summary', { text: t('Nobody is left who could have a copy') }), showStuck(project))]));
     }
     const draft = draftOf(project);

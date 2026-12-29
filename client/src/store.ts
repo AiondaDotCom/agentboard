@@ -115,9 +115,9 @@ function readLock(lock: string): string | undefined {
 
 const unreadableLock = (lock: string): Error => new Error(`Cannot read ${lock}, so it is not certain whether another program is writing. Nothing was changed. If no other agentboard-client is running, remove it`);
 
-/** Another program holds the lock and is certainly still running, so nothing may be taken from it. */
+/** Another program holds the lock and may still be running, so nothing may be taken from it. */
 export class BusyError extends Error {
-  constructor(lock: string, content: string) { super(`Another agentboard-client on this computer (process ${content.split(' ')[0] as string}) is busy and still holds ${lock}. Nothing was saved here. Try again, and end that program if it does not go on`); }
+  constructor(lock: string, content: string) { super(`Another agentboard-client on this computer (process ${content.split(' ')[0] as string}) is busy and still holds ${lock}. Nothing was saved here. Try again, and end that program if it does not go on. If process ${content.split(' ')[0] as string} is something else, remove that file`); }
 }
 
 /** When a program began, in a way that never changes: numbers of programs are used again. Undefined if nobody can say. */
@@ -139,7 +139,10 @@ let ownStart: string | undefined;
 /** Containers can share the directory, and the numbers of their programs mean nothing here. */
 export const lockContent = (): string => `${String(process.pid)} ${os.hostname()} @${ownStart ??= startOf(process.pid) ?? ''} ${randomUUID()}`;
 
-/** `isThorough`: also whether it is still the same program. Too slow for every attempt. */
+/**
+ * `isThorough`: also whether it is still the same program. Too slow for every attempt. Only a proof ends it:
+ * if nobody can say when a running program began, it counts as the same one.
+ */
 function stateOf(content: string, isThorough: boolean): 'ended' | 'running' | 'unknown' {
   const [pid, host, start = ''] = content.split(' ');
   if (host !== os.hostname()) return 'unknown';
@@ -148,15 +151,15 @@ function stateOf(content: string, isThorough: boolean): 'ended' | 'running' | 'u
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'ended';
   }
+  if (!isThorough) return 'unknown';
   // Older versions do not say when they began
-  if (!isThorough || !/^@./.test(start)) return 'unknown';
-  const now = startOf(Number(pid));
-  return now === undefined ? 'unknown' : start === `@${now}` ? 'running' : 'ended';
+  const now = /^@./.test(start) ? startOf(Number(pid)) : undefined;
+  return now === undefined || start === `@${now}` ? 'running' : 'ended';
 }
 
 export const hasEnded = (content: string): boolean => stateOf(content, true) === 'ended';
 
-/** After each failed attempt. Whoever cannot be checked had long enough after `limit` attempts, but nobody who is running loses the lock. */
+/** After each failed attempt. A program of another computer had long enough after `limit` attempts, but nobody who is running loses the lock. */
 function passOver(lock: string, content: string | undefined, attempts: number, limit: number): void {
   if (content === undefined) {
     if (attempts > 2 * limit) throw unreadableLock(lock);

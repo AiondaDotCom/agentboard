@@ -9,7 +9,7 @@ import { Chain, parseStored } from './chain.js';
 import { TamperError } from './project.js';
 import { blocksOfTickets, isPurgedIn, openAny, openKeys, readHistory, type ChangeView } from './reading.js';
 import { route } from './route.js';
-import { projectPath, type Identity, type Store } from './store.js';
+import { OtherCopyError, projectPath, type Identity, type Store } from './store.js';
 
 /** What is known about a project besides its checked entries. */
 interface Known {
@@ -221,6 +221,8 @@ export class Past {
   // ---- A state that was only named ----
 
   get isNamed(): boolean { return (this.known.named ?? []).length > 0; }
+  /** Every entry a history has to have. Taken before a request, see `checkNamed`. */
+  expected(): ReadonlySet<string> { const { named = [], awaited } = this.known; return new Set([...named, ...awaited === undefined ? [] : [awaited]].map(({ hash }) => hash)); }
 
   /** Said before the entry is here, whatever happens then. Without waiting for the disk: only if the whole computer stops, it can be forgotten. */
   named(head: ChainHead): void {
@@ -231,8 +233,12 @@ export class Past {
   /** The person has read number and hash from the display of the owner. */
   confirm(head: ChainHead): void { this.note(() => ({ confirmed: head })); }
 
-  /** Throws if a history does not have what the server has named before. Returns what was looked for, see `settleNamed`. */
-  checkNamed({ states, entries }: Pick<Chain, 'states' | 'entries'>): Known {
+  /**
+   * Throws if a history does not have what the server has named before. Returns what was looked for, see `settleNamed`.
+   * `before` is what was expected when it was asked for: another program can have heard of more since, and an
+   * answer that was on its way already cannot have that. Then it has to be asked for again.
+   */
+  checkNamed({ states, entries }: Pick<Chain, 'states' | 'entries'>, before: ReadonlySet<string> = this.expected()): Known {
     const { known } = this;
     const { named = [], awaited, confirmed } = known;
     const closings = entries.filter(({ admin }) => admin?.close !== undefined);
@@ -243,8 +249,10 @@ export class Past {
       const close = admin?.close;
       return close !== undefined && close.number > number && (first !== entryHash(entries[0] as Entry) || close.dropped.some((other) => other.hash === hash && other.number === number));
     });
-    const missing = named.find((head) => !isHere(head)) ?? (awaited === undefined || isHere(awaited) || isReplaced(awaited) ? undefined : awaited);
+    const absent: ChainHead[] = [...named.filter((head) => !isHere(head)), ...awaited === undefined || isHere(awaited) || isReplaced(awaited) ? [] : [awaited]];
+    const missing = absent.find(({ hash }) => before.has(hash)) ?? absent[0];
     if (missing !== undefined && !(last !== undefined && confirmed?.seq === last.seq - 1 && confirmed.hash === last.prev)) {
+      if (!before.has(missing.hash)) throw new OtherCopyError(this.id);
       throw new TamperError(`it named entry ${String(missing.seq)} of project ${this.id} before and does not have it any more. If the owner has restored a backup, a person runs "agentboard-client confirm-restore ${this.id}" in a terminal and compares the accepted entry with the owner`);
     }
     return known;

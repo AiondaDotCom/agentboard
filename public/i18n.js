@@ -880,6 +880,8 @@
     "The state you have opened no longer exists, probably because a backup was restored. Close this and read the ticket again.": "Den Stand, den du geöffnet hast, gibt es nicht mehr, wahrscheinlich weil ein Backup eingespielt wurde. Schließe das hier und lies das Ticket neu.",
     "Changed since you opened the ticket:": "Geändert, seit du das Ticket geöffnet hast:",
     "This project uses newer rules. Update agentboard-client": "Dieses Projekt nutzt neuere Regeln. Aktualisiere agentboard-client",
+    "This history uses newer rules, so its changes cannot be shown. Update agentboard-client": "Dieser Verlauf nutzt neuere Regeln, deshalb lassen sich seine Änderungen nicht anzeigen. Aktualisiere agentboard-client",
+    "Something that could still be read would be missing in the new board. Nothing was signed. Look at the project again": "Etwas, das noch lesbar war, würde im neuen Board fehlen. Es wurde nichts unterschrieben. Sieh dir das Projekt noch einmal an",
     "Moved to the trash": "In den Papierkorb verschoben",
     "Restored": "Wiederhergestellt",
     "Not deleted.": "Nicht gelöscht.",
