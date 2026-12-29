@@ -185,8 +185,9 @@ function checkRemoval({ blocks, rejected }: NonNullable<Admin['remove']>, { seq,
   if (admin.close !== undefined || admin.owner === true) return;
   for (const id of blocks) {
     const place = placeOf(id);
-    rule(place !== undefined && !state.removed.has(id), 'invalid', 'A block to remove does not belong to this project');
-    rule(place.index > 0 || rejected.includes(place.seq) || state.rejected.has(place.seq), 'invalid', 'The head of an entry that counts cannot be removed');
+    rule(!state.removed.has(id), 'invalid', 'A block was already removed');
+    // Only the server can tell whether one that is not in this chain belongs to another history
+    rule(place === undefined || place.index > 0 || rejected.includes(place.seq) || state.rejected.has(place.seq), 'invalid', 'The head of an entry that counts cannot be removed');
   }
 }
 
@@ -204,7 +205,7 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
   if (keys === undefined) throw new E2eError('Entry was written by an unknown member');
   if (!isEntrySigned(entry, keys)) throw new E2eError('Signature of the entry is invalid');
   const head = { seq, hash: entryHash(entry) };
-  if (entry.blocks.some(({ id }) => placeOf(id) !== undefined)) throw new E2eError('A block was already used');
+  if (entry.blocks.some(({ id }) => placeOf(id) !== undefined || state.removed.has(id))) throw new E2eError('A block was already used');
 
   const { access, remove, project, takeover: step, close, card, lostEpochs = [], rules } = admin;
   const isHiding = project?.step === 'delete';

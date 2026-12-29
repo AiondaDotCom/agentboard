@@ -181,14 +181,17 @@ describe('deleting', () => {
     const remove = (blocks: string[], rejected: number[] = []): { admin: Admin; blocks: BlockRef[] } => ({ admin: { remove: { blocks, rejected } }, blocks: refs() });
     expect(() => chain.add({ ...remove([second[1] as string]), by: alice })).toThrow('Only the owner');
     expect(() => chain.add({ ...remove([second[1] as string]), blocks: [] })).toThrow('what it removes');
-    expect(() => chain.add(remove([id()]))).toThrow('does not belong');
     expect(() => chain.add(remove([second[0] as string]))).toThrow('head of an entry that counts');
     expect(() => chain.add(remove([second[1] as string], [4]))).toThrow('since the last decision');
     chain.add(remove([second[1] as string, ...third], [3]));
     expect(chain.state.border).toBe(3);
     expect([...chain.state.rejected]).toEqual([3]);
     expect(chain.state.removed.size).toBe(3);
-    expect(() => chain.add(remove([second[1] as string]))).toThrow('does not belong');
+    expect(() => chain.add(remove([second[1] as string]))).toThrow('already removed');
+    // One of another history. Its id cannot come back in this one either
+    const elsewhere = refs();
+    chain.add(remove([elsewhere[1]?.id as string]));
+    expect(() => chain.add({ by: alice, blocks: elsewhere })).toThrow('already used');
     // Judged once, never again
     expect(() => chain.add(remove([second[2] as string], [3]))).toThrow('since the last decision');
     chain.add({ by: alice, blocks: refs(4) });
