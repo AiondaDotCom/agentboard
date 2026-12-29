@@ -126,6 +126,26 @@ test('the admin key dialog explains why a key from the environment cannot be cha
   await expect(page.locator('#admin-key-new')).toHaveText('');
 });
 
+test('the arrow of a dropdown keeps its distance to the edge, also under the mouse', async ({ page }, info) => {
+  const check = async (selector: string): Promise<void> => {
+    const field = page.locator(selector);
+    for (const act of [(): Promise<void> => page.mouse.move(0, 0), (): Promise<void> => field.hover(), (): Promise<void> => field.focus()]) {
+      await act();
+      await expect(field).toHaveCSS('background-image', /svg/);
+      await expect(field).toHaveCSS('background-position', /calc\(100% - 14px\) 50%|right 14px/);
+      await expect(field).toHaveCSS('padding-right', '36px');
+    }
+  };
+  await page.goto('/login.html');
+  await check('#login-language');
+  await login(page);
+  await page.locator('#settings-toggle').click();
+  await check('#ui-language');
+  await check('#ui-theme');
+  await page.locator('#ui-language').hover();
+  await page.locator('#settings-dialog').screenshot({ path: info.outputPath('settings.png') });
+});
+
 test('the login page says which key it wants and what to do without it', async ({ page }, info) => {
   await page.goto('/login.html');
   for (const [language, words] of [['en', 'not the password that protects'], ['de', 'nicht das Passwort']] as const) {
