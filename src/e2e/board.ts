@@ -125,8 +125,8 @@ export function ticketIdOf({ kind, objectId, parentId }: Pick<Change, 'kind' | '
 /** The change of an opened head. Anything unknown in it is refused: another client could understand it differently. */
 export function parseChange({ head, content, file }: OpenedChange, seq: number, epoch: number): Change {
   const { kind, objectId, parentId, refers, ...rest } = head;
-  const { seq: number, hash } = (refers ?? {}) as Record<string, unknown>;
-  const isReference = refers === undefined || (Number.isSafeInteger(number) && typeof hash === 'string');
+  const { seq: number, hash, ...more } = (refers ?? {}) as Record<string, unknown>;
+  const isReference = refers === undefined || (Number.isSafeInteger(number) && typeof hash === 'string' && Object.keys(more).length === 0);
   rule(typeof kind === 'string' && typeof objectId === 'string' && (parentId === undefined || typeof parentId === 'string') && isReference && Object.keys(rest).length === 0, 'invalid', 'Malformed change');
   return {
     kind, objectId, ...(parentId === undefined ? {} : { parentId }), ...(refers === undefined ? {} : { refers: { seq: number as number, hash: hash as string } }),
@@ -172,6 +172,22 @@ function checkValue(draft: Draft, ticketId: string, field: ValueField, value: un
       rule(isStrings(value) && value.length <= 100 && new Set(value).size === value.length, 'invalid', 'Dependencies must be a list of different tickets');
       for (const id of value) rule(id !== ticketId && draft.tickets.get(id)?.deleted === null, 'invalid', 'A dependency must be another ticket of this project');
   }
+}
+
+/** A ticket as the owner has written it down. The same rules as for a change, except for what a taken over ticket or an agent that is not back yet may do. */
+export function checkTicket(draft: Draft, ticket: BoardTicket): void {
+  const { id, assignee, texts } = ticket;
+  checkValue(draft, id, 'priority', ticket.priority);
+  checkValue(draft, id, 'workType', ticket.workType);
+  checkValue(draft, id, 'group', ticket.group);
+  rule(texts['title'] !== undefined && texts['title'] !== '' && Object.keys(texts).every((field) => [...TICKET_TEXTS, ORIGIN, HISTORY].includes(field)), 'invalid', 'A ticket needs a title');
+  rule(isStrings(ticket.dependsOn) && new Set(ticket.dependsOn).size === ticket.dependsOn.length && ticket.dependsOn.length <= 100 && ticket.dependsOn.every((each) => draft.tickets.has(each)) && !dependsOnItself(draft, id), 'invalid', 'Dependencies must be other tickets and not form a circle');
+  rule(ticket.deleted !== null || (draft.columns.includes(ticket.column) && (assignee === null || draft.away.has(assignee) || isMember(draft, assignee))), 'invalid', 'A ticket is in an unknown column or assigned to nobody of the project');
+}
+
+/** Of the ticket and everything in it. */
+export function idsOf({ id, comments, drafts, diagrams }: BoardTicket): string[] {
+  return [id, ...comments.map((comment) => comment.id), ...drafts.flatMap((draft) => [draft.id, ...draft.versions.flatMap(({ screenshots }) => screenshots.map((shot) => shot.id))]), ...diagrams.map((diagram) => diagram.id)];
 }
 
 /** Fields that may be there, and only with text in them. */

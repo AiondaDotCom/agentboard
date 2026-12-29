@@ -14,9 +14,11 @@ import { exampleVault } from './example-vault.js';
 import { callServer, SealedForge } from './sealed-forge.js';
 import { change, World } from './world.js';
 
-const [first, second, third, hermes, laptop, thief] = Array.from({ length: 6 }, () => generateKeyPair()) as [KeyPair, KeyPair, KeyPair, KeyPair, KeyPair, KeyPair];
+const [first, second, third, hermes, laptop, thief, renewed] = Array.from({ length: 7 }, () => generateKeyPair()) as [KeyPair, KeyPair, KeyPair, KeyPair, KeyPair, KeyPair, KeyPair];
 const HERMES: Member = { agentId: 'agent-hermes', name: 'Hermes', keys: hermes.publicKeys };
 const LAPTOP: Member = { agentId: 'laptop-0001', name: 'Laptop', keys: laptop.publicKeys, computer: true };
+/** The same computer, as it joins after new owner keys. */
+const RENEWED: Member = { ...LAPTOP, keys: renewed.publicKeys };
 
 describe('the line of owner keys', () => {
   const former = [second.publicKeys, first.publicKeys];
@@ -112,7 +114,8 @@ describe('the change in a project', () => {
 
   it('ends the assignments of whoever is left out', () => {
     world.line = line(second, first);
-    changeTo(second, [LAPTOP]);
+    refused(() => changeTo(second, [LAPTOP]), /need new keys as well/);
+    changeTo(second, [RENEWED]);
     expect(world.ticket('ticket-0001').assignee).toBeNull();
   });
 
@@ -259,13 +262,13 @@ describe('the server', () => {
     expect((await send('post', '/projects', trap)).body.code).toBe('owner_changed');
     forge.confirm(second);
     const agent = service.createAgent('Hermes');
-    const change = forge.ownerChange([LAPTOP]);
+    const change = forge.ownerChange([RENEWED]);
     expect((await send('post', entries(), change, { 'X-Api-Key': agent.apiKey })).status).toBe(404);
     expect((await send('post', entries(), change)).status).toBe(200);
     forge.accept(change);
     expect((await send('get', `${entries()}?after=0`)).body.keys).toHaveLength(2);
     // A person writes with the key of a computer, too
-    const written = forge.sign(laptop);
+    const written = forge.sign(renewed);
     expect((await send('post', entries(), written)).status).toBe(200);
     forge.accept(written);
     expect((await send('post', entries(), forge.sign(first))).body.error).toMatch(/member/i);

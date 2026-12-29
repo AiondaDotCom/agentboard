@@ -1,4 +1,4 @@
-import { BLOCK_CAPACITY, openBlock, paddedCount, sealBlock, type Block, type BlockContext } from './block.js';
+import { BLOCK_CAPACITY, MAX_BLOCKS, openBlock, paddedCount, sealBlock, type Block, type BlockContext } from './block.js';
 import { E2eError } from './encoding.js';
 
 /**
@@ -83,13 +83,14 @@ export function pack(changes: readonly PackedChange[], context: BlockContext, pr
   const head = split(headWith(size));
   const used = [...head, ...parts];
   const total = Math.max(paddedCount(used.length), paddedCount(count));
+  if (total > MAX_BLOCKS) throw new E2eError('This is too much for one entry');
   const filler = Array.from({ length: total - used.length }, () => new Uint8Array());
   return [...used, ...filler].map((bytes) => sealBlock(bytes, context, projectKey));
 }
 
 function parsePlace(value: unknown): Place {
-  const { blocks, length } = isRecord(value) ? value : {};
-  const isPlace = Array.isArray(blocks) && blocks.length > 0 && blocks.every((index) => Number.isSafeInteger(index)) && Number.isSafeInteger(length) && (length as number) >= 0;
+  const { blocks, length, ...more } = isRecord(value) ? value : {};
+  const isPlace = Object.keys(more).length === 0 && Array.isArray(blocks) && blocks.length > 0 && blocks.every((index) => Number.isSafeInteger(index)) && Number.isSafeInteger(length) && (length as number) >= 0;
   if (!isPlace || Math.max(1, Math.ceil((length as number) / BLOCK_CAPACITY)) !== blocks.length) throw new E2eError('Malformed place of content');
   return { blocks: blocks as number[], length: length as number };
 }
@@ -112,8 +113,8 @@ export function unpack(ids: readonly string[], blocks: readonly (Buffer | null)[
   if (size === 0 || size > ids.length) throw new E2eError('Malformed head');
   const parts = [first.subarray(COUNT_BYTES), ...Array.from({ length: size - 1 }, (_, index) => open(index + 1))];
   if (parts.includes(null)) throw new MissingHeadError();
-  const { changes } = fromBytes(Buffer.concat(parts as Buffer[]));
-  if (!Array.isArray(changes) || !changes.every(isRecord)) throw new E2eError('Malformed head');
+  const { changes, ...more } = fromBytes(Buffer.concat(parts as Buffer[]));
+  if (Object.keys(more).length > 0 || !Array.isArray(changes) || !changes.every(isRecord)) throw new E2eError('Malformed head');
 
   const used = new Set<number>();
   const take = (value: unknown): Place & { readonly ids: readonly string[] } => {
@@ -127,7 +128,7 @@ export function unpack(ids: readonly string[], blocks: readonly (Buffer | null)[
     });
     return { ...place, ids: named };
   };
-  return changes.map(({ content, file, ...head }): OpenedChange => {
+  const opened = changes.map(({ content, file, ...head }): OpenedChange => {
     const [text, large] = [content, file].map((place) => (place === undefined ? undefined : take(place)));
     const bytes = text === undefined ? null : join(text.blocks.map(open), text.length);
     return {
@@ -136,6 +137,9 @@ export function unpack(ids: readonly string[], blocks: readonly (Buffer | null)[
       ...(large === undefined ? {} : { file: { blocks: large.ids, length: large.length } }),
     };
   });
+  // Nobody would remove what is in there, because it belongs to no ticket
+  if (ids.some((_, index) => index >= size && !used.has(index) && (open(index)?.length ?? 0) > 0)) throw new E2eError('A block has content that belongs to nothing');
+  return opened;
 }
 
 function join(pieces: readonly (Buffer | null)[], length: number): Buffer | null {
