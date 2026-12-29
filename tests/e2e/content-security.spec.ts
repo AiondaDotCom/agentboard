@@ -1,6 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from './test.js';
-import Database from 'better-sqlite3';
-import path from 'node:path';
+import { ADMIN_KEY } from './admin-key.js';
 
 const PAYLOADS = [
   '<img src="x" onerror="window.pwned=1">',
@@ -18,14 +17,7 @@ const FORMATTING = [
   '```\n+--+\n|  |\n+--+\n```', '[safe link](https://example.com/)',
 ].join('\n\n');
 
-function adminKey(): string {
-  const db = new Database(path.resolve(process.env['DB_PATH'] ?? 'agentboard-e2e.db'), { readonly: true });
-  const { value } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
-  return value;
-}
-
-interface Board { project: { id: string }; ticket: { id: string }; agent: { apiKey: string } }
+interface Board { project: { id: string }; ticket: { id: string }; agent: { id: string; apiKey: string } }
 
 async function createBoard(request: APIRequestContext, key: string, text: string): Promise<Board> {
   const uid = `${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
@@ -43,7 +35,9 @@ async function login(page: Page, key: string): Promise<void> {
   await page.goto('/login.html');
   await page.locator('#password').fill(key);
   await page.locator('.btn-login').click();
-  await expect(page.locator('#project-overview')).toBeVisible();
+  await expect(page.locator('#loading-screen')).toBeHidden();
+  // A single project opens directly, several show the overview
+  await expect(page.locator('#board, #project-overview').filter({ visible: true })).toHaveCount(1);
 }
 
 /** Collects everything the Content-Security-Policy refuses to run or load. */
@@ -58,7 +52,7 @@ function collectViolations(page: Page): string[] {
 const pwned = (page: Page): Promise<unknown> => page.evaluate(() => (window as unknown as { pwned?: number }).pwned);
 
 test('scripts and fake UI in tickets and comments stay inert', async ({ page, request }) => {
-  const key = adminKey();
+  const key = ADMIN_KEY;
   const { project, ticket } = await createBoard(request, key, PAYLOADS);
   await login(page, key);
   await page.goto(`/projects/${project.id}/tickets/${ticket.id}`);
@@ -75,7 +69,7 @@ test('scripts and fake UI in tickets and comments stay inert', async ({ page, re
 });
 
 test('ordinary Markdown keeps its formatting', async ({ page, request }) => {
-  const key = adminKey();
+  const key = ADMIN_KEY;
   const { project, ticket } = await createBoard(request, key, FORMATTING);
   await login(page, key);
   await page.goto(`/projects/${project.id}/tickets/${ticket.id}`);
@@ -91,7 +85,7 @@ test('ordinary Markdown keeps its formatting', async ({ page, request }) => {
 
 test('the policy alone blocks inline scripts, should HTML ever slip through', async ({ page }) => {
   const violations = collectViolations(page);
-  await login(page, adminKey());
+  await login(page, ADMIN_KEY);
   await page.evaluate(() => {
     document.body.insertAdjacentHTML('beforeend', '<img src="x" onerror="window.pwned=1"><button id="probe" onclick="window.pwned=1">x</button>');
     document.getElementById('probe')?.click();
@@ -106,7 +100,7 @@ test('every button still works and nothing of the UI violates the policy', async
   const external: string[] = [];
   page.on('request', (r) => { if (r.resourceType() === 'script' && !r.url().startsWith('http://localhost')) external.push(r.url()); });
   const clipboard = (): Promise<string> => page.evaluate(() => navigator.clipboard.readText());
-  const key = adminKey();
+  const key = ADMIN_KEY;
   const { project, ticket, agent } = await createBoard(request, key, FORMATTING);
   await login(page, key);
 
@@ -116,10 +110,13 @@ test('every button still works and nothing of the UI violates the policy', async
   await expect.poll(clipboard).toBe(project.id);
   await expect(page.locator('#project-overview')).toBeVisible();
 
-  // Agent keys: copy, close with X and by clicking the backdrop
+  // Agent keys: replace and copy, close with X and by clicking the backdrop
   await page.locator('#agent-count').click();
-  await page.locator('.agent-row', { hasText: agent.apiKey }).locator('.btn-copy').click();
-  await expect.poll(clipboard).toBe(agent.apiKey);
+  page.once('dialog', (dialog) => { void dialog.accept(); });
+  await page.locator('.agent-row', { hasText: agent.id }).locator('[data-action="replace-key"]').click();
+  await expect(page.locator('#new-agent-key-value')).toHaveText(/^ab-/);
+  await page.locator('#new-agent-key .btn-copy').click();
+  await expect.poll(clipboard).toBe(await page.locator('#new-agent-key-value').textContent());
   await page.locator('#agents-modal .modal-title').click();
   await expect(page.locator('#agents-modal')).toBeVisible();
   await page.locator('#agents-modal .modal-close').click();

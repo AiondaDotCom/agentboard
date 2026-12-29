@@ -6,8 +6,7 @@ import {
   loadServerConfig,
   isWildcardHost,
   localBaseUrl,
-  describeBinding,
-} from "../../src/config.js";
+  describeBinding, databasePath, isEncryptedOnly, trustedProxies } from "../../src/config.js";
 
 describe("parsePort", () => {
   it("defaults to 3000 when unset or blank", () => {
@@ -119,5 +118,30 @@ describe("isWildcardHost / localBaseUrl / describeBinding", () => {
     expect(describeBinding("::")).toBe("all interfaces");
     expect(describeBinding("0.0.0.0")).toBe("all IPv4 interfaces");
     expect(describeBinding("127.0.0.1")).toBe("127.0.0.1");
+  });
+});
+
+describe('databasePath', () => {
+  it('uses DB_PATH, or the default for an empty or missing value', () => {
+    expect(databasePath({ DB_PATH: '/data/x.db' })).toBe('/data/x.db');
+    expect(databasePath({ DB_PATH: '' })).toBe('agentboard.db');
+    expect(databasePath({})).toBe('agentboard.db');
+  });
+});
+
+describe('isEncryptedOnly', () => {
+  it('is off by default and refuses to guess', () => {
+    for (const on of ['true', ' TRUE ', '1']) expect(isEncryptedOnly({ ENCRYPTED_ONLY: on })).toBe(true);
+    for (const off of ['', 'false', '0']) expect(isEncryptedOnly({ ENCRYPTED_ONLY: off })).toBe(false);
+    expect(isEncryptedOnly({})).toBe(false);
+    expect(() => isEncryptedOnly({ ENCRYPTED_ONLY: 'yes' })).toThrow('Invalid ENCRYPTED_ONLY');
+  });
+});
+
+describe('trustedProxies', () => {
+  it('takes addresses and networks and refuses everything else', () => {
+    expect(trustedProxies({})).toEqual([]);
+    expect(trustedProxies({ TRUSTED_PROXIES: '10.0.0.0/8, 192.168.1.5,,fd00::/8,::1' })).toEqual(['10.0.0.0/8', '192.168.1.5', 'fd00::/8', '::1']);
+    for (const wrong of ['true', '*', '10.0.0.0/33', '10.0.0.0/0', '10.0.0.0/x', '10.0.0.0/8/8', '::1/129']) expect(() => trustedProxies({ TRUSTED_PROXIES: wrong })).toThrow('Invalid TRUSTED_PROXIES');
   });
 });

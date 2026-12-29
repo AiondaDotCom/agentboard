@@ -1,16 +1,15 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { BoardService } from '../../services/board.service.js';
-import { createAdminAuthMiddleware } from '../middleware/auth.js';
-import type { AuthenticatedRequest } from '../middleware/auth.js';
+import { createPersonAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
 import { agentIdOf, handleServiceError, routeParam } from './helpers.js';
 
 export function createAgentRoutes(service: BoardService): Router {
   const router: Router = Router();
-  const adminAuth = createAdminAuthMiddleware(service);
+  const person = createPersonAuthMiddleware(service);
 
-  // POST /api/agents - Register a new agent (admin auth required)
-  router.post('/', adminAuth, (req: Request, res: Response): void => {
+  // POST /api/agents - Register a new agent (person or admin key). The key is only in this answer
+  router.post('/', person, (req: Request, res: Response): void => {
     try {
       const { name } = req.body as { name?: unknown };
       const agent = service.createAgent(name as string, agentIdOf(req as AuthenticatedRequest));
@@ -20,25 +19,37 @@ export function createAgentRoutes(service: BoardService): Router {
     }
   });
 
-  // GET /api/agents - List all agents (public, no apiKey exposed)
+  // GET /api/agents - List all agents, removed ones included (never with keys)
   router.get('/', (_req: Request, res: Response): void => {
     res.json(service.getAllAgents());
   });
 
-  // DELETE /api/agents/:id - Delete an agent (admin auth required)
-  router.delete('/:id', adminAuth, (req: Request, res: Response): void => {
+  // DELETE /api/agents/:id - Remove an agent; its name and work stay
+  router.delete('/:id', person, (req: Request, res: Response): void => {
     try {
-      service.deleteAgent(routeParam(req, 'id'), agentIdOf(req as AuthenticatedRequest));
+      service.deactivateAgent(routeParam(req, 'id'), agentIdOf(req as AuthenticatedRequest));
       res.status(204).end();
     } catch (err) {
       handleServiceError(res, err);
     }
   });
 
-  // POST /api/agents/admin-key/rotate - Generate a new admin key
-  router.post('/admin-key/rotate', adminAuth, (_req: Request, res: Response): void => {
-    const adminKey = service.rotateAdminKey();
-    res.json({ adminKey });
+  // POST /api/agents/:id/key - Replace a lost or leaked key
+  router.post('/:id/key', person, (req: Request, res: Response): void => {
+    try {
+      res.json(service.replaceAgentKey(routeParam(req, 'id')));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  });
+
+  // POST /api/agents/:id/reactivate - Let a removed agent back in with a new key
+  router.post('/:id/reactivate', person, (req: Request, res: Response): void => {
+    try {
+      res.json(service.reactivateAgent(routeParam(req, 'id')));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
   });
 
   return router;

@@ -2,13 +2,12 @@
 // ---------------------------------------------------------------------------
 // Agentboard Demo – plays back demo.json as if real agents are working
 // Usage: npx tsx demo.ts [base_url]
-// Admin key is read directly from SQLite – no need to pass it.
+// Needs ADMIN_API_KEY. demo.sh creates one for its own demo server.
 // ---------------------------------------------------------------------------
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -23,24 +22,13 @@ const c = {
   nc: '\x1b[0m',
 };
 
-// ---- Read admin key from SQLite ----
-const DB_PATH = path.join(currentDir, 'agentboard.db');
-if (!fs.existsSync(DB_PATH)) {
-  console.error(`${c.yellow}Database not found at ${DB_PATH}. Start the server first.${c.nc}`);
-  process.exit(1);
-}
-const sqliteDb = new Database(DB_PATH, { readonly: true });
-const row = sqliteDb.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string } | undefined;
-sqliteDb.close();
-
-if (!row) {
-  console.error(`${c.yellow}No admin key found in database. Start the server first.${c.nc}`);
-  process.exit(1);
-}
-
 // ---- Config ----
 const BASE_URL = process.argv[2] ?? 'http://localhost:3000';
-const ADMIN_KEY = row.value;
+const ADMIN_KEY = process.env['ADMIN_API_KEY'] ?? '';
+if (ADMIN_KEY === '') {
+  console.error(`${c.yellow}Set ADMIN_API_KEY to the admin key of the server, or use ./demo.sh.${c.nc}`);
+  process.exit(1);
+}
 const DEMO_FILE = path.join(currentDir, 'demo.json');
 
 interface DemoAgent {
@@ -107,23 +95,15 @@ console.log(`${c.bold}${demo.title}${c.nc}`);
 console.log(`${c.dim}${demo.description}${c.nc}`);
 console.log('');
 
-console.log(`${c.dim}  Admin key loaded from database${c.nc}`);
 console.log('');
 
-// ---- Cleanup: delete all existing projects and agents ----
-console.log(`${c.dim}  Cleaning up old data...${c.nc}`);
-
-const oldProjects = (await api('GET', '/api/projects')) as { id: string; name: string }[];
-for (const p of oldProjects) {
+// ---- Cleanup: remove the project of an earlier demo, nothing else ----
+const oldProjects = (await adminApi('GET', '/api/projects')) as { id: string; name: string }[];
+for (const p of oldProjects.filter((project) => project.name === demo.project.name)) {
   await adminApi('DELETE', `/api/projects/${p.id}`);
-  console.log(`  ${c.dim}  Deleted project: ${p.name}${c.nc}`);
+  console.log(`  ${c.dim}  Moved to trash: ${p.name}${c.nc}`);
 }
-
-const oldAgents = (await api('GET', '/api/agents')) as { id: string; name: string }[];
-for (const a of oldAgents) {
-  await adminApi('DELETE', `/api/agents/${a.id}`);
-  console.log(`  ${c.dim}  Deleted agent: ${a.name}${c.nc}`);
-}
+const oldAgents = (await adminApi('GET', '/api/agents')) as { id: string; name: string; deactivatedAt: string | null }[];
 
 console.log('');
 
@@ -131,7 +111,10 @@ console.log('');
 const agentKeys = new Map<string, string>();
 
 for (const agent of demo.agents) {
-  const result = (await adminApi('POST', '/api/agents', { name: agent.name })) as { apiKey: string; id: string };
+  // Agents of an earlier demo get a new key
+  const known = oldAgents.find((a) => a.name === agent.name);
+  const url = known === undefined ? '/api/agents' : `/api/agents/${known.id}/${known.deactivatedAt === null ? 'key' : 'reactivate'}`;
+  const result = (await adminApi('POST', url, { name: agent.name })) as { apiKey: string; id: string };
   agentKeys.set(agent.name, result.apiKey);
   console.log(`  ${c.cyan}+${c.nc} Agent ${c.bold}${agent.name}${c.nc} ${c.dim}(${agent.role})${c.nc} registered`);
 }

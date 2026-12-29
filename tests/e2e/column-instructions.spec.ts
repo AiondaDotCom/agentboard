@@ -1,6 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from './test.js';
-import Database from 'better-sqlite3';
-import path from 'node:path';
+import { ADMIN_KEY } from './admin-key.js';
 
 const HTML = '<img src="x" onerror="window.pwned=1"><b>bold</b>\n</textarea><script>window.pwned=1</script>';
 const COLUMNS = [
@@ -11,15 +10,8 @@ const COLUMNS = [
 
 interface Project { id: string; columns: { id: string; title: string; instruction?: string }[] }
 
-function adminKey(): string {
-  const db = new Database(path.resolve(process.env['DB_PATH'] ?? 'agentboard-e2e.db'), { readonly: true });
-  const { value } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
-  return value;
-}
-
 async function openBoard(page: Page, request: APIRequestContext, columns?: Project['columns'], language = 'en'): Promise<Project> {
-  const key = adminKey();
+  const key = ADMIN_KEY;
   const data = { name: `Instructions ${String(Date.now())}`, columns };
   const project = await (await request.post('/api/projects', { headers: { 'X-Admin-Key': key }, data })).json() as Project;
   await page.addInitScript((value) => { localStorage.setItem('agentboard.language', value); }, language);

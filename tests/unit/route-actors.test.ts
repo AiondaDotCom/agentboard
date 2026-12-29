@@ -29,7 +29,7 @@ describe('Who a change is logged for', () => {
     app.use('/api', createApiGateMiddleware({
       hasSession: (token): boolean => db.hasSession(token),
       getAgentByApiKey: (key): { id: string } | undefined => service.getAgentByApiKey(key),
-      getOrCreateAdminKey: (): string => service.getOrCreateAdminKey(),
+      isAdminKey: (key): boolean => service.isAdminKey(key),
     }));
     app.use('/api/agents', createAgentRoutes(service));
     app.use('/api/projects', createProjectRoutes(service));
@@ -101,7 +101,7 @@ describe('Who a change is logged for', () => {
   });
 
   it('admin routes log an agent that identifies itself, nobody with the admin key alone', async () => {
-    const admin = { 'X-Admin-Key': service.getOrCreateAdminKey() };
+    const admin = { 'X-Admin-Key': service.resetKey('admin') };
     const calls: Call[] = [
       ['create', 'post', '/api/projects', { name: 'new' }],
       ['update', 'patch', `/api/projects/${projectId}`, { name: 'renamed' }],
@@ -116,21 +116,23 @@ describe('Who a change is logged for', () => {
   });
 
   it('creating and deleting an agent names the acting agent, nobody with the admin key alone', async () => {
-    const admin = { 'X-Admin-Key': service.getOrCreateAdminKey() };
+    const admin = { 'X-Admin-Key': service.resetKey('admin') };
     for (const [headers, id, actorName] of [[admin, null, ''], [{ ...admin, 'X-Api-Key': agent.apiKey }, agent.id, 'editor']] as const) {
-      expect(await actorsOf(['create', 'post', '/api/agents', { name: 'new' }], headers)).toEqual({ status: 201, audit: [id, id], events: [actorName] });
-      const created = service.getAllAgents().find((a) => a.name === 'new')!;
+      // The name of a removed agent stays taken
+      const name = `new ${String(id)}`;
+      expect(await actorsOf(['create', 'post', '/api/agents', { name }], headers)).toEqual({ status: 201, audit: [id, id], events: [actorName] });
+      const created = service.getAllAgents().find((a) => a.name === name)!;
       expect(await actorsOf(['delete', 'delete', `/api/agents/${created.id}`, {}], headers)).toEqual({ status: 204, audit: [id, id], events: [actorName] });
     }
-    const business = db.getAllAuditEntries(1000).filter((e) => e.path === "agent 'new'");
-    expect(business.map((e) => [e.method, e.agentId]).sort()).toEqual([['CREATE', null], ['CREATE', agent.id], ['DELETE', null], ['DELETE', agent.id]].sort());
+    const business = db.getAllAuditEntries(1000).filter((e) => e.path.startsWith("agent 'new "));
+    expect(business.map((e) => [e.method, e.agentId]).sort()).toEqual([['CREATE', null], ['CREATE', agent.id], ['DEACTIVATE', null], ['DEACTIVATE', agent.id]].sort());
   });
 
   it('an agent deleting itself leaves both audit entries and its name in the notification', async () => {
-    const headers = { 'X-Admin-Key': service.getOrCreateAdminKey(), 'X-Api-Key': agent.apiKey };
+    const headers = { 'X-Admin-Key': service.resetKey('admin'), 'X-Api-Key': agent.apiKey };
     const result = await actorsOf(['delete', 'delete', `/api/agents/${agent.id}`, {}], headers);
-    expect(result).toEqual({ status: 204, audit: [null, null], events: ['editor'] });
-    expect(db.getAllAuditEntries().find((e) => e.path === "agent 'editor'" && e.method === 'DELETE')!.requestBody).toBe('by itself');
+    expect(result).toEqual({ status: 204, audit: [agent.id, agent.id], events: ['editor'] });
+    expect(db.getAllAuditEntries().find((e) => e.path === "agent 'editor'" && e.method === 'DEACTIVATE')!.requestBody).toBe('by itself');
   });
 
   it('an invalid agent key beside a valid session names nobody', async () => {

@@ -1,0 +1,364 @@
+# Format of encrypted projects, version 1
+
+For whoever writes a second implementation or reviews this one. The code is in `src/e2e/`, test vectors are in `tests/fixtures/e2e-vectors.json`, and `scripts/check-e2e-vectors.py` checks them with independent libraries.
+
+## Algorithms
+
+| Purpose | Algorithm |
+|---|---|
+| Content | AES-256-GCM, 12 byte random nonce, 16 byte tag appended to the ciphertext |
+| Key derivation | HKDF-SHA-256 |
+| Key exchange | X25519 and ML-KEM-1024, combined |
+| Signatures | Ed25519 and ML-DSA-65, **both** must be valid |
+| Hashes | SHA-256, written as 64 lowercase hex digits |
+
+Binary values are Base64 in canonical spelling. Everything else is refused, as are unexpected lengths. Secret keys are stored as seeds: 32 bytes each, 64 for ML-KEM.
+
+## Byte encoding
+
+Everything that is signed, hashed or authenticated is encoded as `encode(purpose, value)`: the text `agentboard/v1/<purpose>`, followed by the value.
+
+| Type | Bytes |
+|---|---|
+| null, false, true | `00`, `01`, `02` |
+| whole number from 0 to 2^53−1 | `03`, 8 bytes big endian |
+| text | `04`, length in bytes (4 bytes big endian), UTF-8 |
+| bytes | `05`, length, bytes |
+| list | `06`, number of items, items |
+| object | `07`, number of fields, then key (as text) and value, sorted by UTF-16 code units of the keys |
+
+Depth is limited to 16. Invalid Unicode is refused. A signature for one purpose is never valid for another, because the purpose is part of the bytes.
+
+`hash(purpose, value)` is the SHA-256 of `encode(purpose, value)`.
+
+## Keys
+
+A participant has four public keys: `x25519`, `mlkem1024`, `ed25519`, `mldsa65`. The **key id** is `hash('key-id', {the four keys as Base64})`. People see its first 160 bits as the fingerprint.
+
+**Combining the key exchange:** `HKDF(ikm = X25519 secret ‖ ML-KEM secret, salt = empty, info = "agentboard-kem-v1" ‖ SHA-256(sent X25519 key ‖ ML-KEM ciphertext ‖ recipient X25519 key ‖ recipient ML-KEM key), 32 bytes)`.
+
+**Project key:** 32 random bytes per epoch. For each recipient it is encrypted with the combined secret, purpose `project-key`, authenticated data `{projectId, epoch, recipient}`. The owner always is a recipient. `wrapped-key-hash` covers all of its fields.
+
+## Protection of the owner's keys
+
+The owner's keys are encrypted with a master key of 32 random bytes that is stored nowhere. Any two of password, passkey and recovery phrase give it back. One alone says nothing about it. The code is in `src/e2e/vault.ts`.
+
+```
+{number,
+ password: {salt, memory, passes, lanes, share},
+ passkeys: [{credentialId, name, prfInput, salt, share}],
+ phrase: {salt, share},
+ keys: {salt, nonce, sealed},
+ id, previous, owners}
+```
+
+`id` is 16 random bytes in hex, `previous` the ids of all splits before, newest first (at most 1,000), `owners` the key ids of the owner keys inside, the current one first. A split from before these fields existed has none of them and counts as unknown.
+
+Salts, shares and `prfInput` have 32 bytes. `number` counts the splits from 1. There are at most 20 passkeys, or none, and each `credentialId` (16 to 1023 bytes, Base64, not Base64url) occurs once.
+
+**Shares:** Shamir 2 of 3 for each byte over GF(256) with the polynomial x^8+x^4+x^3+x+1. The master key is the value at 0, the shares are the values at 1 (password), 2 (passkey) and 3 (phrase). These positions are part of the program. They are not in the data, and a client must never take them from there. All passkeys protect the same share, each with its own key.
+
+**Protecting a share:** `share XOR HKDF(secret, salt, info = encode('vault-share/<factor>', null))`, where `<factor>` is `password`, `passkey` or `phrase`. The secret always has 32 bytes:
+
+| Factor | Secret |
+|---|---|
+| Password | Argon2id (version 1.3) over the text in NFKC and UTF-8, with the same `salt`, `memory` in KiB, `passes` and `lanes` |
+| Passkey | Result of the WebAuthn extension PRF for `prfInput` |
+| Phrase | The 256 bits behind 24 words of the English BIP39 list, not the BIP39 seed. Before that: NFKC, lowercase, one space between words |
+
+A share has no check value on purpose. Every password leads to a possible share, so nobody can test passwords with the database alone. An implementation must not add authentication here, and must not report whether a single factor was right.
+
+**Argon2id:** a client accepts 65,536 to 262,144 KiB, 3 to 10 passes and 1 to 4 lanes, and refuses everything else. New splits use 65,536 KiB, 3 passes and 1 lane.
+
+**Keys:** `sealed` is AES-256-GCM with the key `HKDF(master key, keys.salt, info = encode('vault-keys', null))`.
+
+- Content: the seeds `x25519`, `mlkem1024`, `ed25519`, `mldsa65` of the current key pair, followed by those of up to 99 former ones, 160 bytes each. The client computes the public keys from them.
+- Authenticated data, purpose `vault-keys`: `{number, password, passkeys, phrase, salt}` and, if present, `id`, `previous` and `owners`, with all fields as above and `keys.salt` as `salt`. Parts of two splits cannot be mixed, and changing a name needs a new split.
+
+This is the only place that shows whether both factors were right. If it does not open, the reason stays unknown: a wrong factor and a changed vault give the same error. Only the phrase has a checksum of its own, so a typo is reported before anything is derived.
+
+Each split uses a new master key, new shares, salts and a new nonce. A computer that is set up keeps the unwrapped password share, which together with a passkey opens the keys. After a new split that share is worthless.
+
+### Storing the vault on the server
+
+Both endpoints are for a signed-in person only, never for agents. `GET /api/e2e/owner/vault` returns `{vault, signature}`, or `{vault: null}`. `PUT /api/e2e/owner/vault` takes `{vault, signature}`. The signature has the purpose `owner-vault`, covers the whole parsed vault and must be valid for the stored owner keys, so a session alone cannot replace it.
+
+| Case | Answer |
+|---|---|
+| Number higher than the stored one, or nothing stored yet | 200 |
+| Exactly the stored vault again, for example after a lost answer | 200, nothing changes |
+| Same or lower number with other content | 409, code `vault_outdated` |
+| No owner key on this server yet | 409 |
+| Malformed, too large or not signed by the owner | 400 |
+
+The server logs only the number and warns the owner when a vault is replaced. Clients never rely on the server for the number: a computer that is set up keeps its own copy, ignores vaults with a lower number or without a valid signature of the owner, and puts its copy back if the server has an older one. On the first setup, the client saves the vault on its own disk before the server learns the public keys of the owner. Later, the server comes first, so that only one of two computers can win.
+
+After a restored backup two splits can follow the same one, even with the same number. Only descent decides: a split replaces another one if its `previous` contains the id of the other. If neither does, a client keeps both, changes nothing and tells the person. The next split has a number above both and names both in `previous`. If `owners` differ, both have to be opened, and the next split holds all keys.
+
+A new computer knows no owner yet. It opens the vault with two factors, checks the signature with the opened keys, and keeps nothing until the person has compared the fingerprint of the owner.
+
+## Texts: envelope
+
+`{v: 1, epoch, version, author, salt, nonce, ct, sig}`
+
+- Key: `HKDF(project key, salt = 32 random bytes, info = encode('envelope-key', null))`, so each text has its own.
+- Authenticated data, purpose `envelope`: `{v, projectId, objectType, objectId, field, epoch, version, author}`. An envelope cannot be moved to another place.
+- Signature, purpose `envelope`: the same fields plus `salt`, `nonce`, `ct`.
+- `version` starts at 1 and rises by exactly 1 with each change of the field.
+- `envelope-hash` covers the whole envelope including the signatures.
+
+Fields: project `name`, `description`, `column:<id>`; ticket `title`, `description`, `blockedReason`; comment `body`; draft `title`, `html`, `review`; screenshot `info`, `png`; diagram `title`, `diagram`. All are UTF-8 text except `png`, which holds the bytes of the image. During a takeover also `origin`, see [Takeover](#takeover). `review` is the JSON text `{status, findings, screenshotIds}`, `info` is `{width, height, theme}`, `diagram` is `{lanes, nodes, flows}`.
+
+### Files
+
+`html` and `png` are too large to travel with an entry. The entry holds their `envelope-hash` in `sealed` like that of any other field, but the content beside it does not contain them. The client sends the envelopes in `files` of the same request, in the order of the changes, and the server stores all or nothing. Clients load each one with `GET /api/e2e/projects/<id>/files/<envelope-hash>`. A copy of a project is complete only with all files of its tickets, including tickets marked as deleted. Entries and live events stay small that way.
+
+Largest content in bytes before the encryption: `html` 512 KiB, `png` 6 MiB, `diagram` 256 KiB, `review` 64 KiB, `title` of a draft or diagram and `info` 1 KiB. Descriptions, comments and other texts have no limit of their own: a request with one entry may have 64 MiB, so about 45 MB of text. An answer with entries ends after about 4 MiB, or after a single larger entry, and the client asks for the next ones. A live event with more than 1 MiB of ciphertexts has `null` in place of every content, and the client fetches the entry.
+
+## Readable values: commitment
+
+A ticket with unfinished dependencies may only be in a waiting column: those in front of `in_progress`, or the first one if there is no such column.
+
+The server needs some values for the board rules: project `columns`; ticket `column`, `priority`, `workType`, `group`, `assignee`, `dependsOn`; screenshot `draft` (the id of its draft). They are stored as `{salt, value}`. The chain only holds `hash('plain-value', {projectId, objectId, field, salt, value})`. Once salt and value are deleted, nothing can be guessed from the hash.
+
+### New owner keys
+
+New factors, a new master key and new owner keys come together. The vault then holds the former keys after the current ones, newest first. They only open old project keys and never sign.
+
+`GET /api/e2e/owner` returns `{keys, line}`. The line `{former, sig}` lists the former public keys, newest first. Its signature by the **new** key, purpose `owner-line`, covers `{owner, former}` as key ids. So it only counts for somebody who has confirmed the new key. Without former keys there is no line.
+
+If the owner was removed on the server (`forget-owner`), the next first owner also deletes a stored project directory that is signed neither by the new key nor by one of its line.
+
+`PUT /api/e2e/owner/change` needs the admin key and takes `{keys, line, approval, vault, signature}`. `approval` is a signature of the old key over the same value with purpose `owner-change`. It only keeps the admin key alone from exchanging the owner on the server; no client relies on it. After a restore, `PUT /api/e2e/owner` needs the same `approval` by the stored key if the keys differ from it. `former` has to end with the owner and line the server knows. Keys, line and vault are replaced in one transaction. The same request again changes nothing.
+
+A person confirms the fingerprint on each client: with two new factors on a computer of the owner, with `replace-owner` for an agent, or with `pair` if its access has ended. A code for other owner keys is refused without a terminal, because anybody can sign a line that names the known key as a former one. A computer of the owner then gets a new key pair, also the one where the change was made: its folder and two old factors were enough to open the old pair. The old pairs stay in the lists as members until the owner leaves them out. The server also refuses writes with 409 and the code `owner_changed`: with an earlier owner key, and in projects that were not changed yet.
+
+## Chain
+
+Each change is an entry: `{v: 1, projectId, seq, prev, epoch, time, operationId, author, changes, sig}`
+
+- `seq` starts at 1, `prev` is the `chain-entry-hash` of the entry before, empty for the first.
+- `changes`: `{kind, objectId, parentId?, sealed?, plain?, refers?}`. `sealed` and `plain` map field names to hashes, never to content.
+- Signature, purpose `chain-entry`: all fields except `sig`. Missing optional values count as `null` or as an empty object.
+- `takeover: true` marks an entry of a [takeover](#takeover). In all other entries the field does not exist, also not in the signed bytes.
+- Ids match `[a-z0-9-]{8,64}`. Only comments, drafts, screenshots, diagrams (the ticket) and `takeover.start` and `takeover.delete-source` (the old project) have a `parentId`. Only a purge and changes of an existing draft or diagram version have `refers`. Deleting, restoring, purging and approving carry no content. Anything else is refused.
+- `operationId` identifies one attempt. A repeated request is executed once.
+
+Content travels next to the entry, one item per change: `{sealed, plain}`, `{list}` for a member list, or `null` once it was removed for good.
+
+| Kind | Who | Note |
+|---|---|---|
+| `project.create` | owner | first entry, together with `members.update` |
+| `project.update`, `project.delete` | members | deleting only hides |
+| `project.restore`, `project.purge` | owner | |
+| `members.update` | owner | |
+| `owner.change` | new owner | see [Change of the owner](#change-of-the-owner) |
+| `ticket.create`, `ticket.update`, `ticket.delete` | members | |
+| `ticket.restore`, `ticket.purge` | owner | |
+| `comment.create` | members | `parentId` is the ticket |
+| `takeover.start`, `takeover.release`, `takeover.reject`, `takeover.delete-source` | owner | see [Takeover](#takeover) |
+| `draft.save`, `diagram.save` | members | a new version |
+| `draft.screenshot` | members | for any version, at most 16 each |
+| `draft.review` | members | for the latest version |
+| `draft.approve` | owner | for the latest version, once. The approval of the person |
+| `diagram.delete` | members | for the latest version, removes all of them from the board |
+| `restore.close` | owner | see [Restoring a backup](#restoring-a-backup) |
+
+Drafts and diagrams have versions 1, 2, 3 …, and the envelopes of `draft.save` and `diagram.save` have the same `version`. All other changes name the version with `refers`: number and hash of the entry that saved it. So an approval is for exactly this content. If the version is not the expected one, the server answers with 409 and the code `version_conflict`. One entry saves at most one version of the same draft or diagram. `version` of `review` counts the reviews of the draft.
+
+They are hidden, restored and removed for good together with their ticket. The content of a deleted diagram stays until its ticket is removed for good.
+
+A purge names the deletion it refers to by number and hash. If the object was restored and deleted again since, it is refused. Ids are never used twice, not even after a purge.
+
+### Change of the owner
+
+One entry, signed by the new key, moves a project to it. The first change is `owner.change` without content, the second `members.update`. Only changes of `ticket.update` that end assignments may follow. The epoch rises by one, and the new list wraps the project keys of **all** epochs for the new key. If some of them are gone everywhere, `owner.change` names exactly those in `epochs` (as in a closing entry); without any the field does not exist, also not in the signed bytes. `seq` and `prev` name the last entry of the old key that still counts.
+
+A project that was removed for good has no project keys left. It accepts exactly one kind of entry, `owner.change` alone, without a list and without a new epoch. The owner signs it to confirm the chain up to there.
+
+Whoever has the old key can also sign deletions for good, and a server that was taken over delivers them. So a client carries out no `project.purge` or `ticket.purge` in its local copy while the project still belongs to an earlier key. The owner sees the ids of what this computer still has, and only the change of the project removes it. Members marked as `computer` are never taken over into the new list: every computer has a new key and joins with that.
+
+From this entry on, the old key signs nothing any more; before it, its entries stay valid. The new key must come later in the confirmed line than the one before. It may skip keys. An unknown key is never accepted, whatever the old one has signed. The change is also possible in deleted projects and during a takeover. Until then a project is read-only for everyone who has confirmed the new key, because its history may be forged.
+
+## Takeover
+
+Copies the current state of a readable project into a new encrypted one. Whether it is running, released or rejected follows from this chain only. The server derives the write protection of the readable project from it.
+
+- The first entry is `project.create`, `members.update` and `takeover.start`. The `parentId` of `takeover.start` is the id of the readable project. At most one takeover of a project is running or released.
+- Until the end the chain only accepts entries with `takeover: true` and the kinds `ticket.create`, `comment.create`, `draft.save`, `draft.screenshot`, `diagram.save`, `ticket.delete`, `takeover.release` and `takeover.reject`. The exception is an entry with `members.update` (and `owner.change`), which can also set `assignee` of tickets to `null`.
+- `takeover.release` and `takeover.reject` are the only change of their entry. A rejection counts as the deletion of the project and cannot be undone by `project.restore`; `project.purge` refers to it.
+- `takeover.delete-source` deletes the readable project for good. It has no content, names the project of `takeover.start` as `parentId`, is the only change of its entry (with `takeover: true`), comes after the release and exists at most once. The server accepts it only as `submission` of `DELETE /api/e2e/takeovers/<old id>` with `X-Admin-Key` and the new id as `project_id`, and deletes in the same transaction. Repeating the request adds nothing. If the readable project exists again after a backup was restored, the same request without `submission` deletes it. A project that was removed for good accepts this one entry and no other.
+- Before every deletion of the readable project, the client compares it with the state of the chain at `takeover.release`. The owner decides about everything new, changed or no longer comparable (its ticket or the whole project was removed for good). What is saved goes into an ordinary new project, whose ids follow from the content, so that a repeated attempt adds nothing.
+- Of drafts and diagrams only the latest version is copied, as version 1. A review or approval of the readable project becomes part of `origin` and never a `draft.review` or `draft.approve`, which are refused until the end. Each file (`html`, `png`) is in an entry with a single change.
+- Before the release the client reads both projects again and compares texts, relations and the bytes of every file.
+- Taken over tickets can be outside of the waiting columns although they depend on unfinished ones, because readable projects allow that.
+- Columns get new ids, because the old ones were made from their titles. So no column is called `in_progress` there, and only the first one is a waiting column. Instructions of columns are not copied, encrypted projects have none yet.
+
+Each created object has the encrypted text `origin`, a JSON object. It is a statement of the owner, not of the original authors:
+
+- project: `id`, `seed`, `tickets` and `attachments` (ids seen before the start; the latter can be missing in older takeovers), `groups` (who keeps a group several agents had claimed)
+- ticket: `id`, `author`, `createdAt`, `updatedAt`, `assignee` (`{id, name, kept}`), `deletion` (`{time, author, column, dependsOn, neededBy}`). References are `{id}` with the new id, or `{project, ticket}` with the original ones if the other ticket was not taken over
+- comment and screenshot: `id`, `author`, `createdAt`
+- draft: `id`, `version`, `author`, `createdAt`, `approvedAt`, `review` (`{status, findings, author, createdAt, screenshotIds}` with new screenshot ids, or `null`)
+- diagram: `id`, `version`, `author`, `createdAt`, `nodes` (short id by node) and `flows` (`[from, to, short id]`), so that S1 and F1 stay the same
+
+Drafts, screenshots and diagrams have `origin` exactly if their entry has `takeover: true`; it can have up to 128 KiB there. A client shows it outside of the content, so that typed text cannot look like it.
+
+New ids are the first 16 bytes of `HMAC-SHA-256(seed, "<ticket|comment|column|draft|screenshot|diagram>:<old id>")`, written as UUID version 4. Column ids are `c` and the first 24 hex digits. `seed` is 32 random bytes in hex. A repeated run therefore finds what it has written, and the server cannot connect old and new ids.
+
+## Restoring a backup
+
+`npm run keys -- after-restore` gives the server a new random id of its data (`data_set`), ends every access of people, agents and computers, and marks all encrypted projects as open. An open project refuses every entry (409, code `restore_open`) except `owner.change` and the closing entry.
+
+**Bringing back.** Clients send what they have to `POST /api/e2e/restore/projects/:id/entries` as `{entries, keys, files}`, in any order and more than once. The server adds what continues its chain by the usual rules, without a limit of time, and keeps every other entry aside. Where two different entries would fit, it stops. From an agent it refuses entries that break the rules (their number is `refused` in the answer). What cannot be checked, because something before it is missing, is only kept while a restore is open, up to 20 entries for each agent and project. An agent can have 20 histories put aside for each project. More is an error, and nothing of that request is kept. A file is not stored if any ticket that names it was deleted for good.
+
+**Check access.** The owner can give an agent check access to single projects (`PUT /restore/checks/:agentId`). The agent then gets the signed entries with their member lists (`GET /restore/projects/:id/chain`) and may deliver, but it gets no other content and no project keys, and cannot write. This access ends with the next member list after the closing entry that leaves the agent out.
+
+**Closing entry.** The first change is `restore.close` without content, with the additional field `closing`. The second is `members.update` with a new epoch. After that only `ticket.update` and `project.update` with new values for lost ones may follow.
+
+```
+closing: {number, set, lost: [{seq, index, file}], dropped: [{number, hash, common: {seq, hash}}], purges: [entry], epochs?: [epoch]}
+```
+
+- The history that goes on is the one the entry continues. `number` is higher than every closing number in it and in `dropped`. `set` is the current id of the data.
+- `lost` names each change whose content is missing everywhere, or with `file` only its large file (`null` in the signed bytes otherwise). Column, group, assignee, dependencies and the list of columns need a new value in the same entry. The server accepts exactly what is missing. Content that turns up later is taken back by its hash.
+- `epochs` names the epochs whose project key is missing everywhere. The field does not exist otherwise, also not in the signed bytes.
+- `dropped` names every known closing entry of other histories with the last entry both share. If the owner goes back to a common entry, it names those of all histories.
+- `purges` holds complete signed entries of other histories that delete something for good. They count here as mark and deletion at once. Clients check project, kind and signature of the owner or a former key.
+- A takeover that still runs becomes `interrupted` and can only be rejected. If `dropped` is not empty or the project was deleted for good, the entry itself rejects it.
+- If the takeover was released in another history but not in this one, or a rejected takeover is to be deleted for good, the client first compares the new project with the readable one and names what only the new one has. The owner confirms exactly this list.
+- In the signed bytes, each entry in `purges` is `{entry, sig}` with the fields that are signed there.
+
+**When a client follows.** Its copy has entries the server lacks. It puts them aside and follows only if the chain of the server has a closing entry with a higher number than all it knows, and
+
+- it knows no other closing entry behind the common one, and the first entry of the server there (apart from `owner.change`) is a closing entry, or
+- each closing entry it knows there is named in `dropped` with this common entry.
+
+Otherwise it reports an alarm and writes nothing.
+
+**Decisions of a former owner key.** While a project still belongs to a former key, whoever has that key could have written its deletions for good and its closing entries. A forged closing entry would make every client put its changes aside. So the client of the owner finds both in the checked chain, whatever the server says, and the owner confirms each of them by its entry hash before `owner.change`, also if no restore is open. Server and clients keep deleted content until then. If the owner refuses one, the project goes on from the entry before it, and the rest stays aside. Of several, the owner can accept those up to any one of them. A client with check access removes what the checked history of the server deletes for good, because that history ends with the current owner.
+
+**What the server keeps back.** Before the owner decides, the client compares the answers of the server with its own copy: entries, also those put aside, contents, files and project keys. If something is not there although it was delivered, and was not deleted for good, the client shows it and signs neither a choice nor a closing entry. Content counts as there if it matches the signed hashes, whatever form it is sent in. Nothing the copy has is offered as lost. A copy that cannot be checked itself proves nothing here. Kept project keys are always used for reading, but before the closing entry the server has to send every key that is not given up. What is brought into a new project, and the comparison of a rejected takeover, include the own copy.
+
+**Files.** Which tickets a file belongs to is decided by the history that counts. Entries aside only count for files it does not name, or any member could tie the file of a living ticket to a deleted one.
+
+**A project that was deleted for good** accepts only entries of the owner without content, epoch, list or keys: the closing entry (alone in its entry), `owner.change`, `takeover.reject` and `takeover.delete-source`.
+
+**Agents.** `agent-unblock` is the signature of the owner over `{agentId, agent, blockedAt}`, after comparing the fingerprint of an agent whose own computer was restored. `access-restart` is the signature of that agent over `{agentId, apiKey, time}`, for a new access value.
+
+**What cannot be checked.** If the first member list is gone, there is no closing entry. The owner can record that in the project directory. What can still be decrypted is shown as unchecked, and the owner can copy it into a new project under the own signature.
+
+## Member list
+
+`{v: 1, projectId, encrypted: true, version, prev, epoch, owner, members, keys, sig}`, signed by the owner with purpose `member-list`.
+
+- `members`: `{agentId, name, keys, computer?}`. `computer: true` marks a computer of the owner; for agents the field does not exist, also not in the signed bytes. A computer signs content like a member and cannot get tickets. Everything with "owner" in the table above still needs the owner key. `keys` maps `<epoch>/<key id>` to the hash of the wrapped project key.
+- `version` rises by 1 and `prev` is the `member-list-hash` of the version before.
+- Removing a key pair requires the next epoch, so that whoever left does not know the current key. New members get the older keys as well.
+
+## Project directory
+
+`{directory: {v: 1, owner, version, projects, names?}, signature}`, signed by the owner with the purpose `project-directory`. `owner` is the key id of the owner, `projects` maps each project id to `encrypted` or `plain`, at most 10,000. `names` maps ids of `plain` projects to the name (up to 1,000 characters) under which the owner allowed them. Encrypted projects are never named there.
+
+- `decided` exists only if the owner has decided something after a restore: it maps an id to `{as, of}`. `uncheckable` (`of: null`): nothing waits for this project any more. `givenUp`: the same, and the write protection of the readable project `of` ends. `target`: this readable project was released twice, and `of` is the encrypted one it points to. A decision is never taken back; clients and server refuse a directory without it.
+- `GET /api/e2e/directory` for every signed-in agent and person, `PUT` for a person. A version of the same owner key that is not higher is refused (409, code `directory_outdated`), and so is a directory in which an encrypted project is missing or `plain`.
+- The client of the owner adds every encrypted project by itself. A readable one is added only after a person has confirmed it (`allow-plain`), and can be taken out again.
+- Every client keeps the newest directory it has seen. An agent refuses an older one, another one with the same number, a missing one if it knew one, one without the signature of the owner, and one that no longer names a project as encrypted. Then it writes nothing to readable projects. The owner's client signs a new version instead.
+- After a change of the owner's keys the directory is signed again with the new ones, and its numbers start again at 1. Until then nothing may be written to readable projects. From a directory signed with former keys clients keep only `encrypted`. No `plain` and no name counts any more, also not what a computer had stored before the change: a thief with the old key could have signed it. The computer that signs first shows the owner once what was `plain`, with all names, and the owner confirms what shall go on (page of the owner keys, or `allow-plain`). Until then agents write nothing there, except to projects they created or a person allowed on their computer.
+- A client that has never seen a directory cannot notice that the first one is old.
+
+An agent writes to a readable project only if the directory lists it as `plain`, the agent created it itself, or a person allowed it on this computer. Projects with a local chain or listed as `encrypted` always count as encrypted.
+
+Each client also remembers the name under which such a project was allowed: the one the owner signed, the one a person confirmed or the agent chose here, or else the first one it saw. Once the server has shown another name, nothing is written there until a person confirms the new one with `allow-plain`, even if the server takes it back. A new name the agent has sent itself is allowed as well until the answer has arrived, and no longer if the server refuses it. If the list lacks an encrypted project the agent belongs to according to its own chain, `list_projects` names it with an error.
+
+## Operations in readable projects
+
+They go through `/e` to `POST /api/batch`. Besides `op` and `args`, an entry can have `operation_id` (UUID version 7, so it contains its time) and, for a new project, ticket or comment, `object_id` (UUID version 4). Both are made by the client.
+
+- The server stores the operation id, `op`, the id and version of the object and the time in the same transaction as the change, for each agent and without content. A failed operation leaves no note.
+- `data_set` is the id of the server's data when the operation began. An entry with `operation_id` needs it. After a restore an operation with another one is refused with the code `data_set_changed`, so that nothing deleted is created again.
+- A repetition changes nothing. Its result has `repeated: true` and the current state.
+- The note holds the project, the ticket and a SHA-256 hash of `operation_id` and `args`. A repetition reads the current state from there. Another request with the same id is refused, and each repetition is in the audit log as `REPEAT`.
+- An `object_id` that the signed project directory lists as an encrypted project is refused, also if the server has lost that project. If a readable project already has such an id, the encrypted one can come back once a person has removed the readable one for good. The server never does that by itself.
+- After seven days the note is deleted. Older operations are refused with the code `operation_expired`, and `object` says what became of `object_id`: `live`, `deleted`, `purged` or `unknown`. The client reads what is live, does not create again what was deleted, and sends again what is unknown.
+- The client saves the ids before it sends them and removes them after the answer. If the answer was lost, the same call gets the same ids, also after a restart. It is recognised by a hash of its arguments. The same holds if the agent gives up and cancels its call: from then on the call counts as unanswered, even while it still runs, and begins nothing new. Two calls at the same time without that stay two.
+- If the earlier call had been carried out, the result has `repeated: true` and a `note` that nothing was done now. The next same call is a new one. A call that only sets a state counts as the same for ten minutes, one that adds something without a limit.
+- Encrypted projects use the same memory with one operation id for each entry, and each write call is one entry. After a lost answer the client looks for its operation id in the chain. It does the same after a refusal and after a confirmation of another entry, because the server could lie. An entry signed with a former key of the same agent counts as well. If it finds nothing and was not refused, or cannot look, it says that the change may have been saved.
+- Within a call of an agent there is no further attempt once 20 seconds have passed, because many agents give up after 60.
+- Drafts, screenshots and process diagrams get their ids from the server. For them, a repetition after seven days is a new operation.
+
+`GET /api/e2e/events?before=<number>` returns the newest 100 events of readable projects, so that `watch` can load what it missed.
+
+## Pairing
+
+The code is `ab1.` plus Base64url of `[server, serverKey, owner, pairingId, secret]`. `serverKey` is the key id of the server; the client talks to no other one. The code is valid once, for ten minutes.
+
+1. The agent sends its public keys, `pairing-commitment` over `{pairingId, agent, nonce}` and an HMAC with the secret of the code (`pairing-proof`).
+2. The client of the owner checks the proof and answers with its own nonce.
+3. The agent reveals its nonce, and the owner checks it against the commitment.
+4. Both show six digits from `pairing-number` over the pairing id, both keys and both nonces: the first 6 bytes of the hash modulo 1,000,000.
+5. After the person has compared them, the owner signs the member list and `pairing-approval` over `{pairingId, agent, agentId, name}`. If the agent existed before, its key is replaced in every project where it is a member. If a project cannot be read, neither the code nor the approval is given. In projects that wait for a restore, the closing entry replaces the key.
+6. The agent checks this signature and gets its API key and first access value for a signature over `{pairingId, time}` (`pairing-claim`). It can repeat this until it has signed in, each time with a later `time`; an earlier one is refused (code `claim_outdated`).
+
+The agent takes the owner from the code, never from the server.
+
+The computer that approved an agent remembers its key, so that it can become a member of a new project. This ends when the key was in the member list of any project and is in none now, because another computer has removed the agent. An agent that was never in a project leaves no such trace: other computers do not know it, and it can only be removed where it was approved. Without a project it can read nothing encrypted.
+
+## Transport `/e`
+
+A second encryption inside TLS, for servers behind a CDN or a company proxy. The server opens it, executes the request like any other and seals the answer.
+
+**Handshake:** `POST /e/handshake`
+
+1. The client sends `{v: 1, keys: {x25519, mlkem1024}, random}` with a key pair for this connection only and 32 random bytes.
+2. The server answers `{sessionId, server, sent, random, sig}`: its four public keys, the encapsulated secret and a signature with purpose `handshake` over the transcript.
+3. The client compares the key id of `server` with the one it was set up with and checks both signatures. If either fails, it stops. It never tries another way.
+
+The message of the client can have the fields `time`, in milliseconds since 1970, and `proof`: HMAC-SHA256 in hex over the 32 bytes of `hash('handshake-proof', {keys, random, time})`. Its key is the SHA-256 of a credential: the API key of an agent, the session of the owner or the pairing id. It only decides about limits: 120 connections per minute for each credential instead of the shared limits for strangers, and a separate share of the open ones. The server tries all valid credentials, so the message does not name one. Whoever ends TLS could send it again, but only gets a connection without any rights, and it does not count for the credential: each `proof` is accepted once, and `time` may differ from the clock of the server by 5 minutes at most and must not be before its start. A missing, wrong, repeated or outdated `proof` is no error, the client then shares the limits of strangers. So does a client with a wrong clock. If too many connections are open, the oldest of the credential or address with the most ends.
+
+The transcript is `hash('handshake-transcript', {v, algorithms, client, clientRandom, sessionId, server, sent, serverRandom})`. `algorithms` is the text `x25519+mlkem1024/ed25519+mldsa65/hkdf-sha256/aes-256-gcm`, `server` the key id.
+
+**Keys:** one for each direction and channel, derived from the combined secret with purpose `transport/<to-server|to-client>/<request|live>` and the 32 bytes of the transcript. They exist in memory only and end after one hour.
+
+**Frame:** `{n, re?, ct}`
+
+- `n` counts from 1 for each key. The nonce is `n` as a big endian number of 12 bytes.
+- `re` is the number of the request an answer belongs to.
+- The content is preceded by its length (4 bytes big endian) and filled with zeros to 1, 4, 16, 64, 256, 1024, 4096 or 16,384 KiB. It is never compressed.
+- Authenticated data: purpose `transport`, `{session, direction, channel, n, re}`, with `re: null` if there is none.
+- Each number is accepted once and only within 1024 of the highest one.
+
+**Requests:** `POST /e` with the header `Agentboard-Session: <sessionId>` and the body `{frame}`. Inside is `{method, path, headers, body?}`, with paths below `/api/` only and the headers `content-type`, `cookie`, `x-admin-key` and `x-api-key`. The answer `{frame}` contains `{status, headers, body}`. An unknown or expired session is answered with 401, and the client starts a new one. Its request has not been executed, and the server does not wait for its body.
+
+**Before valid credentials** the server takes only messages of up to 64 KiB, larger ones get status 413. A client whose first request in a session is larger sends `{credentials: {<headers>}}` first, with the same headers as the request. The answer has status 204, or 401 if they are not valid. A sign-in has the same effect. Together, unfinished messages without valid credentials may hold 32 MiB, and each may take 30 seconds. Beyond that the server cuts the oldest of the address that has the most.
+
+**Parts:** what does not fit into 16,384 KiB travels in several messages of the same sizes, each with `part: {id, index, count}`. `body` is then Base64 of up to 12,000,000 bytes of the UTF-8 body. `id` is a random UUID, `index` counts from 0.
+
+- A request sends its parts one after the other, each with method, path and headers. The server answers all but the last with status 202 and executes the request after the last. It takes up to 64 MiB and collects only for sessions that have sent valid credentials.
+- An answer brings its first part right away, with `status` and `headers`. The client gets each further one with `{rest: {id, index}}`. The server keeps an answer of up to 256 MiB until the last part was fetched. The client accepts at most 24 parts.
+- Whatever is unfinished ends after five minutes without a new part, or earlier if all sessions together hold more than 512 MiB; the oldest goes first. An unfinished request changes nothing. An unfinished answer counts as lost, like a broken connection.
+
+**Signing in:** an agent sends `POST /api/e2e/sign-in` as the first request of each session: `{agentId, apiKey, current, next, version, unanswered, signature}`. The signature has the purpose `sign-in` and covers these values together with `transcript` and `session`, which the server takes from its own side.
+
+- `current` and `next` are 32 random bytes. The first `current` comes with the API key at the end of the pairing, with version 1. The server stores hashes only.
+- If `current` and `version` match, `next` takes its place and the version rises by 1. The client saves both values before it sends them and the new version before its first request.
+- If the answer was lost, the client sends the same two values in a new session and names the earlier ones in `unanswered`. The server accepts this only while nothing else has arrived in the session of the last change, and ends that session.
+- In every other case there are probably two copies. The server blocks the agent, ends its sessions and warns the owner (code `agent_blocked`). Without a valid signature nobody can cause that.
+- After the owner has approved a key pair, the API key alone is refused everywhere.
+
+**Live messages:** a WebSocket at `/e`, one for each session. Every message of the client is `{session, frame}`, every one of the server `{frame}`. The first contains `{headers}`. After the server has answered `{"type":"open"}`, both sides exchange the messages of `graphql-transport-ws`. Here `n` must rise by exactly 1. If a message is missing or cannot be opened, or a ping stays without answer, the client connects again and loads what is new. Where WebSockets are blocked it asks regularly through `POST /e`.
+
+## What a client checks
+
+- The owner is the key a person has confirmed here, and before a change the former ones from its line.
+- Each entry follows the known end of the chain, and its author was a member at that point.
+- Every hash matches its content, and content is only missing if a purge covers it.
+- Every project key the signed member list names for the client has arrived.
+- Drafts, screenshots and diagrams are valid, both before writing and after reading. The server cannot check that. What is not valid is shown as an error, never as content.
+- New entries are taken over completely or not at all, together with their files. The end must be the one the server names.
+- The server may not fall behind the last entry the client knows, unless a closing entry of the owner explains it.
+- Nobody overwrites what they have not read. Every answer that shows a ticket, draft or diagram completely has a `version_id`: the number of an entry, `-` and the first 16 hex characters of the SHA-256 of the JSON text `["<chain-entry-hash>","<ticket|draft|diagram>","<id>"]`, like `41-1a2b3c4d5e6f7a8b`. For a ticket it is the last entry of the chain at that time, for a draft or diagram the one that saved the version. A number alone would name other content after a restored backup, and an entry alone several objects. A call that changes fields or deletes names it as `expected_version`; the counter `version` of drafts and diagrams is only for reading. The client refuses with `version_conflict` and returns the present state if the value is missing, if it does not belong to such an entry and this object, if the entry is older than the one that created the object, or if a later entry has changed one of these fields (except the column, where the last move wins; for a deletion: anything of the ticket). Lists of tickets without descriptions and of drafts without HTML have none. A screenshot, a review and an approval name the `version_id` of the draft version that was looked at, and are refused if the version with this number is another one. All changes of a batch are one entry, so an answer about something that a later step has changed has no `version_id`. This is a rule of the client, not of the format: the entry itself only names its predecessor.
+
+- Nothing is written to a readable project unless the project directory or a person on this computer allows it.
+
+A client cannot notice the loss of entries it has never seen and that nothing refers to.

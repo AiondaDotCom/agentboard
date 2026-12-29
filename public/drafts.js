@@ -190,7 +190,8 @@
               await json(versionPath(target, draft) + '/approve', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: '{}',
+                // Encrypted projects: the version that was shown here, and no other with its number
+                body: JSON.stringify({ expected_version: draft.version_id }),
               });
               await render(root, target);
             } catch (e) {
@@ -210,6 +211,8 @@
             'draft-caption',
           ),
         );
+        if (draft.error) content.append(element('p', draft.error, 'draft-error'));
+        if (draft.takenOver) content.append(element('p', takenOverDraftNote(draft.takenOver), 'taken-over-note'));
         const stage = element('div', undefined, 'draft-stage');
         const frame = element('iframe');
         frame.title = draft.title;
@@ -222,8 +225,11 @@
         frame.addEventListener('load', () => {
           frame.dataset.previewLoaded = 'true';
         });
+        // The local client has addresses of its own for what cannot send its token
         frame.src =
-          versionPath(target, draft) + '/content?theme=' + state.theme;
+          (draft.contentUrl ?? versionPath(target, draft) + '/content') +
+          '?theme=' +
+          state.theme;
         stage.append(frame);
         content.append(stage);
         content.append(
@@ -249,9 +255,10 @@
               link = element('a'),
               image = element('img');
             link.href =
+              shot.url ??
               versionPath(target, draft) +
-              '/screenshots/' +
-              encodeURIComponent(shot.id);
+                '/screenshots/' +
+                encodeURIComponent(shot.id);
             link.target = '_blank';
             link.rel = 'noopener';
             image.src = link.href;

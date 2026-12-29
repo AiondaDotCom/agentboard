@@ -1,0 +1,56 @@
+/* Additions of the local client for encrypted projects */
+#runtime-status, #audit-panel, #change-admin-key, #logout-btn, .settings-logout,
+label[for="purge-admin-key"], #purge-admin-key { display: none !important; }
+
+.local-badge { color: var(--text-dim); font-size: 12px; white-space: nowrap; }
+.local-problem { position: sticky; top: 0; z-index: 50; padding: 12px 20px; background: #a3162b; color: #fff; font-weight: 600; }
+.local-outdated, .local-restore { display: block; }
+.local-restore { background: #0b5c68; }
+.local-form { display: flex; flex-direction: column; gap: 14px; margin-top: 18px; }
+.local-form[hidden] { display: none; }
+.local-form label, .local-form legend { font-size: 13px; font-weight: 600; }
+.local-form label .dialog-input { margin-top: 6px; }
+.local-form .agent-row-meta { margin: 0; }
+.local-form textarea, .local-comment textarea { min-height: 110px; resize: vertical; font: inherit; }
+.local-comment { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; margin-bottom: 14px; }
+.local-comment textarea { width: 100%; min-height: 70px; }
+.local-projects { display: flex; flex-direction: column; gap: 6px; border: 0; padding: 0; margin: 0; }
+.local-code { display: block; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#local-invitation p { color: var(--text); }
+.local-number { font-size: 34px; font-weight: 700; letter-spacing: 4px; text-align: center; margin: 12px 0; font-variant-numeric: tabular-nums; }
+
+#settings-dialog a { color: var(--accent); }
+
+/* Taking over projects */
+.take-over { max-height: calc(100dvh - 32px); overflow: auto; }
+.take-over:focus { outline: none; }
+.take-over .agent-row-info { flex: 1 1 220px; min-width: 0; }
+.take-over .agent-row-name { overflow-wrap: anywhere; }
+.take-over .agent-row-actions a { text-decoration: none; }
+.take-over .agent-row + .agent-row { margin-top: 8px; }
+.take-over-status { margin-top: 4px; font-size: 12px; }
+dialog.take-over p:not(.agent-row-meta) { color: var(--text); }
+.take-over-messages p { margin: 0 0 10px; overflow-wrap: anywhere; font-size: 13px; }
+dialog.take-over .take-over-failed p:last-child { color: var(--red); }
+.take-over-question { margin: 0; font-weight: 600; }
+.take-over-id { display: block; font-size: 11px; font-weight: 400; color: var(--text-dim); overflow-wrap: anywhere; }
+.take-over-progress { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.take-over-progress progress { width: 100%; accent-color: var(--accent); }
+.take-over-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 14px 16px; font-size: 13px; }
+.local-warning { margin: 0; padding: 10px 12px; border: 1px solid var(--accent); border-radius: var(--radius-sm); font-size: 13px; }
+.local-form .local-warning p, #local-invitation .local-warning p { margin: 8px 0 0; font-size: 13px; color: var(--text); }
+.local-warning div { overflow-wrap: anywhere; }
+.take-over-hint[hidden], .local-warning[hidden], .local-form label[hidden], .local-projects[hidden] { display: none; }
+
+/* Changing and deleting a ticket */
+.edit-ticket { max-height: calc(100dvh - 32px); overflow: auto; }
+dialog.edit-ticket .local-form > p { margin: 0; }
+dialog.edit-ticket .dialog-error { color: var(--red); }
+.edit-ticket-actions { display: flex; gap: 8px; margin-top: 14px; }
+.edit-ticket-actions button { flex: 1; }
+.edit-ticket-present { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.edit-ticket-present ul { margin: 0; padding-left: 18px; }
+.edit-ticket-text { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Encrypted projects have no instructions for columns yet */
+.columns-editor-instruction { display: none; }

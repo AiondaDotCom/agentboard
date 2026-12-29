@@ -23,7 +23,7 @@ try {
   const service = new BoardService(db);
   let adminKey, project, detailTicket, lastRead;
   try {
-    adminKey = service.getOrCreateAdminKey();
+    adminKey = service.resetKey('admin');
     const planner = service.createAgent('architecture-agent');
     const builder = service.createAgent('implementation-agent');
     const reviewer = service.createAgent('review-agent');

@@ -102,7 +102,7 @@ describe('Column instructions – storing', () => {
     const app = express();
     app.use(express.json());
     app.use('/api/projects', createProjectRoutes(service));
-    const key = service.getOrCreateAdminKey();
+    const key = service.resetKey('admin');
     const p = service.createProject('p', '', null, COLUMNS);
 
     const put = await request(app).put(`/api/projects/${p.id}/columns`).send({ columns: WITHOUT_INSTRUCTIONS });

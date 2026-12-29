@@ -1,0 +1,836 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import type Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fingerprint, generateKeyPair, keyId, type PublicKeys } from '../../src/e2e/keys.js';
+import { DEFAULT_COLUMNS } from '../../src/types.js';
+import { OwnerDoor, type NewPasskey } from '../src/owner.js';
+import { ownerStatus } from '../src/owner-projects.js';
+import { LOST, Project, Workspace } from '../src/project.js';
+import { Rescue } from '../src/rescue.js';
+import { ticketViews } from '../src/view.js';
+import { Restore, type ReviewedHead, type ProjectRestore } from '../src/restore.js';
+import { lostChanges } from '../src/after-restore.js';
+import { Invitation, pairAgent } from '../src/pairing.js';
+import { replaceOwner } from '../src/replace-owner.js';
+import { appendEntry, type ChainEntry } from '../../src/e2e/chain.js';
+import { closingOf } from '../../src/e2e/restore.js';
+import { signOwnerLine } from '../../src/e2e/owner-change.js';
+import type { Identity } from '../src/store.js';
+import { ADMIN_KEY, codeOf, TestServer } from './server.js';
+
+// Several computers with real keys, next to all other tests
+vi.setConfig({ testTimeout: 60_000 });
+
+const OLD = 'correct-Horse7battery staple';
+const NEW = 'another-Horse8battery staple';
+let announced: string[] = [];
+let server: TestServer;
+beforeEach(async () => { announced = []; server = await new TestServer().start(); });
+afterEach(async () => { vi.restoreAllMocks(); await server.stop(); });
+
+interface Factors { password: string; phrase: string; passkeys: NewPasskey[] }
+interface Computer { door: OwnerDoor; identity: Identity; workspace: Workspace }
+const newPasskey = (): NewPasskey => ({ credentialId: randomBytes(32).toString('base64'), name: 'Key', prfInput: randomBytes(32).toString('base64'), prf: randomBytes(32).toString('base64') });
+const at = (door: OwnerDoor, identity: Identity): Computer => ({ door, identity, workspace: door.workspaceOf(identity) });
+/** Also what a person runs again after a restore. */
+const init = (name: string): Promise<OwnerDoor> => OwnerDoor.connect(server.store(name), server.address, server.fingerprint, ADMIN_KEY, (text) => { announced.push(text); });
+const enter = async (name: string, { password, phrase }: Factors, file?: unknown): Promise<Computer> => {
+  const door = await init(name);
+  const result = await door.unlock({ password, phrase }, file);
+  return at(door, 'compare' in result ? await door.confirm() : result);
+};
+const setUp = async (): Promise<Computer & { factors: Factors }> => {
+  const door = await init('laptop');
+  const factors = { password: OLD, phrase: (await door.state()).offer?.phrase as string, passkeys: [newPasskey()] };
+  return { ...at(door, await door.protect(factors)), factors };
+};
+const newFactors = (door: OwnerDoor, password: string): Factors => {
+  door.requestChange('keys');
+  return { password, phrase: door.prepareChange(codeOf(announced)).phrase, passkeys: [newPasskey()] };
+};
+const newSplit = async ({ door }: Computer, password = OLD): Promise<Factors> => {
+  door.requestChange('factors');
+  const factors = { password, phrase: door.beginChange(codeOf(announced)).phrase, passkeys: [newPasskey()] };
+  await door.protect(factors);
+  return factors;
+};
+const newKeys = async ({ door }: Computer): Promise<Computer & { factors: Factors }> => {
+  const factors = newFactors(door, NEW);
+  return { ...at(door, await door.change({ ...factors, adminKey: ADMIN_KEY })), factors };
+};
+const numberOnServer = (): number => (JSON.parse(server.db.getSetting('e2e_owner_vault') as string) as { vault: { number: number } }).vault.number;
+
+describe('the split of the master key after a restore', () => {
+  it('Nur die Phrase gewechselt: the computer that is set up stores the current split again, then the old phrase opens nothing', async () => {
+    const laptop = await setUp();
+    const backup = server.backup();
+    const factors = await newSplit(laptop);
+    server.replaceAndRun(backup);
+    // The old session has ended: without "init" only the local copy opens
+    const offline = OwnerDoor.open(server.store('laptop'), () => undefined);
+    const identity = await offline.unlock({ password: OLD, phrase: factors.phrase }) as Identity;
+    await expect(new Restore(offline.workspaceOf(identity)).view()).rejects.toThrow();
+    await enter('laptop', factors);
+    await enter('empty', factors);
+    await expect(enter('other', laptop.factors)).rejects.toThrow();
+  });
+
+  it('Alle Faktoren und die Eigentümerschlüssel gewechselt: the new factors open, and the server has the current split again', async () => {
+    const laptop = await setUp();
+    const backup = server.backup();
+    const changed = await newKeys(laptop);
+    changed.door.lock();
+    server.replaceAndRun(backup);
+    const back = await enter('laptop', changed.factors);
+    expect(fingerprint(back.identity.owner)).toBe(fingerprint(changed.identity.owner));
+    expect((await enter('empty', changed.factors)).identity.owner).toEqual(back.identity.owner);
+    await expect(enter('other', laptop.factors)).rejects.toThrow();
+  });
+
+  it('Ohne eingerichteten Rechner: the recovery file and two new factors are enough, without the file it fails', async () => {
+    const laptop = await setUp();
+    const backup = server.backup();
+    const changed = await newKeys(laptop);
+    const file = changed.door.recoveryFile();
+    server.replaceAndRun(backup);
+    await expect(enter('empty', changed.factors)).rejects.toThrow();
+    const back = await enter('empty', changed.factors, file);
+    expect(back.identity.owner).toEqual(changed.identity.owner);
+    await enter('second', changed.factors);
+  });
+
+  it.each([1, 2])('Backup mit Aufteilung 1: two splits from the same one are a conflict, whatever their numbers (%i changes)', async (changes) => {
+    const laptop = await setUp();
+    await enter('office', laptop.factors);
+    const backup = server.backup();
+    let atLaptop = laptop.factors;
+    for (let count = 0; count < changes; count++) atLaptop = await newSplit(laptop);
+    server.replaceAndRun(backup);
+    const atOffice = await newSplit(await enter('office', laptop.factors));
+
+    const door = await init('laptop');
+    const before = server.db.getSetting('e2e_owner_vault');
+    expect((await door.state()).warning).toMatch(/two places/);
+    const back = await enter('laptop', atLaptop);
+    // Kept, nothing replaced
+    expect(server.db.getSetting('e2e_owner_vault')).toBe(before);
+    await expect(back.door.change({ ...newFactors(back.door, NEW), adminKey: ADMIN_KEY })).rejects.toThrow(/two places/);
+    const number = numberOnServer();
+    const both = await newSplit(back, NEW);
+    expect(numberOnServer()).toBeGreaterThan(Math.max(number, changes + 1));
+    expect((await back.door.state()).warning).toBeNull();
+    await enter('empty', both);
+    for (const former of [laptop.factors, atLaptop, atOffice]) await expect(enter('other', former)).rejects.toThrow();
+  });
+
+  it('Aufteilung im Konflikt: the factors of the other one open as well', async () => {
+    const laptop = await setUp();
+    await enter('office', laptop.factors);
+    const backup = server.backup();
+    await newSplit(laptop);
+    server.replaceAndRun(backup);
+    const atOffice = await newSplit(await enter('office', laptop.factors), NEW);
+    const back = await enter('laptop', atOffice);
+    const both = await newSplit(back, NEW);
+    await enter('empty', both);
+  });
+});
+
+describe('earlier owner keys after a restore', () => {
+  it('Dieb mit altem Eigentümerschlüssel: cannot confirm the earlier key against a computer that knows the current one', async () => {
+    const laptop = await setUp();
+    const { id } = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+    const backup = server.backup();
+    const changed = await newKeys(laptop);
+    const project = await changed.workspace.open(id);
+    await project.changeOwner(new Set(project.state.list?.members.map(({ keys }) => keyId(keys))), project.state.head);
+    server.replaceAndRun(backup);
+    // The thief has the old factors and even the admin key
+    await enter('thief', laptop.factors);
+    await expect(enter('laptop', changed.factors)).rejects.toThrow(/earlier keys of the owner/);
+    // A new run of the command ends the access of the thief, and the current keys count again
+    server.replaceAndRun(backup);
+    const back = await enter('laptop', changed.factors);
+    const view = await new Restore(back.workspace).view();
+    expect(view.projects).toMatchObject([{ id, problem: null, open: true }]);
+  });
+});
+
+describe('an agent that returns after the owner has new keys', () => {
+  it('Agent offline bei Abschluss und Schlüsselwechsel: the alarm ends after confirming, his entries are kept aside, and an old key cannot close', async () => {
+    const laptop = await setUp();
+    const { id } = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+    const hermes = await server.agent(laptop.workspace, 'Hermes', [id]);
+    await (await hermes.open(id)).createTicket({ title: 'Before' });
+    const backup = server.backup();
+    await (await hermes.open(id)).createTicket({ title: 'Lost' });
+    server.replaceAndRun(backup);
+    let back = await enter('laptop', laptop.factors);
+    const [found] = (await new Restore(back.workspace).view()).projects;
+    await new Restore(back.workspace).close(id, { head: found?.head as ReviewedHead });
+    const oldKeys = back.identity.keys;
+    back = await newKeys(back);
+    const project = await back.workspace.open(id);
+    await project.changeOwner(new Set(project.state.list?.members.map(({ keys }) => keyId(keys))), project.state.head);
+    await project.createTicket({ title: 'Goes on' });
+
+    // Pairing again confirms the new owner, and gives him check access first
+    const { store } = hermes;
+    await expect(new Workspace(store.requireIdentity(), store).open(id)).rejects.toThrow();
+    // His access has ended, so he cannot ask for the new keys
+    await expect(replaceOwner(store, () => Promise.resolve(fingerprint(back.identity.owner)))).rejects.toThrow();
+    const invitation = new Invitation(back.workspace, { id: hermes.identity.agentId as string, name: 'Hermes' }, []);
+    await invitation.start();
+    await expect(pairAgent(store, invitation.code, () => undefined, 10)).rejects.toThrow(/terminal/);
+    const paired = pairAgent(store, invitation.code, () => undefined, 10, () => Promise.resolve(fingerprint(back.identity.owner)));
+    paired.catch(() => undefined);
+    await expect.poll(() => invitation.check()).not.toBeNull();
+    await invitation.approve();
+    const returned = new Workspace(await paired, store);
+    await new Restore(back.workspace).grant(hermes.identity.agentId as string, [id]);
+    expect(keyId(returned.identity.owner)).toBe(keyId(back.identity.owner));
+    await returned.refresh().catch(() => undefined);
+    expect(lostChanges(store).flatMap(({ changes }) => changes.map(({ kind }) => kind))).toEqual(['ticket.create']);
+
+    // Whoever has the former key cannot sign a closing entry any more
+    const { head, epoch } = project.state;
+    const number = (project.state.closing?.number ?? 0) + 1;
+    const { set } = await back.workspace.api.call<{ set: string }>('GET', '/restore');
+    const forged = appendEntry(head, { projectId: id, epoch, time: Date.now(), operationId: 'forged', changes: [{ kind: 'restore.close', objectId: id }], closing: { number, set, dropped: [], lost: [], purges: [] } } as never, oldKeys);
+    await expect(back.workspace.api.call('POST', `/projects/${id}/entries`, { entry: forged, contents: [{}], keys: [], files: [] })).rejects.toThrow();
+    expect((await back.workspace.open(id)).state.head).toEqual(head);
+  });
+});
+
+describe('two confirmed histories with deletions of a former owner key', () => {
+  /** The server has the second history. The first one comes from a computer that was switched off. */
+  const twice = async (): Promise<{ back: Computer; early: Workspace; id: string; x: string; y: string }> => {
+    const laptop = await setUp();
+    const project = await laptop.workspace.create('Unknown at the change', '', DEFAULT_COLUMNS);
+    const { id } = project;
+    const [x, y] = [await project.createTicket({ title: 'X', description: 'Text' }), await project.createTicket({ title: 'Y' })];
+    const start = project.state.head.seq;
+    const backup = server.backup();
+    const history = async (title: string, ticket: string): Promise<Computer> => {
+      server.replaceAndRun(backup);
+      const at = await enter('laptop', laptop.factors);
+      const found = (await new Restore(at.workspace).view()).projects.find((each) => each.id === id);
+      const open = await new Restore(at.workspace).close(id, { head: found?.head as ReviewedHead });
+      await open.createTicket({ title });
+      await open.deleteTicket(ticket);
+      await open.purgeTicket(ticket, open.state.head);
+      return at;
+    };
+    await history('Only in the first', x);
+    const copy = server.store('early');
+    fs.cpSync(laptop.workspace.store.directory, copy.directory, { recursive: true });
+    // Nobody remembers the first one
+    laptop.workspace.store.shorten(id, start, () => undefined);
+    const back = await newKeys(await history('Only in the second', y));
+    copy.saveIdentity(back.identity);
+    const early = new Workspace(back.identity, copy);
+    await early.open(id).catch(() => undefined);
+    return { back, early, id, x, y };
+  };
+  const titlesOf = (project: Project): string[] => ticketViews(project).map(({ title }) => title).sort();
+  const viewOf = async ({ workspace }: Computer, id: string): Promise<ProjectRestore> => (await new Restore(workspace).view()).projects.find((project) => project.id === id) as ProjectRestore;
+
+  it('Beide Löschaufträge ablehnen: neither history can be chosen, it goes on from the last common entry, and both computers follow', async () => {
+    const { back, early, id, x, y } = await twice();
+    const restore = new Restore(back.workspace);
+    const view = await viewOf(back, id);
+    expect(view).toMatchObject({ formerOwner: true, back: { takeover: null }, orders: [{ certain: false }, { certain: false }] });
+    // The closing entry before the deletion is signed with the former key as well
+    expect(view.histories.map(({ disputed }) => disputed.map(({ closing }) => closing !== null))).toEqual([[true, false], [true, false]]);
+    const { head } = view;
+    for (const { hash } of view.histories) await expect(restore.choose(id, hash)).rejects.toThrow(/may be forged/);
+    await expect(restore.choose(id, 'a'.repeat(64))).rejects.toThrow(/not there any more/);
+    await expect(restore.close(id, { head: head as never })).rejects.toThrow(/earlier owner keys/);
+    await expect(restore.close(id, { head: head as never, confirmOwner: true })).rejects.toThrow(/may be forged/);
+
+    await restore.choose(id, view.back?.hash as string);
+    const chosen = await viewOf(back, id);
+    expect(chosen).toMatchObject({ head: { hash: view.back?.hash }, back: null });
+    // Somebody else writes between the change to the new keys and the closing entry
+    const { changeOwner } = Project.prototype;
+    const changed = vi.spyOn(Project.prototype, 'changeOwner').mockImplementation(async function (this: Project, ...given) {
+      await changeOwner.apply(this, given);
+      (this.entries as ChainEntry[]).push({ ...this.entries.at(-1) as ChainEntry, prev: 'a'.repeat(64) });
+    });
+    await expect(restore.close(id, { head: chosen.head as never, confirmOwner: true })).rejects.toThrow(/changed since you looked at it/);
+    changed.mockRestore();
+    // The project belongs to the new keys now, and the owner looks again
+    const project = await restore.close(id, { head: (await viewOf(back, id)).head as never });
+    expect(project.state.closing?.number).toBe(2);
+    const { closing } = project.entries.at(-1)?.changes[0] ?? {};
+    expect(closing?.dropped).toHaveLength(2);
+    expect(closing?.purges).toEqual([]);
+    for (const { identity, store } of [back.workspace, early]) {
+      const copy = await new Workspace(identity, store).open(id);
+      expect(titlesOf(copy)).toEqual(['X', 'Y']);
+      expect(copy.text(copy.state.tickets.get(x)?.sealed['description'], 'ticket', x, 'description')).toBe('Text');
+      expect(copy.warning).toBeNull();
+    }
+    expect((await new Rescue(back.workspace).view(id)).tickets.map(({ title }) => title)).toEqual(expect.arrayContaining(['Only in the first', 'Only in the second']));
+    await project.createTicket({ title: 'Goes on' });
+    expect(project.state.tickets.has(y)).toBe(true);
+  });
+
+  it.each(['one history', 'two histories'])('Abgelehnter Auftrag vor der Abzweigung, %s: it goes on from the entry before the first one, and another computer brings the content back', async (kind) => {
+    const laptop = await setUp();
+    const project = await laptop.workspace.create('Stolen key', '', DEFAULT_COLUMNS);
+    const { id } = project;
+    const all: string[] = [];
+    for (const title of ['X', 'Y', 'Z']) all.push(await project.createTicket({ title, description: `Text of ${title}` }));
+    const [x, y, z] = all as [string, string, string];
+    // This computer has seen nothing of the deletions
+    const older = server.store('older');
+    fs.cpSync(laptop.workspace.store.directory, older.directory, { recursive: true });
+    const purge = async (open: Project, ticket: string): Promise<void> => { await open.deleteTicket(ticket); await open.purgeTicket(ticket, open.state.head); };
+    await purge(project, z);
+    let at: Computer = laptop;
+    let first: ReturnType<typeof laptop.workspace.store.entries> = [];
+    if (kind === 'two histories') {
+      const backup = server.backup();
+      const start = project.state.head.seq;
+      for (const ticket of [x, y]) {
+        first = laptop.workspace.store.entries(id);
+        laptop.workspace.store.shorten(id, start, () => undefined);
+        server.replaceAndRun(backup);
+        at = await enter('laptop', laptop.factors);
+        const { head } = await viewOf(at, id);
+        await purge(await new Restore(at.workspace).close(id, { head: head as never }), ticket);
+      }
+    }
+    const back = await newKeys(at);
+    const restore = new Restore(back.workspace);
+    if (first.length > 0) await back.workspace.api.call('POST', `/restore/projects/${id}/entries`, { entries: first });
+    older.saveIdentity(back.identity);
+    const other = new Workspace(back.identity, older);
+
+    const view = await viewOf(back, id);
+    expect(view.histories).toHaveLength(kind === 'two histories' ? 2 : 1);
+    const order = view.orders.reduce((a, b) => (a.seq < b.seq ? a : b));
+    expect(view.back?.seq).toBe(order.seq - 1);
+    // The one before the split, and the last common entry if each history has another one
+    expect(view.steps.map((step) => step.order)).toEqual(kind === 'two histories' ? [order.hash, null] : [order.hash]);
+    await restore.choose(id, view.back?.hash as string);
+    // Nothing of it comes back by itself, and the content is named until a computer brings it
+    expect(await viewOf(back, id)).toMatchObject({ head: { hash: view.back?.hash }, back: null, missing: [{ ticketId: z }] });
+    await new Restore(other).view();
+    const chosen = await viewOf(back, id);
+    expect(chosen).toMatchObject({ head: { hash: view.back?.hash }, missing: [] });
+    const closed = await restore.close(id, { head: chosen.head as never, confirmOwner: true });
+    // The mark of the deletion came before the order
+    await closed.restoreTicket(z);
+    for (const { identity, store } of [back.workspace, other]) {
+      const copy = await new Workspace(identity, store).open(id);
+      expect(titlesOf(copy)).toEqual(['X', 'Y', 'Z']);
+      expect(all.map((ticket) => copy.text(copy.state.tickets.get(ticket)?.sealed['description'], 'ticket', ticket, 'description'))).toEqual(['Text of X', 'Text of Y', 'Text of Z']);
+    }
+  });
+
+  it('Abgelehnter Auftrag nach einem bestätigten: it goes on from the entry before the first refused one', async () => {
+    const laptop = await setUp();
+    const project = await laptop.workspace.create('Two orders', '', DEFAULT_COLUMNS);
+    const { id } = project;
+    const [x, y] = [await project.createTicket({ title: 'X' }), await project.createTicket({ title: 'Y' })];
+    for (const ticket of [x, y]) {
+      await project.createTicket({ title: `Before ${ticket === x ? 'X' : 'Y'}` });
+      await project.deleteTicket(ticket);
+      await project.purgeTicket(ticket, project.state.head);
+    }
+    const back = await newKeys(laptop);
+    const restore = new Restore(back.workspace);
+    const view = await viewOf(back, id);
+    const [first, second, ...more] = view.steps;
+    expect(more).toEqual([]);
+    expect(view.back?.hash).toBe(first?.hash);
+    const orders = [first?.order as string];
+    // Not the state before the confirmed one, and not without a decision about it
+    await expect(restore.choose(id, first?.hash as string, orders)).rejects.toThrow(/not there any more/);
+    await expect(restore.choose(id, second?.hash as string)).rejects.toThrow(/not there any more/);
+    await restore.choose(id, second?.hash as string, orders);
+    const { head, histories } = await viewOf(back, id);
+    expect(head?.hash).toBe(second?.hash);
+    expect(histories.find(({ current }) => current)?.orders).toEqual(orders);
+    await expect(restore.close(id, { head: head as never, confirmOwner: true, acceptLost: true })).rejects.toThrow(/may be forged/);
+    const closed = await restore.close(id, { head: head as never, confirmOwner: true, orders, acceptLost: true });
+    expect([closed.state.tickets.has(x), closed.state.tickets.has(y)]).toEqual([false, true]);
+    expect(titlesOf(closed)).toEqual(['Before X', 'Before Y']);
+  });
+
+  it('Löschaufträge ohne Rücksicherung: the change of the owner keys waits until each of them was decided', async () => {
+    const laptop = await setUp();
+    const project = await laptop.workspace.create('Never restored', '', DEFAULT_COLUMNS);
+    const { id } = project;
+    const ticket = await project.createTicket({ title: 'X' });
+    const back = await newKeys(laptop);
+    const restore = new Restore(back.workspace);
+    await expect(restore.requireUndisputed(id)).resolves.toBeUndefined();
+    // Whoever has the former key deletes
+    const thief = new Workspace(laptop.identity, server.store('thief'));
+    server.service.e2e.storeOwner(laptop.identity.owner, null);
+    const stolen = await thief.open(id);
+    await stolen.deleteTicket(ticket);
+    await stolen.purgeTicket(ticket, stolen.state.head);
+    server.service.e2e.storeOwner(back.identity.owner, signOwnerLine(back.identity.keys, back.identity.former ?? []));
+    server.service.e2e.checkAgain();
+
+    await expect(restore.requireUndisputed(id)).rejects.toThrow(/may be forged/);
+    const view = await viewOf(back, id);
+    expect(view).toMatchObject({ open: false, formerOwner: true, orders: [{ certain: false }] });
+    const decision = { head: view.head as never, confirmOwner: true };
+    await expect(restore.close(id, decision)).rejects.toThrow(/may be forged/);
+    const closed = await restore.close(id, { ...decision, orders: view.histories[0]?.orders });
+    expect(closed.warning).toBeNull();
+    expect(titlesOf(closed)).toEqual([]);
+    await expect(restore.requireUndisputed(id)).resolves.toBeUndefined();
+  });
+
+  it('Aufträge des gewünschten Verlaufs bestätigen: only then it can be chosen, and the other order has no effect', async () => {
+    const { back, id, x, y } = await twice();
+    const restore = new Restore(back.workspace);
+    const view = await viewOf(back, id);
+    // Not even the history the server has now
+    await expect(restore.requireUndisputed(id)).rejects.toThrow(/may be forged/);
+    const { hash, orders } = view.histories.find(({ current }) => !current) as ProjectRestore['histories'][number];
+    await restore.choose(id, hash, orders);
+    await expect(restore.requireUndisputed(id)).rejects.toThrow(/may be forged/);
+    const { head } = await viewOf(back, id);
+    const project = await restore.close(id, { head: head as never, confirmOwner: true, orders });
+    expect([project.state.tickets.has(x), project.state.tickets.has(y)]).toEqual([false, true]);
+    expect(titlesOf(project)).toEqual(['Only in the first', 'Y']);
+    // On the server the content is gone only now
+    expect(JSON.stringify(server.db.e2e.entries(id, 0, 200).flatMap(({ entry, contents }) => entry.changes.flatMap(({ objectId }, index) => (objectId === x ? [contents[index]] : []))))).not.toContain('"ct"');
+  });
+});
+
+it.each([false, true])('Anderer Rechner des Eigentümers: is a member after the restore only if it was compared (%s)', async (isCompared) => {
+  const laptop = await setUp();
+  const { id } = await laptop.workspace.create('Shared', '', DEFAULT_COLUMNS);
+  const office = await enter('office', laptop.factors);
+  await office.workspace.join(await office.workspace.refresh());
+  const start = server.backup();
+  server.replaceAndRun(start);
+  const back = await enter('laptop', laptop.factors);
+  const restore = new Restore(back.workspace);
+  const [at] = (await restore.view()).projects;
+  const key = keyId(office.identity.computer?.keys.publicKeys as PublicKeys);
+  expect(at?.computers.map((computer) => computer.key)).toContain(key);
+  const closed = await restore.close(id, { head: at?.head as never, computers: isCompared ? [key] : [] });
+  expect(closed.state.list?.members.some(({ keys }) => keyId(keys) === key)).toBe(isCompared);
+  expect(closed.state.wrappedKeys.has(`${String(closed.state.epoch)}/${key}`)).toBe(isCompared);
+});
+
+it('Gefälschter Verlauf mit dem alten Schlüssel, Löschaufträge für alle Tickets: none of them counts, everything stays, and it cannot be chosen', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('Attacked', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const hermes = await server.agent(laptop.workspace, 'Hermes', [id]);
+  const tickets = [await project.createTicket({ title: 'X', description: 'Text of X' }), await project.createTicket({ title: 'Y', description: 'Text of Y' })];
+  await project.addComment(tickets[0] as string, 'Comment on X');
+  await hermes.open(id);
+  const start = server.backup();
+  const back = await newKeys(laptop);
+  const real = await back.workspace.open(id);
+  await real.changeOwner(new Set(), real.state.head);
+  await real.createTicket({ title: 'Real work' });
+  const backup = server.backup();
+
+  // With the old key: a closing entry, a mark and an order for every ticket, and something useful in between
+  server.replace(start);
+  server.db.restores.open(id);
+  server.service.e2e.checkAgain();
+  const thief = new Workspace({ ...laptop.identity, credential: server.service.signIn(ADMIN_KEY) as string }, server.store('thief'));
+  const [at] = (await new Restore(thief).view()).projects;
+  const forged = await new Restore(thief).close(id, { head: at?.head as never });
+  const useful = await forged.createTicket({ title: 'Useful' });
+  for (const ticket of tickets) {
+    await forged.deleteTicket(ticket);
+    await forged.purgeTicket(ticket, forged.state.head);
+  }
+  const delivered = { entries: thief.store.entries(id), keys: forged.past.keys() };
+
+  server.replaceAndRun(backup);
+  const owner = await enter('laptop', back.factors);
+  await owner.workspace.api.call('POST', `/restore/projects/${id}/entries`, delivered);
+  const restore = new Restore(owner.workspace);
+  const viewOf = async (): Promise<ProjectRestore> => (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+  const view = await viewOf();
+  expect(view.histories).toHaveLength(2);
+  const wrong = view.histories.find(({ current }) => !current) as ProjectRestore['histories'][number];
+  expect(view.histories.find(({ current }) => current)).toMatchObject({ orders: [], disputed: [] });
+  // Each is named with its title, as one that may be forged
+  expect(view.orders.map(({ certain, tickets: named }) => [certain, ...named.map(({ title }) => title)]).sort()).toEqual([[false, 'X'], [false, 'Y']]);
+  expect(wrong.disputed.map(({ closing, tickets: named }) => [closing !== null, named.length])).toEqual([[true, 0], [false, 1], [false, 1]]);
+  await expect(restore.choose(id, wrong.hash)).rejects.toThrow(/may be forged/);
+  for (const left of wrong.orders) await expect(restore.choose(id, wrong.hash, wrong.orders.filter((hash) => hash !== left))).rejects.toThrow(/may be forged/);
+
+  const closed = await restore.close(id, { head: view.head as never });
+  expect(ticketViews(closed).map(({ title, description }) => [title, description]).sort()).toEqual([['Real work', ''], ['X', 'Text of X'], ['Y', 'Text of Y']]);
+  expect(closingOf(closed.entries.at(-1) as ChainEntry)).toMatchObject({ purges: [] });
+  const contentsOf = (all: ReturnType<typeof hermes.store.entries>): unknown[] => all.flatMap(({ entry, contents }) => contents.filter((_, index) => entry.changes[index]?.kind === 'ticket.create' || entry.changes[index]?.kind === 'comment.create'));
+  // On the server, in the copy of the owner and in the one of the agent, who has followed
+  const invitation = new Invitation(owner.workspace, { id: hermes.identity.agentId as string, name: 'Hermes' }, [id]);
+  await invitation.start();
+  const paired = pairAgent(hermes.store, invitation.code, () => undefined, 10, () => Promise.resolve(fingerprint(owner.identity.owner)));
+  paired.catch(() => undefined);
+  await expect.poll(() => invitation.check()).not.toBeNull();
+  await invitation.approve();
+  const agent = await new Workspace(await paired, hermes.store).open(id);
+  expect(ticketViews(agent).map(({ title }) => title).sort()).toEqual(['Real work', 'X', 'Y']);
+  for (const all of [server.db.e2e.entries(id, 0, 200), owner.workspace.store.entries(id), hermes.store.entries(id)]) {
+    expect(contentsOf(all)).toHaveLength(4);
+    expect(contentsOf(all)).not.toContain(null);
+  }
+  // The other changes of the forged history can still be read and saved
+  const rescue = new Rescue(owner.workspace);
+  expect((await rescue.view(id)).tickets.map(({ title }) => title)).toContain('Useful');
+  expect(ticketViews(await rescue.bring(await rescue.view(id), 'Saved', [useful])).map(({ title }) => title)).toEqual(['Useful']);
+});
+
+it('Löschauftrag bestätigt, späteren Abschluss abgelehnt: both are decided one by one in the same way', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('Mixed', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const x = await project.createTicket({ title: 'X' });
+  await project.deleteTicket(x);
+  await project.purgeTicket(x, project.state.head);
+  await project.createTicket({ title: 'Kept' });
+  server.replaceAndRun(server.backup());
+  const at = await enter('laptop', laptop.factors);
+  const head = async (of: Computer): Promise<ProjectRestore> => (await new Restore(of.workspace).view()).projects.find((each) => each.id === id) as ProjectRestore;
+  await new Restore(at.workspace).close(id, { head: (await head(at)).head as never });
+  const back = await newKeys(at);
+  const restore = new Restore(back.workspace);
+  const { steps, histories } = await head(back);
+  expect(steps.map(({ order }) => order)).toEqual(histories[0]?.disputed.map(({ hash }) => hash));
+  expect(histories[0]?.disputed.map(({ closing }) => closing !== null)).toEqual([false, true]);
+  const [purge, closing] = steps;
+  const orders = [purge?.order as string];
+  await expect(restore.choose(id, closing?.hash as string)).rejects.toThrow(/not there any more/);
+  await restore.choose(id, closing?.hash as string, orders);
+  const closed = await restore.close(id, { head: (await head(back)).head as never, confirmOwner: true, orders });
+  expect(ticketViews(closed).map(({ title }) => title)).toEqual(['Kept']);
+  expect(closed.state.tickets.has(x)).toBe(false);
+});
+
+describe('a project key that is gone', () => {
+  it('Der Projektschlüssel von Epoche 3 fehlt: after giving it up, a new agent and new owner keys get all others', async () => {
+    const laptop = await setUp();
+    const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+    const { id } = project;
+    await project.createTicket({ title: 'First epoch' });
+    const own = project.state.list?.members ?? [];
+    // Each removal starts a new epoch
+    for (const title of ['Second epoch', 'Third epoch', 'Fourth epoch']) {
+      await project.setMembers([...own, { agentId: `agent-${title}`, name: title, keys: generateKeyPair().publicKeys }]);
+      await project.setMembers(own);
+      await project.createTicket({ title });
+    }
+    expect(project.state.epoch).toBe(4);
+    const backup = server.backup();
+    server.replaceAndRun(backup);
+    (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM e2e_wrapped_keys WHERE epoch = 3').run();
+    const { store } = laptop.workspace;
+    store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as { epoch: number }[]).filter(({ epoch }) => epoch !== 3));
+
+    let back = await enter('laptop', laptop.factors);
+    const restore = new Restore(back.workspace);
+    const [found] = (await restore.view()).projects;
+    expect(found).toMatchObject({ missing: [], missingEpochs: [3], problem: null });
+    const head = found?.head as ReviewedHead;
+    await expect(restore.close(id, { head })).rejects.toThrow(/Content is missing/);
+    await restore.close(id, { head, acceptLost: true });
+    const titles = async (workspace: Workspace): Promise<string[]> => {
+      const copy = await workspace.open(id);
+      return [...copy.state.tickets.values()].map((ticket) => copy.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'));
+    };
+    const wanted = ['First epoch', 'Second epoch', LOST, 'Fourth epoch'];
+    expect(await titles(back.workspace)).toEqual(wanted);
+
+    const hermes = await server.agent(back.workspace, 'Hermes', [id]);
+    expect(await titles(hermes)).toEqual(wanted);
+    back = await newKeys(back);
+    const open = await back.workspace.open(id);
+    await open.changeOwner(new Set(open.state.list?.members.map(({ keys }) => keyId(keys))), open.state.head);
+    await open.createTicket({ title: 'Goes on' });
+    expect(await titles(back.workspace)).toEqual([...wanted, 'Goes on']);
+    expect(open.warning).toBeNull();
+  });
+});
+
+it('Projektschlüssel fehlt in einem Projekt der früheren Eigentümerschlüssel: the owner accepts the loss there, and the change of the keys does not stay stuck', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  await project.createTicket({ title: 'First epoch' });
+  const own = project.state.list?.members ?? [];
+  await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+  await project.setMembers(own);
+  await project.createTicket({ title: 'Second epoch' });
+  const back = await newKeys(laptop);
+  (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM e2e_wrapped_keys WHERE epoch = 1').run();
+  const { store } = back.workspace;
+  store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as { epoch: number }[]).filter(({ epoch }) => epoch !== 1));
+
+  const restore = new Restore(back.workspace);
+  await expect(restore.requireUndisputed(id)).rejects.toThrow(/A project key is missing/);
+  const found = (await restore.view()).projects.find((each) => each.id === id);
+  expect(found).toMatchObject({ formerOwner: true, missingEpochs: [1] });
+  const decision = { head: found?.head as ReviewedHead, confirmOwner: true };
+  await expect(restore.close(id, decision)).rejects.toThrow(/Content is missing/);
+  const closed = await restore.close(id, { ...decision, acceptLost: true });
+  expect(closed.warning).toBeNull();
+  expect(closed.entries.at(-2)?.changes[0]).toMatchObject({ kind: 'owner.change', epochs: [1] });
+  await closed.createTicket({ title: 'Goes on' });
+  const copy = await new Workspace(back.identity, store).open(id);
+  expect([...copy.state.tickets.values()].map((ticket) => copy.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'))).toEqual([LOST, 'Second epoch', 'Goes on']);
+  await expect(restore.requireUndisputed(id)).resolves.toBeUndefined();
+});
+
+describe('two owner keys after the same backup', () => {
+  /** Each computer has new keys and a project the other one cannot read. The server has the ones of the office. */
+  const twice = async (): Promise<{ laptop: Computer & { factors: Factors }; office: Computer & { factors: Factors }; ids: Record<'before' | 'laptop' | 'office', string> }> => {
+    const first = await setUp();
+    const before = (await first.workspace.create('Before', '', DEFAULT_COLUMNS)).id;
+    await enter('office', first.factors);
+    const backup = server.backup();
+    const laptop = await newKeys(first);
+    const atLaptop = (await laptop.workspace.create('Laptop', '', DEFAULT_COLUMNS)).id;
+    server.replaceAndRun(backup);
+    const office = await newKeys(await enter('office', first.factors));
+    const atOffice = (await office.workspace.create('Office', '', DEFAULT_COLUMNS)).id;
+    return { laptop, office, ids: { before, laptop: atLaptop, office: atOffice } };
+  };
+  const nameOf = async (workspace: Workspace, id: string): Promise<string> => {
+    const project = await workspace.open(id);
+    return project.text(project.state.sealed['name'], 'project', id, 'name');
+  };
+  const joinBoth = async (at: Computer, other: Factors, keep: 'own' | 'other'): Promise<Computer & { factors: Factors }> => {
+    at.door.requestChange('join');
+    const { phrase } = await at.door.beginJoin(codeOf(announced), other, keep);
+    const factors = { password: 'joined-Horse9battery staple', phrase, passkeys: [newPasskey()] };
+    const identity = await at.door.join({ ...factors, adminKey: ADMIN_KEY });
+    return { door: at.door, identity, workspace: at.door.workspaceOf(identity), factors };
+  };
+
+  it.each(['own', 'other'] as const)('Zwei Aufteilungen mit verschiedenen Eigentümerschlüsseln: joined, both projects can be read and changed to the chosen key (%s)', async (keep) => {
+    const { laptop, office, ids } = await twice();
+    const vault = server.db.getSetting('e2e_owner_vault');
+    const door = await init('laptop');
+    expect((await door.state()).warning).toMatch(/new owner keys were made in two places/);
+    const back = await enter('laptop', laptop.factors);
+    const { warning, passkeys } = await back.door.state();
+    expect(warning).toMatch(/new owner keys were made in two places/);
+    // Joining needs two factors of each
+    expect(passkeys.map(({ credentialId }) => credentialId)).toEqual([...laptop.factors.passkeys, ...office.factors.passkeys].map(({ credentialId }) => credentialId));
+    // With one of them alone: the own project opens, the other one is named
+    expect((await ownerStatus(back.workspace)).projects.filter(({ problem }) => problem !== null).map(({ id }) => id)).toContain(ids.office);
+    await expect(back.door.change({ ...newFactors(back.door, NEW), adminKey: ADMIN_KEY })).rejects.toThrow(/two places/);
+    await expect(newSplit(back)).rejects.toThrow(/two places/);
+    expect(server.db.getSetting('e2e_owner_vault')).toBe(vault);
+
+    back.door.requestChange('join');
+    await expect(back.door.beginJoin(codeOf(announced), laptop.factors, keep)).rejects.toThrow();
+    const both = await joinBoth(back, office.factors, keep);
+    expect(fingerprint(both.identity.owner)).toBe(fingerprint((keep === 'own' ? laptop : office).identity.owner));
+    await new Restore(both.workspace).view();
+    expect([await nameOf(both.workspace, ids.laptop), await nameOf(both.workspace, ids.office)]).toEqual(['Laptop', 'Office']);
+    const open = (await ownerStatus(both.workspace)).projects.filter((project) => project.open);
+    expect(open.map(({ id }) => id).sort()).toEqual([ids.before, ids[keep === 'own' ? 'office' : 'laptop']].sort());
+    const other = await both.workspace.open(ids[keep === 'own' ? 'office' : 'laptop']);
+    await other.changeOwner(new Set(other.state.list?.members.map(({ keys }) => keyId(keys))), other.state.head);
+    expect(other.warning).toBeNull();
+    // A new computer gets everything with the new factors, and the ones of either split open nothing
+    const fresh = await enter('empty', both.factors);
+    expect([await nameOf(fresh.workspace, ids.laptop), await nameOf(fresh.workspace, ids.office)]).toEqual(['Laptop', 'Office']);
+    for (const factors of [laptop.factors, office.factors]) await expect(enter('late', factors)).rejects.toThrow();
+  });
+
+  it('Nur eine Aufteilung lässt sich entsperren: her keys go on after forget-owner, and the other copy can still be joined later', async () => {
+    const { laptop, office, ids } = await twice();
+    await enter('laptop', laptop.factors);
+    server.service.ownerKeys.forget();
+    const door = await init('laptop');
+    const computer = server.store('laptop').read('computer.json');
+    const { password, phrase } = laptop.factors;
+    expect(await door.unlock({ password, phrase })).toEqual({ compare: fingerprint(laptop.identity.owner), without: [expect.objectContaining({ id: ids.office })] });
+    // Nothing is replaced without an explicit yes
+    await expect(door.confirm()).rejects.toThrow(ids.office);
+    expect(server.service.e2e.getOwner()).toBeNull();
+    let back = at(door, await door.confirm(true));
+    expect(server.store('laptop').read('computer.json')).toEqual(computer);
+    // Later nothing is asked any more: the server names these keys again
+    expect(await (await init('laptop')).unlock({ password, phrase })).toHaveProperty('keys');
+    await new Restore(back.workspace).view();
+    expect(await nameOf(back.workspace, ids.laptop)).toBe('Laptop');
+    await expect(back.workspace.open(ids.office)).rejects.toThrow();
+    back = await joinBoth(back, office.factors, 'own');
+    expect(await nameOf(back.workspace, ids.office)).toBe('Office');
+    await expect(back.door.beginJoin('000000', office.factors, 'own')).rejects.toThrow(/no other owner keys/);
+    await expect(back.door.join({ ...laptop.factors, adminKey: ADMIN_KEY })).rejects.toThrow(/from the beginning/);
+  });
+});
+
+describe('a restore that was finished with a former owner key', () => {
+  /** The server cuts the project, a thief with the former key ends a restore there, and nobody has restored anything. */
+  const stolen = async (): Promise<{ back: Computer; hermes: Workspace; id: string; hash: string }> => {
+    const laptop = await setUp();
+    const { id } = await laptop.workspace.create('Cut', '', DEFAULT_COLUMNS);
+    const hermes = await server.agent(laptop.workspace, 'Hermes', [id]);
+    await (await hermes.open(id)).createTicket({ title: 'T1' });
+    const cut = server.backup();
+    await (await hermes.open(id)).createTicket({ title: 'T2' });
+    // The computer is lost: the next one has nothing of this
+    server.replace(cut);
+    server.db.restores.open(id);
+    server.service.e2e.checkAgain();
+    const thief = new Workspace({ ...laptop.identity, credential: server.service.signIn(ADMIN_KEY) as string }, server.store('thief'));
+    const { head } = (await new Restore(thief).view()).projects[0] as ProjectRestore;
+    const closed = await new Restore(thief).close(id, { head: head as never });
+    const { hash } = closed.state.head;
+    fs.rmSync(server.store('laptop').directory, { recursive: true, force: true });
+    const back = await newKeys(await enter('fresh', laptop.factors));
+    return { back, hermes, id, hash };
+  };
+
+  it('Abschluss mit gestohlenem Schlüssel: is shown without an open restore, and has to be confirmed by itself before the keys change', async () => {
+    const { back, id, hash } = await stolen();
+    const restore = new Restore(back.workspace);
+    const status = await ownerStatus(back.workspace);
+    expect(status.projects.find((project) => project.id === id)?.disputed).toMatchObject([{ hash, tickets: [], project: false, closing: {} }]);
+    const { head } = await back.workspace.open(id).then(({ state }) => state);
+    await expect(restore.requireUndisputed(id)).rejects.toThrow(/may be forged/);
+    await expect(restore.requireUndisputed(id, ['a'.repeat(64)], head)).rejects.toThrow(/may be forged/);
+    await expect(restore.requireUndisputed(id, [hash], { ...head, hash: 'a'.repeat(64) })).rejects.toThrow(/was changed/);
+    await expect(restore.requireUndisputed(id, [hash], head)).resolves.toBeUndefined();
+    // The server cannot hide it by saying nothing about the project
+    server.tamper = (req, answer): unknown => (req.path.endsWith('/restore') ? { ...answer, projects: [] } : answer);
+    await expect(restore.requireUndisputed(id, [], head)).rejects.toThrow(/may be forged/);
+    server.tamper = undefined;
+    const view = (await restore.view()).projects.find((project) => project.id === id) as ProjectRestore;
+    expect(view).toMatchObject({ open: false, orders: [], back: { seq: head.seq - 1 }, histories: [{ orders: [hash], disputed: [{ hash, closing: {} }] }] });
+    await expect(restore.close(id, { head: head as never, confirmOwner: true })).rejects.toThrow(/may be forged/);
+  });
+
+  it('Abschluss mit gestohlenem Schlüssel abgelehnt: it goes on from the entry before, and nothing the agent has is put aside', async () => {
+    const { back, hermes, id } = await stolen();
+    const restore = new Restore(back.workspace);
+    const found = (await restore.view()).projects.find((project) => project.id === id) as ProjectRestore;
+    await restore.choose(id, found.back?.hash as string);
+    await back.workspace.api.call('POST', `/restore/projects/${id}/entries`, { entries: hermes.store.entries(id) });
+    const both = (await restore.view()).projects.find((project) => project.id === id) as ProjectRestore;
+    const longer = both.histories.find(({ changes }) => changes.some(({ texts }) => texts['title'] === 'T2'));
+    expect(longer).toMatchObject({ orders: [] });
+    if (longer?.current !== true) await restore.choose(id, longer?.hash as string);
+    const { head } = (await restore.view()).projects.find((project) => project.id === id) as ProjectRestore;
+    const closed = await restore.close(id, { head: head as never, confirmOwner: true });
+    expect(ticketViews(closed).map(({ title }) => title).sort()).toEqual(['T1', 'T2']);
+  });
+});
+
+it('Prüfzugang mit einer nur kürzeren Kopie: what was deleted for good later leaves it as well', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('Shorter', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const hermes = await server.agent(laptop.workspace, 'Hermes', [id]);
+  const ticket = await (await hermes.open(id)).createTicket({ title: 'Must go' });
+  const kept = await (await hermes.open(id)).createTicket({ title: 'Stays' });
+  await project.sync();
+  await project.setMembers(project.state.list?.members.filter(({ agentId }) => agentId !== hermes.identity.agentId) ?? []);
+  await project.deleteTicket(ticket);
+  await project.purgeTicket(ticket, project.state.head);
+  const copy = new Project(id, hermes.identity, hermes.api, hermes.store);
+  await new Restore(laptop.workspace).grant(hermes.identity.agentId as string, [id]);
+  await copy.adopt();
+  await copy.adopt();
+  const contentsOf = (of: string): unknown[] => hermes.store.entries(id).flatMap(({ entry, contents: all }) => all.filter((_, index) => entry.changes[index]?.objectId === of));
+  expect(contentsOf(ticket)).toEqual([null]);
+  expect(contentsOf(kept)).not.toContain(null);
+  expect(lostChanges(hermes.store)).toEqual([]);
+});
+
+it('Beiseitegelegt und danach neue Eigentümerschlüssel: a computer that has followed hands over what it put aside before it looks, without an alarm', async () => {
+  const laptop = await setUp();
+  const { id } = await laptop.workspace.create('Followed', '', DEFAULT_COLUMNS);
+  const backup = server.backup();
+  await (await laptop.workspace.open(id)).createTicket({ title: 'Aside' });
+  const office = server.store('office');
+  fs.cpSync(laptop.workspace.store.directory, office.directory, { recursive: true });
+  // Another computer finishes the restore without knowing the ticket
+  laptop.workspace.store.shorten(id, 1, () => undefined);
+  server.replaceAndRun(backup);
+  let back = await enter('laptop', laptop.factors);
+  const [found] = (await new Restore(back.workspace).view()).projects;
+  await new Restore(back.workspace).close(id, { head: found?.head as ReviewedHead });
+  // The other one follows, then the owner makes new keys
+  await new Workspace({ ...back.identity, credential: server.service.signIn(ADMIN_KEY) as string }, office).open(id);
+  back = await newKeys(back);
+  office.saveIdentity(back.identity);
+  const other = new Workspace(back.identity, office);
+  const view = (await new Restore(other).view()).projects.find((project) => project.id === id);
+  expect(view).toMatchObject({ withheld: false, histories: [{ disputed: [{ closing: {} }] }, { changes: [{ texts: { title: 'Aside' } }] }] });
+});
+
+it('Endgültig Gelöschtes bei reinem Prüfzugang: leaves the computer of the agent as soon as it follows the confirmed history', async () => {
+  const laptop = await setUp();
+  const { id } = await laptop.workspace.create('Purged', '', DEFAULT_COLUMNS);
+  const hermes = await server.agent(laptop.workspace, 'Hermes', [id]);
+  const ticket = await (await hermes.open(id)).createTicket({ title: 'Must go' });
+  const backup = server.backup();
+  await (await hermes.open(id)).createTicket({ title: 'Lost' });
+  server.replaceAndRun(backup);
+  let back = await enter('laptop', laptop.factors);
+  const [found] = (await new Restore(back.workspace).view()).projects;
+  let project = await new Restore(back.workspace).close(id, { head: found?.head as ReviewedHead });
+  await project.deleteTicket(ticket);
+  await project.purgeTicket(ticket, project.state.head);
+  back = await newKeys(back);
+  project = await back.workspace.open(id);
+  await project.changeOwner(new Set(), project.state.head);
+
+  // Paired again, but without the project: only its signed entries can be compared
+  const invitation = new Invitation(back.workspace, { id: hermes.identity.agentId as string, name: 'Hermes' }, []);
+  await invitation.start();
+  const paired = pairAgent(hermes.store, invitation.code, () => undefined, 10, () => Promise.resolve(fingerprint(back.identity.owner)));
+  paired.catch(() => undefined);
+  await expect.poll(() => invitation.check()).not.toBeNull();
+  await invitation.approve();
+  const returned = new Workspace(await paired, hermes.store);
+  await new Restore(back.workspace).grant(hermes.identity.agentId as string, [id]);
+  await returned.refresh().catch(() => undefined);
+  expect(lostChanges(hermes.store).length).toBeGreaterThan(0);
+  const contents = hermes.store.entries(id).flatMap(({ entry, contents: all }) => all.filter((_, index) => entry.changes[index]?.objectId === ticket));
+  expect(contents).toEqual([null]);
+});
+
+it('Bestätigter Löschauftrag eines früheren Schlüssels: the rescue offers nothing of it, although this computer still has the content', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('Gone', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const ticket = await project.createTicket({ title: 'Must go' });
+  const kept = await project.createTicket({ title: 'Stays' });
+  const office = server.store('office');
+  fs.cpSync(laptop.workspace.store.directory, office.directory, { recursive: true });
+  // Another history, so that the rescue has something to offer
+  const backup = server.backup();
+  const other = await new Workspace(laptop.identity, office).open(id);
+  for (const each of [ticket, kept]) await other.addComment(each, 'Offline');
+  server.replace(backup);
+  await project.deleteTicket(ticket);
+  await project.purgeTicket(ticket, project.state.head);
+  const back = await newKeys(laptop);
+  // This one was switched off, so nothing was removed from its copy
+  office.saveIdentity(back.identity);
+  const offered = async (): Promise<string[]> => (await new Rescue(new Workspace(back.identity, office)).view(id)).tickets.map((each) => each.title).sort();
+  // Nobody has confirmed the order yet, and somebody with the earlier key could have forged it
+  expect(await offered()).toEqual(['Must go', 'Stays']);
+  const again = await back.workspace.open(id);
+  await again.changeOwner(new Set(), again.state.head);
+  expect(await offered()).toEqual(['Stays']);
+  const rescuer = new Rescue(new Workspace(back.identity, office));
+  await expect(rescuer.bring(await rescuer.view(id), 'Copy', [ticket, kept])).rejects.toThrow(/Choose tickets/);
+});

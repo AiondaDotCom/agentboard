@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agentboard</title>
+  <script src="/access.js"></script>
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/door.css">
+  <script src="/i18n.js"></script>
+</head>
+<body>
+  <main class="door">
+    <header>
+      <span class="door-logo">Agentboard</span>
+      <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
+    </header>
+    <p id="warning" class="door-warning" role="alert" hidden></p>
+
+    <section id="setup" hidden>
+      <h1 id="setup-title" data-i18n="Protect your keys"></h1>
+      <p id="change-note" class="door-warning" data-i18n="This creates new owner keys. Use only factors that nobody can know: a new password, a new passkey and the new words below. The old sheet and recovery file no longer work afterwards." hidden></p>
+      <p data-i18n="Password, passkey and recovery phrase protect the keys to all encrypted projects. Any two of them open everything. With only one left, the content is lost."></p>
+      <form id="setup-form">
+        <fieldset>
+          <legend data-i18n="1. Password"></legend>
+          <label><span data-i18n="Password"></span><input id="new-password" type="password" required autocomplete="new-password"></label>
+          <label><span data-i18n="Repeat password"></span><input id="repeat-password" type="password" required autocomplete="new-password"></label>
+          <div class="door-row"><button type="button" id="suggest" class="plain" data-i18n="Suggest a password"></button><code id="suggestion" hidden></code></div>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="2. Passkey"></legend>
+          <p data-i18n="On this computer, the passkey alone will be enough to unlock."></p>
+          <ul id="new-passkeys"></ul>
+          <div class="door-row" id="known-passkeys"></div>
+          <button type="button" id="create-passkey" class="plain" data-i18n="Create passkey"></button>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="3. Recovery phrase"></legend>
+          <div id="phrase-shown">
+            <p data-i18n="Print this sheet or write down the words, and keep them away from this computer."></p>
+            <div id="sheet">
+              <ol id="words"></ol>
+              <dl>
+                <dt data-i18n="Server"></dt><dd id="sheet-server"></dd>
+                <dt data-i18n="Fingerprint of the server"></dt><dd id="sheet-server-fingerprint"></dd>
+                <dt data-i18n="Fingerprint of the owner"></dt><dd id="sheet-owner-fingerprint"></dd>
+                <dt data-i18n="Date"></dt><dd id="sheet-date"></dd>
+              </dl>
+            </div>
+            <div class="door-row"><button type="button" id="print" class="plain" data-i18n="Print"></button><button type="button" id="saved" class="plain" data-i18n="I have the words"></button></div>
+          </div>
+          <div id="phrase-check" hidden>
+            <label><span data-i18n="Enter the 24 words from your sheet"></span><textarea id="new-phrase" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea></label>
+            <button type="button" id="show-again" class="plain" data-i18n="Show the words again"></button>
+          </div>
+        </fieldset>
+        <fieldset id="admin-key-field" hidden>
+          <legend data-i18n="4. Admin key"></legend>
+          <p data-i18n="Reset it on the server first if somebody else may know it: npm run keys -- reset admin"></p>
+          <label><span data-i18n="Admin key"></span><input id="admin-key" type="password" autocomplete="off"></label>
+        </fieldset>
+        <button type="submit" id="setup-submit" data-i18n="Protect keys"></button>
+      </form>
+    </section>
+
+    <section id="change" hidden>
+      <h1 id="change-title" data-i18n="Change password, passkey or recovery phrase"></h1>
+      <p id="join-note" data-i18n="Here you join both keys: afterwards one set of factors opens everything, and the factors of both do not work any more." hidden></p>
+      <p data-i18n="Enter the code that the terminal with agentboard-client shows now. All three are replaced together."></p>
+      <form id="change-form">
+        <label><span data-i18n="Code"></span><input id="code" inputmode="numeric" required autocomplete="off"></label>
+        <div id="join-fields" hidden>
+          <fieldset>
+            <legend data-i18n="The other owner keys"></legend>
+            <p data-i18n="Enter the password and the 24 words that belong to the other keys. They were chosen on the other computer."></p>
+            <label><span data-i18n="Password of the other keys"></span><input id="other-password" type="password" autocomplete="off"></label>
+            <label><span data-i18n="Recovery phrase of the other keys"></span><textarea id="other-phrase" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea></label>
+          </fieldset>
+          <fieldset>
+            <legend data-i18n="Which keys go on?"></legend>
+            <p data-i18n="All projects can be read either way. Projects with the keys you do not choose, and earlier ones, have to be changed one by one afterwards. Agents that have confirmed those keys need a person again. Choose the keys that more agents have confirmed."></p>
+            <label class="door-member"><input type="radio" name="keep" value="own"><span><span data-i18n="The keys of this computer"></span><br><code id="own-fingerprint"></code></span></label>
+            <label class="door-member"><input type="radio" name="keep" value="other"><span data-i18n="The other keys"></span></label>
+          </fieldset>
+        </div>
+        <button type="submit" data-i18n="Continue"></button>
+      </form>
+    </section>
+
+    <section id="done" hidden>
+      <h1 data-i18n="Your keys are protected"></h1>
+      <p data-i18n="Also keep the recovery file, for example on a USB stick, but not together with the sheet. It helps if the server and this computer are lost."></p>
+      <div class="door-row"><button type="button" id="download" class="plain" data-i18n="Save recovery file"></button><button type="button" id="continue" data-i18n="Open the board"></button></div>
+    </section>
+
+    <section id="locked" hidden>
+      <h1 data-i18n="Unlock Agentboard"></h1>
+      <button type="button" id="passkey-only" data-i18n="Unlock with passkey" hidden></button>
+      <details id="other-ways">
+        <summary data-i18n="Unlock another way"></summary>
+        <p id="needed"></p>
+        <form id="unlock-form">
+          <label><span data-i18n="Password"></span><input id="password" type="password" autocomplete="current-password"></label>
+          <label><span data-i18n="Recovery phrase"></span><textarea id="phrase" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea></label>
+          <div class="door-row"><button type="button" id="use-passkey" class="plain" data-i18n="Use passkey"></button><span id="passkey-ready" hidden>✓</span></div>
+          <label><span data-i18n="Recovery file, only if the server has no current data"></span><input id="file" type="file" accept="application/json,.json"></label>
+          <button type="submit" data-i18n="Unlock"></button>
+        </form>
+      </details>
+    </section>
+
+    <section id="compare" hidden>
+      <h1 data-i18n="Compare the fingerprint"></h1>
+      <p data-i18n="Is this the fingerprint of the owner on your sheet? If not, the server may show an old state. Then do not continue."></p>
+      <p><code id="fingerprint"></code></p>
+      <div id="without" class="door-warning" hidden>
+        <p data-i18n="The other owner keys are not joined with these. If the keys of this computer go on now, these projects stay unreadable. Their protected copy is kept on this computer, so you can still join both later."></p>
+        <ul id="without-projects"></ul>
+        <label class="door-member"><input type="checkbox" id="without-other"><span data-i18n="I go on without these projects."></span></label>
+      </div>
+      <div class="door-row"><button type="button" id="different" class="plain" data-i18n="No, stop"></button><button type="button" id="same" data-i18n="Yes, it is the same"></button></div>
+    </section>
+
+    <p id="error" class="door-error" role="alert"></p>
+  </main>
+  <script src="/door.js"></script>
+</body>
+</html>

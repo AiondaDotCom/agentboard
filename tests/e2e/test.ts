@@ -5,6 +5,7 @@ import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test as base } from '@playwright/test';
+import { ADMIN_KEY } from './admin-key.js';
 import { AgentboardDB } from '../../src/db/database.js';
 
 export * from '@playwright/test';
@@ -26,7 +27,6 @@ async function freePort(): Promise<number> {
 export const test = base.extend<object, { server: string }>({
   server: [async ({}, use): Promise<void> => {
     const dir = mkdtempSync(path.join(tmpdir(), 'agentboard-e2e-'));
-    // The specs read the admin key from this database
     process.env['DB_PATH'] = path.join(dir, 'e2e.db');
     // The start page opens a lone project directly; with two it shows the overview
     const db = new AgentboardDB(process.env['DB_PATH']);
@@ -35,7 +35,7 @@ export const test = base.extend<object, { server: string }>({
     db.close();
     const port = String(await freePort());
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
-      env: { ...process.env, PORT: port }, stdio: ['ignore', 'ignore', 'inherit'],
+      env: { ...process.env, PORT: port, ADMIN_API_KEY: ADMIN_KEY }, stdio: ['ignore', 'ignore', 'inherit'],
     });
     const url = `http://localhost:${port}`;
     try {

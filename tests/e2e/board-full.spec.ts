@@ -1,21 +1,9 @@
 import { test, expect, type Page } from './test.js';
-import Database from 'better-sqlite3';
-import path from 'path';
+import { ADMIN_KEY } from './admin-key.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function getAdminKey(): string {
-  const dbPath = path.resolve(process.env['DB_PATH'] || 'agentboard-e2e.db');
-  const db = new Database(dbPath, { readonly: true });
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as
-    | { value: string }
-    | undefined;
-  db.close();
-  if (!row) throw new Error('Admin key not found in DB');
-  return row.value;
-}
 
 async function apiCreateAgent(
   baseURL: string,
@@ -119,7 +107,7 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
   let consoleErrors: string[] = [];
 
   test.beforeAll(() => {
-    adminKey = getAdminKey();
+    adminKey = ADMIN_KEY;
   });
 
   test.beforeEach(async ({ page, baseURL }) => {
@@ -277,10 +265,11 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
 
     const sentinel = page.locator('[data-column="done"] .done-lazy-sentinel');
     await expect(sentinel).toHaveCount(1);
-    // Loading replaces the sentinel immediately; do not wait for it to stay stable.
-    await sentinel.evaluate(element => element.scrollIntoView({ block: 'end' }));
-
-    await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(21);
+    // Loading and every live update replace the sentinel, so a found one can be gone already
+    await expect(async () => {
+      if (await sentinel.count() > 0) await sentinel.evaluate(element => element.scrollIntoView({ block: 'end' }), undefined, { timeout: 500 });
+      await expect(page.locator('[data-column="done"] .ticket-card')).toHaveCount(21, { timeout: 500 });
+    }).toPass({ timeout: 10_000 });
     await expect(sentinel).toHaveCount(0);
   });
 
@@ -832,12 +821,10 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     const count = await rows.count();
     expect(count).toBeGreaterThan(0);
 
-    // Each row has a name and an API key
+    // Each row has a name and its actions, but never a key
     await expect(rows.first().locator('.agent-row-name')).toBeVisible();
-    await expect(rows.first().locator('.agent-row-key')).toBeVisible();
-
-    // Copy button present
-    await expect(rows.first().locator('.btn-copy')).toBeVisible();
+    await expect(rows.first().locator('[data-action="replace-key"]')).toBeVisible();
+    await expect(agentsModal).not.toContainText(agent.apiKey);
 
     // Close modal
     await page.click('#agents-modal .modal-close');

@@ -1,0 +1,220 @@
+import { createHash } from 'node:crypto';
+import { isAttachment, type AttachmentVersion } from '../../src/e2e/attachments.js';
+import { BoardRuleError, ticketIdOf, type BoardTicket } from '../../src/e2e/board.js';
+import { entryHash, type ChainEntry, type ChainHead } from '../../src/e2e/chain.js';
+import type { ColumnDef, Ticket } from '../../src/types.js';
+import { attachmentDetail } from './attachment-view.js';
+import type { Project, TicketUpdate } from './project.js';
+import { agentOf, commentViews, projectView, revisionViews, ticketView } from './view.js';
+
+/**
+ * Nobody overwrites or deletes what they have not read. The client cannot know what an
+ * agent or person has read, because it follows the server in the background. So every
+ * answer that shows something completely (a list does not) names a `version_id`, and the call that builds on it names it again: number and
+ * the beginning of a hash over the entry and the object. For a ticket that is the last entry of the chain at
+ * that time, for a draft or process diagram the one that saved the version. The number
+ * alone would not do: after a restored backup it can belong to other content.
+ */
+
+export const CONFLICT = 'version_conflict: ';
+const CHANGED = 'Someone else has changed this since the version you have read';
+const MISSING = 'expected_version has to be the `version_id` of what you have read';
+const UNKNOWN = 'The version you name does not exist here. Perhaps a backup was restored since you read it, or it belongs to something else';
+
+/** Characters of the hash. Nobody can bring about the same ones by chance or on purpose. */
+const HASH_LENGTH = 16;
+type ObjectType = 'ticket' | 'draft' | 'diagram';
+export const versionIdOf = ({ seq, hash }: ChainHead, type: ObjectType, id: string): string =>
+  `${String(seq)}-${createHash('sha256').update(JSON.stringify([hash, type, id])).digest('hex').slice(0, HASH_LENGTH)}`;
+
+/** What a call names as `expected_version`. In projects without encryption that is a number, which the server checks. */
+export type Expected = string | number | undefined;
+type Problem = typeof CHANGED | typeof MISSING | typeof UNKNOWN;
+
+const FORMAT = /^(\d{1,15})-[0-9a-f]{16}$/;
+
+/** The number of the entry, or what is wrong. */
+function entryOf(project: Project, ticketId: string, expected: Expected): number | Problem {
+  const seq = Number(FORMAT.exec(String(expected))?.[1]);
+  if (Number.isNaN(seq)) return MISSING;
+  const entry = project.saved.entries[seq - 1];
+  return entry !== undefined && versionIdOf({ seq, hash: entryHash(entry) }, 'ticket', ticketId) === expected ? seq : UNKNOWN;
+}
+
+/** Refused, because the present state is not the one it was decided on. */
+export class ConflictError extends BoardRuleError {
+  /** `present` is the current state with its version. */
+  constructor(readonly summary: Problem, readonly present: unknown, version?: string) {
+    super('outdated', `${CONFLICT}${summary}. Nothing was changed. Read the present state, decide again and name ${version === undefined ? 'its version' : `"expected_version": "${version}"`}.\nPresent state: ${JSON.stringify(present)}`);
+  }
+}
+
+/** The call was carried out before, or there was nothing to change. The present state is all there is to say. */
+export const REPEATED = { repeated: true } as const;
+
+interface Versioned { readonly version_id: string }
+
+/** The answer about a ticket. The version belongs to exactly this state. */
+export const withVersion = <T extends { readonly id: string }>(project: Project, view: T): T & Versioned => ({ ...view, version_id: versionIdOf(project.state.head, 'ticket', view.id) });
+
+const CHANGED_LATER = 'A later step of the same batch has changed this. Read it again before you build on it';
+
+/**
+ * Answers of one step of a batch, once the common entry of all steps is saved. Its hash was
+ * not known before. `done` is how many changes there were after this step. What a later one
+ * has changed gets no version: that would cover something the answer does not show.
+ */
+export function withSavedVersions<T>(answer: T, entry: ChainEntry, done: number): T {
+  const head = { seq: entry.seq, hash: entryHash(entry) };
+  const later = entry.changes.slice(done);
+  /** Tickets have no `ticketId`. A draft or diagram is only one part of its ticket. */
+  const isChanged = ({ id, ticketId, dependsOn }: { id?: unknown; ticketId?: unknown; dependsOn?: unknown }): boolean => later.some((change) =>
+    (ticketId === undefined ? ticketIdOf(change) === id : change.objectId === id || (change.kind === 'draft.screenshot' && ticketIdOf(change) === ticketId))
+    || (change.kind === 'ticket.delete' && Array.isArray(dependsOn) && dependsOn.includes(change.objectId)));
+  const replace = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(replace);
+    if (typeof value !== 'object' || value === null) return value;
+    const { version_id: version, ...rest } = Object.fromEntries(Object.entries(value).map(([key, each]) => [key, replace(each)]));
+    if (typeof version !== 'string') return rest;
+    if (isChanged(rest)) return { ...rest, version_note: CHANGED_LATER };
+    const { id, ticketId } = rest as { id?: unknown; ticketId?: unknown };
+    const type = ticketId === undefined ? 'ticket' : 'nodes' in rest ? 'diagram' : 'draft';
+    return { ...rest, version_id: version.startsWith(`${String(entry.seq)}-`) ? versionIdOf(head, type, String(id)) : version };
+  };
+  return replace(answer) as T;
+}
+
+const VIEW_NAMES: Readonly<Record<string, string>> = { assignee: 'assigneeId' };
+
+/**
+ * Everything here compares with `project.saved`. What the same batch has created or
+ * changed before is never a conflict, and never part of the present state, because after
+ * a conflict it is not saved.
+ */
+const isCreatedHere = (project: Project, id: string): boolean => !project.saved.state.tickets.has(id);
+
+/** Like `entryOf`. Before the ticket was created nobody can have read it. */
+function readAt(project: Project, id: string, expected: Expected): number | Problem {
+  const known = entryOf(project, id, expected);
+  if (typeof known === 'string') return known;
+  const created = project.saved.entries.find(({ changes }) => changes.some(({ kind, objectId }) => kind === 'ticket.create' && objectId === id));
+  return created !== undefined && known >= created.seq ? known : MISSING;
+}
+const presentOf = ({ saved }: Project, id: string): Ticket & Versioned => withVersion(saved, ticketView(saved, saved.requireTicket(id)));
+
+/** What can be done to a ticket without having read it: nothing is lost, and the answer names what was there before. */
+interface Optional { readonly isOptional?: true }
+
+/**
+ * For `Project.updateTicket`, which passes only the fields that really change. The column
+ * is never checked: for a move the last one wins, and the rules of the board still hold.
+ */
+export function checkFields(project: Project, expected: Expected, { isOptional }: Optional = {}): (ticket: BoardTicket, changes: TicketUpdate) => void {
+  return (ticket, changes) => {
+    const fields = Object.keys(changes).filter((field) => field !== 'column');
+    if (fields.length === 0 || (expected === undefined && (isOptional === true || isCreatedHere(project, ticket.id)))) return;
+    const known = readAt(project, ticket.id, expected);
+    const { revisions } = project.saved.requireTicket(ticket.id);
+    const outdated = typeof known === 'string' ? fields : fields.filter((field) => revisions.some((revision) => revision.field === field && revision.seq > known));
+    if (outdated.length === 0) return;
+    const present = presentOf(project, ticket.id);
+    throw new ConflictError(typeof known === 'string' ? known : CHANGED, { fields: outdated.map((field) => VIEW_NAMES[field] ?? field), ticket: present }, present.version_id);
+  };
+}
+
+/**
+ * For an assignment. A free ticket, or one of the agent itself, can be passed on unread.
+ * Taking it from somebody else needs a version. Of two who want the same free ticket at
+ * once, the second is refused, because this runs again on the newest state.
+ */
+export function checkAssignee(project: Project, expected: Expected, agentId: string | null): ReturnType<typeof checkFields> {
+  return (ticket, changes) => {
+    const assignee = project.saved.state.tickets.get(ticket.id)?.assignee ?? null;
+    checkFields(project, expected, assignee === null || assignee === agentId ? { isOptional: true } : {})(ticket, changes);
+  };
+}
+
+/** For whatever concerns the whole ticket: deleting it, or a comment that names a version. */
+export function checkTicket(project: Project, expected: Expected, { isOptional }: Optional = {}): (ticket: BoardTicket) => void {
+  return (ticket) => {
+    if (expected === undefined && (isOptional === true || isCreatedHere(project, ticket.id))) return;
+    const known = readAt(project, ticket.id, expected);
+    const changes = typeof known === 'string' ? undefined : changesSince(project.saved, project.saved.requireTicket(ticket.id), known);
+    if (changes?.length === 0) return;
+    const present = presentOf(project, ticket.id);
+    throw new ConflictError(typeof known === 'string' ? known : CHANGED, { ticket: present, changes }, present.version_id);
+  };
+}
+
+/** One thing that happened to a ticket. `field` is `comment` or `attachment` for what is not a field. */
+export interface TicketChange { readonly field: string; readonly value: string; readonly agentId: string | null }
+
+/** Everything entries after `seq` have done to this ticket. A dependency that ended because another ticket was deleted does not count. */
+export function changesSince(project: Project, ticket: BoardTicket, seq: number): TicketChange[] {
+  const revisions = revisionViews(project, ticket).reverse();
+  const comments = commentViews(project, ticket);
+  return project.entries.slice(seq).flatMap((entry) => {
+    const agentId = agentOf(project, entry.author);
+    const own = entry.changes.filter((change) => ticketIdOf(change) === ticket.id);
+    const fields = own.some(({ kind }) => kind === 'ticket.update' || kind === 'ticket.restore') ? revisions.filter(({ id }) => id.startsWith(`${String(entry.seq)}-`)) : [];
+    return [
+      ...fields.map(({ field, newValue }) => ({ field, value: newValue, agentId })),
+      ...own.flatMap((change): TicketChange[] => {
+        if (change.kind === 'comment.create') return [{ field: 'comment', value: comments.find(({ id }) => id === change.objectId)?.body ?? '', agentId }];
+        return isAttachment(change.kind) ? [{ field: 'attachment', value: attachmentDetail(project, ticket, change, entry.seq), agentId }] : [];
+      }),
+    ];
+  });
+}
+
+/** For the columns of the local board, which sends those it has shown. */
+export function checkColumns(project: Project, shown: readonly ColumnDef[] | undefined): () => void {
+  return () => {
+    const { columns } = projectView(project);
+    const textOf = (list: readonly ColumnDef[]): string => JSON.stringify(list.map(({ id, title }) => [id, title]));
+    if (shown === undefined || textOf(shown) !== textOf(columns)) throw new ConflictError(shown === undefined ? MISSING : CHANGED, { columns });
+  };
+}
+
+interface Attachment { readonly id: string; readonly versions: readonly AttachmentVersion[]; readonly deleted?: unknown }
+
+/** Only process diagrams can be deleted. */
+const typeOf = (item: Attachment): ObjectType => (item.deleted === undefined ? 'draft' : 'diagram');
+
+/** The number of the version with this id, 0 if there is none. */
+export const numberOf = (item: Attachment | undefined, expected: Expected): number => (item?.versions.findIndex((version) => versionIdOf(version, typeOf(item), item.id) === expected) ?? -1) + 1;
+
+/** Runs a change of a draft or process diagram that builds on version `expected`. `show` gives the answer about one version. */
+export async function onVersion<T, S extends Versioned>(project: Project, item: () => Attachment | undefined, expected: Expected, show: (version: number) => S | Promise<S>, run: (expected: number) => Promise<T>): Promise<T> {
+  const known = item();
+  // An entry names the version it changes by its hash, which only exists once the batch is saved
+  if (known?.versions.some(({ seq }) => seq > project.entries.length) === true) throw new BoardRuleError('invalid', 'This was saved earlier in the same batch. Change or delete it in a call of its own');
+  const number = numberOf(known, expected);
+  return conflicting(expected, () => run(number), () => number !== 0, () => show(item()?.versions.length ?? 0));
+}
+
+/**
+ * Runs a change that says something about one version of a draft: a screenshot, a review or
+ * an approval. It counts for the content that was looked at, so the version with this number
+ * has to be the one with this id. `run` calls `check` on the newest state.
+ */
+export async function onSeenVersion<T, S extends Versioned>(item: () => Attachment | undefined, version: number, expected: Expected, show: (version: number) => S | Promise<S>, run: (check: (found: AttachmentVersion) => void) => Promise<T>): Promise<T> {
+  let isSeen = false;
+  const check = (found: AttachmentVersion): void => {
+    isSeen = versionIdOf(found, 'draft', item()?.id ?? '') === expected;
+    if (!isSeen) throw new BoardRuleError('outdated', 'Another version than the one looked at');
+  };
+  return conflicting(expected, () => run(check), () => isSeen, () => show(isSeen ? item()?.versions.length ?? 0 : version));
+}
+
+/** Turns `outdated` into a conflict with the present state. */
+async function conflicting<T, S extends Versioned>(expected: Expected, run: () => Promise<T>, isKnown: () => boolean, show: () => S | Promise<S>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!(error instanceof BoardRuleError) || error.code !== 'outdated') throw error;
+    const present = await show();
+    const problem = FORMAT.test(String(expected)) ? UNKNOWN : MISSING;
+    throw new ConflictError(isKnown() ? CHANGED : problem, present, present.version_id);
+  }
+}

@@ -18,8 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 22 = maintenance LTS, 24 = active LTS, 26 = current (gating); "latest" = newest build, non-gating.
-        node: ['22', '24', '26', 'latest']
+        # 24 = LTS, 26 = current (gating); "latest" = newest build, non-gating.
+        node: ['24', '26', 'latest']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -34,3 +34,5 @@ jobs:
       - run: npm run build
       # 100% coverage thresholds live in vitest.config.ts
       - run: npx vitest run --coverage
+      - run: npm run build:client
+      - run: npm run test:client

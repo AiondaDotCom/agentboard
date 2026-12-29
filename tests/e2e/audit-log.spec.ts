@@ -1,13 +1,5 @@
 import { test, expect, type Page } from './test.js';
-import Database from 'better-sqlite3';
-import path from 'node:path';
-
-function adminKey(): string {
-  const db = new Database(path.resolve(process.env['DB_PATH'] ?? 'agentboard-e2e.db'), { readonly: true });
-  const { value } = db.prepare("SELECT value FROM settings WHERE key = 'admin_api_key'").get() as { value: string };
-  db.close();
-  return value;
-}
+import { ADMIN_KEY } from './admin-key.js';
 
 const SHORT = 'Max';
 const LONG = 'Claude Opus Prüfung der Spaltenanweisungen für iPhone und iPad';
@@ -44,7 +36,7 @@ for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 800 });
       await page.emulateMedia({ colorScheme });
       await page.addInitScript(() => { localStorage.setItem('agentboard.language', 'en'); });
-      await page.request.post('/api/auth/login', { data: { key: adminKey() } });
+      await page.request.post('/api/auth/login', { data: { key: ADMIN_KEY } });
       await page.goto(`/projects/${PROJECT.id}`);
       await expect(page.locator('.column')).toHaveCount(2);
       await page.locator('#audit-toggle').click();

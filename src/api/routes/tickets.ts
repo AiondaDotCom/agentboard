@@ -42,6 +42,7 @@ export function createTicketRoutes(service: BoardService): Router {
         priority,
         work_type,
       );
+      res.locals['ticketId'] = ticket.id;
       res.status(201).json(ticket);
     } catch (err) {
       handleServiceError(res, err);

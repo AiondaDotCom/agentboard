@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agentboard</title>
+  <script src="/access.js"></script>
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/door.css">
+  <link rel="stylesheet" href="/restore.css">
+  <script src="/i18n.js"></script>
+</head>
+<body>
+  <main class="door restore">
+    <header>
+      <span class="door-logo">Agentboard</span>
+      <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
+    </header>
+    <h1 id="title" data-i18n="After a restore"></h1>
+    <p><a href="/" data-i18n="Back to the board"></a></p>
+    <p id="loading" role="status" data-i18n="Loading and checking everything. This can take a moment …"></p>
+    <div id="news" class="restore-news" role="status" hidden>
+      <span data-i18n="Something new has arrived."></span>
+      <button type="button" id="show-news" class="plain" data-i18n="Show it"></button>
+    </div>
+    <nav id="steps" data-i18n-aria-label="Steps" hidden><ol></ol></nav>
+    <section id="content" hidden></section>
+    <div id="error" class="door-error" role="alert"></div>
+    <div id="moves" class="restore-moves" hidden>
+      <button type="button" id="back" class="plain" data-i18n="Back"></button>
+      <button type="button" id="next" data-i18n="Continue"></button>
+    </div>
+  </main>
+  <script src="/restore.js"></script>
+</body>
+</html>
