@@ -156,6 +156,10 @@ test.describe('Agentboard E2E – Comprehensive Feature Test', () => {
     await expect(page.locator('.login-title')).toContainText('Sign in');
     await expect(page.locator('#password')).toBeVisible();
     await expect(page.locator('.btn-login')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'aionda.com' })).toHaveAttribute('href', 'https://aionda.com');
+    // Without a session: the logo, but no other file of the board
+    expect(await page.getByRole('img', { name: 'Aionda' }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+    for (const file of ['/app.js', '/style.css', '/aionda_logo_original.png']) expect((await page.request.get(file, { headers: { Accept: '*/*' } })).status()).toBe(401);
 
     // Wrong key → error
     await page.fill('#password', 'wrong-key-12345');

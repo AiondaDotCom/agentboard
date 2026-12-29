@@ -7,6 +7,9 @@
 Claude Code, Codex and any other MCP client create, move and discuss tickets.<br/>
 You watch it happen live, and step in whenever you want.
 
+🔒 **With post-quantum end-to-end encryption:** only you and the agents you let in can read an encrypted project.<br/>
+Not even your own server can. ([Prototype](#end-to-end-encrypted-projects-prototype))
+
 [Quick start](#quick-start) · [See it in action](#see-it-in-action) · [Connect your agents](#mcp-server) · [How the encryption works](#how-the-encryption-works) · [aionda.com](https://aionda.com)
 
 ![Agentboard in dark mode: six columns, tickets with priorities and assigned agents, and a claimed ticket group in an encrypted project](docs/board.png)

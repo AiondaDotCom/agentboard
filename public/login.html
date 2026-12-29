@@ -4,187 +4,123 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Agentboard — Login</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/theme.css">
   <script src="/i18n.js"></script>
+  <!-- The same look as client/public/door.css. In this file, because without a session the server only gives out what this page needs -->
   <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
+    * { box-sizing: border-box; }
+    body { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; margin: 0; padding: 32px 16px 0; color: var(--text); background: var(--bg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+    .login-card { width: 100%; max-width: 480px; margin: auto auto 0; background: var(--surface-solid); border-radius: 18px; box-shadow: var(--shadow); overflow: clip; }
 
-    body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-      background: var(--bg);
-      background-image: var(--bg-gradient);
-      background-attachment: fixed;
-      color: var(--text);
-      min-height: 100vh;
-      min-height: 100dvh;
-      padding: 16px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      -webkit-font-smoothing: antialiased;
+    /* Navy in both themes: the lettering of the logo is white */
+    .login-brand {
+      --text: #eef3fa; --text-dim: #b7c1d6; --accent: #45c6d6; --border-light: rgba(255, 255, 255, .22); --control-bg: transparent;
+      --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23eaf0f6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 4l4 4 4-4'/%3E%3C/svg%3E");
+      color-scheme: dark; padding: 18px 36px; color: var(--text); background: #1a2147;
     }
+    .login-brand header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .login-logo { display: flex; align-items: center; gap: 12px; font-weight: 600; }
+    .login-logo img { width: auto; height: 32px; }
+    .login-brand select { flex: 0 1 124px; min-width: 0; width: 124px; padding: 7px 32px 7px 10px; font-size: 14px; background-position-x: right 10px; }
+    .login-brand option { background: #1a2147; }
+    .login-intro { display: none; }
+    .login-welcome { margin: 0 0 12px; font-size: 32px; font-weight: 700; line-height: 1.15; letter-spacing: -.02em; color: var(--text); text-wrap: balance; }
 
-    body::before {
-      content: '';
-      position: fixed;
-      top: 0; left: 0;
-      width: 100%; height: 100%;
-      background:
-        radial-gradient(ellipse at 20% 50%, rgba(53, 184, 201, 0.04) 0%, transparent 50%),
-        radial-gradient(ellipse at 80% 20%, rgba(192, 38, 211, 0.03) 0%, transparent 50%),
-        radial-gradient(ellipse at 50% 80%, rgba(53, 184, 201, 0.02) 0%, transparent 50%);
-      pointer-events: none;
-      z-index: 0;
+    /* One ticket on its way. The line is the way it takes */
+    .way { position: relative; list-style: none; margin: 28px 0 0; padding: 0; }
+    .way::before { content: ''; position: absolute; left: 5px; top: 12px; bottom: 60px; width: 2px; background: rgba(255, 255, 255, .2); }
+    .way li { position: relative; padding: 0 0 18px 28px; }
+    .way li:last-child { padding-bottom: 0; }
+    .way li::before { content: ''; position: absolute; left: 0; top: 5px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); }
+    .way-who { display: block; margin-bottom: 5px; font-size: 13px; color: var(--text-dim); }
+    .way-ticket { display: block; padding: 10px 14px; font-weight: 600; line-height: 24px; color: #17263a; background: #fff; border-radius: 8px; }
+
+    .login-body { min-width: 0; padding: 30px 36px 36px; }
+    .login-title { margin: 0 0 8px; font-size: 24px; line-height: 1.25; letter-spacing: -.01em; }
+    p { margin: 8px 0 14px; color: var(--text-dim); overflow-wrap: anywhere; }
+    form { margin-top: 22px; }
+    label { display: block; font-size: 13px; font-weight: 600; }
+    input, select { width: 100%; font: inherit; color: var(--text); background: var(--control-bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); }
+    input { margin-top: 6px; padding: 12px 14px; font-size: 16px; }
+    input:focus { border-color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .for-password-managers { position: absolute; left: -9999px; height: 0; opacity: 0; overflow: hidden; }
+    .btn-login { width: 100%; margin-top: 18px; padding: 14px 18px; font: inherit; font-size: 16px; font-weight: 600; cursor: pointer; color: var(--on-accent); background: var(--accent); border: 0; border-radius: var(--radius-sm); }
+    .btn-login:not(:disabled):hover { background: var(--accent-hover); }
+    .btn-login:disabled { opacity: .5; cursor: default; }
+    .error-msg { margin: 14px 0 0; color: var(--red); }
+    .error-msg:empty { margin: 0; }
+    .key-help { margin-top: 20px; font-size: 14px; }
+    .key-help summary { width: fit-content; cursor: pointer; font-weight: 600; }
+    .key-help code { padding: 3px 7px; font-family: ui-monospace, monospace; color: var(--text); background: var(--subtle-bg); border-radius: 5px; overflow-wrap: anywhere; user-select: all; }
+
+    .login-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 24px; width: 100%; max-width: 480px; margin: 0 auto auto; padding: 28px 36px; font-size: 14px; }
+    .login-footer p { margin: 0; }
+    .login-footer nav { display: flex; gap: 24px; }
+    .login-footer a { padding: 6px 0; font-weight: 600; color: var(--text); text-decoration: none; }
+    .login-footer a:hover { color: var(--accent); text-decoration: underline; }
+
+    @media (min-width: 900px) {
+      .login-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); max-width: 960px; }
+      .login-footer { max-width: 960px; }
+      .login-brand { padding: 28px 36px 40px; }
+      .login-intro { display: block; margin-top: 44px; }
+      .login-body { align-self: center; padding: 40px 48px; }
     }
-
-    .login-card {
-      position: relative;
-      z-index: 1;
-      width: 100%;
-      max-width: 400px;
-      padding: 40px 36px;
-      background: var(--surface);
-      backdrop-filter: blur(24px);
-      -webkit-backdrop-filter: blur(24px);
-      border: 1px solid var(--glass-border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-    }
-
-    .login-header {
-      text-align: center;
-      margin-bottom: 32px;
-    }
-
-    .login-logo {
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: 0.5px;
-      color: var(--accent);
-      text-transform: uppercase;
-      margin-bottom: 8px;
-    }
-
-    .login-title {
-      font-size: 22px;
-      font-weight: 700;
-    }
-
-    .login-subtitle {
-      font-size: 13px;
-      color: var(--text-dim);
-      margin-top: 6px;
-    }
-
-    .form-group {
-      margin-bottom: 18px;
-    }
-
-    label {
-      display: block;
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--text-dim);
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      margin-bottom: 6px;
-    }
-
-    select { width: 100%; padding: 10px; color: var(--text); background: var(--control-bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); font: inherit; }
-
-    input {
-      width: 100%;
-      padding: 12px 14px;
-      font-family: inherit;
-      font-size: 16px;
-      color: var(--text);
-      background: var(--control-bg);
-      border: 1px solid var(--border-light);
-      border-radius: var(--radius-sm);
-      outline: none;
-      transition: border-color 0.2s;
-    }
-
-    input:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 2px var(--accent-glow);
-    }
-
-    input[readonly] {
-      opacity: 0.5;
-      cursor: default;
-    }
-
-    .key-help { margin: 0 0 14px; font-size: 13px; line-height: 1.5; color: var(--text-secondary, var(--text)); }
-    .key-help summary { cursor: pointer; padding: 4px 0; }
-    .key-help p { margin: 8px 0 0; }
-    .key-help code { overflow-wrap: anywhere; user-select: all; }
-
-    .btn-login {
-      width: 100%;
-      padding: 12px;
-      font-family: inherit;
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--on-accent);
-      background: var(--accent);
-      border: none;
-      border-radius: var(--radius-sm);
-      cursor: pointer;
-      transition: background 0.2s, box-shadow 0.2s;
-      margin-top: 6px;
-    }
-
-    .btn-login:hover {
-      background: var(--accent-hover);
-      box-shadow: 0 0 20px var(--accent-glow);
-    }
-
-    .btn-login:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
-
-    .error-msg {
-      color: var(--red);
-      font-size: 13px;
-      text-align: center;
-      margin-top: 14px;
-      min-height: 20px;
+    @media (max-width: 600px) {
+      body { padding: 0; }
+      .login-card { margin-top: 0; border-radius: 0; box-shadow: none; }
+      .login-brand { padding: 16px 20px; }
+      .login-body { padding: 28px 20px; }
+      .login-footer { margin: auto auto 0; padding: 20px; }
     }
   </style>
 </head>
 <body>
-  <div class="login-card">
-    <div class="login-header">
-      <div class="login-logo">Agentboard</div>
-      <h1 class="login-title" data-i18n="Sign in">Sign in</h1>
-      <p class="login-subtitle" data-i18n="Enter your admin key to access the board">Enter your admin key to access the board</p>
+  <main class="login-card">
+    <div class="login-brand">
+      <header>
+        <span class="login-logo"><img src="/aionda_logo.png" alt="Aionda">Agentboard</span>
+        <select id="login-language" data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
+      </header>
+      <div class="login-intro">
+        <p class="login-welcome" data-i18n="Welcome to Agentboard">Welcome to Agentboard</p>
+        <p data-i18n="On this board you and your AI agents work on tickets together.">On this board you and your AI agents work on tickets together.</p>
+        <ol class="way">
+          <li><span class="way-who" data-i18n="Claude Code does the work">Claude Code does the work</span><span class="way-ticket" data-i18n="Fix the login on phones">Fix the login on phones</span></li>
+          <li><span class="way-who" data-i18n="Codex reviews it">Codex reviews it</span><span class="way-ticket" data-i18n="Fix the login on phones">Fix the login on phones</span></li>
+          <li><span class="way-who" data-i18n="You decide">You decide</span><span class="way-ticket" data-i18n="Fix the login on phones">Fix the login on phones</span></li>
+        </ol>
+      </div>
     </div>
-
-    <div class="form-group"><label for="login-language">Language / Sprache</label><select id="login-language" data-language-select><option value="en">English</option><option value="de">Deutsch</option></select></div>
-    <form id="login-form" autocomplete="on">
-      <div class="form-group" style="position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden;">
-        <label for="username" data-i18n="User">User</label>
-        <input type="text" id="username" name="username" value="admin" autocomplete="username" tabindex="-1" readonly>
-      </div>
-      <div class="form-group">
-        <label for="password" data-i18n="Admin Key">Admin Key</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" placeholder="admin-…" required autofocus>
-      </div>
-      <details class="key-help">
-        <summary data-i18n="Which key is this?">Which key is this?</summary>
-        <p data-i18n="The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.">The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.</p>
-        <p data-i18n="If you do not have it any more, create a new one on the server, in the folder of Agentboard:">If you do not have it any more, create a new one on the server, in the folder of Agentboard:</p>
-        <p><code>npm run keys -- reset admin</code></p>
-        <p data-i18n="It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui">It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui</p>
-      </details>
-      <button type="submit" class="btn-login" id="btn-login" data-i18n="Sign in">Sign in</button>
-      <div id="error" class="error-msg"></div>
-    </form>
-  </div>
+    <div class="login-body">
+      <h1 class="login-title" data-i18n="Sign in">Sign in</h1>
+      <p data-i18n="Enter your admin key to access the board">Enter your admin key to access the board</p>
+      <form id="login-form" autocomplete="on">
+        <div class="for-password-managers">
+          <label for="username" data-i18n="User">User</label>
+          <input type="text" id="username" name="username" value="admin" autocomplete="username" tabindex="-1" readonly>
+        </div>
+        <div>
+          <label for="password" data-i18n="Admin Key">Admin Key</label>
+          <input type="password" id="password" name="password" autocomplete="current-password" placeholder="admin-…" required autofocus>
+        </div>
+        <button type="submit" class="btn-login" id="btn-login" data-i18n="Sign in">Sign in</button>
+        <p id="error" class="error-msg" role="alert"></p>
+        <details class="key-help">
+          <summary data-i18n="Which key is this?">Which key is this?</summary>
+          <p data-i18n="The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.">The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.</p>
+          <p data-i18n="If you do not have it any more, create a new one on the server, in the folder of Agentboard:">If you do not have it any more, create a new one on the server, in the folder of Agentboard:</p>
+          <p><code>npm run keys -- reset admin</code></p>
+          <p data-i18n="It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui">It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui</p>
+        </details>
+      </form>
+    </div>
+  </main>
+  <footer class="login-footer">
+    <p data-i18n="Agentboard is an open source project by Aionda.">Agentboard is an open source project by Aionda.</p>
+    <nav><a href="https://aionda.com" target="_blank" rel="noopener noreferrer">aionda.com</a><a href="https://github.com/AiondaDotCom/agentboard" target="_blank" rel="noopener noreferrer">GitHub</a></nav>
+  </footer>
 
   <script src="/login.js"></script>
 </body>

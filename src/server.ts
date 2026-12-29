@@ -492,10 +492,11 @@ app.delete('/mcp', async (req, res) => {
 // ---------------------------------------------------------------------------
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(currentDir, '..', 'public');
+const LOGIN_FILES = new Set(['/login.html', '/login.js', '/theme.css', '/i18n.js', '/aionda_logo.png']);
 
 app.use((req, res, next): void => {
-  // Login page and its shared color palette are always accessible
-  if (req.path === '/login.html' || req.path === '/login.js' || req.path === '/theme.css' || req.path === '/i18n.js') { next(); return; }
+  // Only what the login page needs is accessible without a session
+  if (LOGIN_FILES.has(req.path)) { next(); return; }
 
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies['agentboard_session'];
