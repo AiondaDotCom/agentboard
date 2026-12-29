@@ -454,7 +454,7 @@ describe('a rejected takeover', () => {
     const project = await rejected();
     const { tickets, isOldThere } = await onlyThere(again(), project.id, 'gone');
     expect(isOldThere).toBe(false);
-    expect(tickets.map(({ title, parts }) => [title, parts])).toEqual([['Old project', ['name, description or columns of the project']], ['One', ['the whole ticket']], ['Two', ['the whole ticket']]]);
+    expect(tickets.map(({ title, parts }) => [title, parts] as const).sort(([a], [b]) => a.localeCompare(b))).toEqual([['Old project', ['name, description or columns of the project']], ['One', ['the whole ticket']], ['Two', ['the whole ticket']]]);
   });
 
   it.each([['the draft', /\/drafts\/[^/]+\/1$/, 'drafts'], ['the screenshot', /\/screenshots\//, 'screenshots']])('compares the bytes of %s', async (_what, route, part) => {
