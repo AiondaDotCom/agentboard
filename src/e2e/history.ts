@@ -248,18 +248,19 @@ export interface Step extends OpenedEntry { readonly access: AccessState }
 /**
  * The board from all entries, as a new computer sees it. Has to run again after every
  * entry that moves the border: only then do all copies agree, whatever they had before.
+ * Only the owner passes another `apply`, to save more after a loss before writing the board down.
  */
-export function buildBoard(projectId: string, owner: PublicKeys, steps: readonly Step[]): BoardState {
+export function buildBoard(projectId: string, owner: PublicKeys, steps: readonly Step[], apply: typeof applyEntry = applyEntry): BoardState {
   const last = steps.at(-1);
   if (last === undefined) return emptyBoard(projectId, owner);
   const { border, rejected } = last.access;
   // Nothing before the last written down board counts
   const start = Math.max(0, steps.map(({ entry }) => isStateOf(entry)).lastIndexOf(true));
   const run = (state: BoardState, from: number): BoardState => {
-    for (const step of steps.slice(from)) state = applyEntry(state, { ...step.access, border, rejected }, step);
+    for (const step of steps.slice(from)) state = apply(state, { ...step.access, border, rejected }, step);
     return state;
   };
   const state = run(emptyBoard(projectId, owner), start);
   // If that cannot be used, what was there before it can at least still be read
-  return start > 0 && state.stuck !== null && state.since === 0 ? run(buildBoard(projectId, owner, steps.slice(0, start)), start) : state;
+  return start > 0 && state.stuck !== null && state.since === 0 ? run(buildBoard(projectId, owner, steps.slice(0, start), apply), start) : state;
 }

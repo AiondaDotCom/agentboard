@@ -95,7 +95,7 @@ type ValueField = (typeof TICKET_VALUES)[number];
 /** Removing for good needs an order of the owner around it anyway, see `history.ts`. */
 const OWNER_KINDS = new Set(['project.create', 'ticket.restore', 'draft.approve']);
 const REFERRING = new Set(['ticket.purge', 'draft.screenshot', 'draft.review', 'draft.approve', 'diagram.delete']);
-const MAX_COLUMNS = 20;
+export const MAX_COLUMNS = 20;
 /** One spelling only, so that people and agents can use ids without regard to case. */
 const ID = /^[a-z0-9-]{8,64}$/;
 export const isObjectId = (id: unknown): id is string => typeof id === 'string' && ID.test(id);

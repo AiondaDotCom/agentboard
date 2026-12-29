@@ -1,19 +1,18 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { PNG } from 'pngjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fileHashOf, type DraftVersion } from '../../src/e2e/attachments.js';
-import type { ChainChange } from '../../src/e2e/entry.js';
+import type { DraftVersion } from '../../src/e2e/attachments.js';
+import type { Entry } from '../../src/e2e/entry.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { pngOf } from '../src/attachment-view.js';
 import { addScreenshot, saveDraft } from '../src/attachments.js';
 import { MessageError } from '../src/message.js';
 import { Invitation, pairAgent } from '../src/pairing.js';
-import { TamperError, Workspace, type Project } from '../src/project.js';
+import { TamperError, textOf, Workspace, type Project } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';
 import { Restore, type ReviewedHead } from '../src/restore.js';
 import { TakeOver } from '../src/take-over.js';
 import { ticketViews } from '../src/view.js';
+import { blocksLeft } from './losing.js';
 import { answering, TestServer } from './server.js';
 
 // Several computers with real keys, next to all other tests
@@ -71,7 +70,7 @@ describe('a takeover across a restored backup', () => {
     await closeAll();
     const other = (await again(owner).refresh()).find(({ state }) => state.takeover === null) as Project;
     await pairAgain([first.id, other.id]);
-    expect((await targetOf()).state.list?.members.map(({ agentId }) => agentId)).toContain(hermes.identity.agentId);
+    expect((await targetOf()).state.members.map(({ agentId }) => agentId)).toContain(hermes.identity.agentId);
     await (await again(hermes).open(other.id)).createTicket({ title: 'Works elsewhere' });
     await expect((await again(hermes).open(first.id)).createTicket({ title: 'Too early' })).rejects.toThrow(/taken over/);
     expect(isWritable()).toBe(false);
@@ -90,7 +89,7 @@ describe('a takeover across a restored backup', () => {
     const target = await interrupt();
     const backup = server.backup();
     await takeOver().run();
-    await (await targetOf()).setMembers([...(await targetOf()).state.list?.members.filter(({ agentId }) => agentId !== hermes.identity.agentId) ?? [], { agentId: hermes.identity.agentId as string, name: 'Hermes', keys: hermes.identity.keys.publicKeys }]);
+    await (await targetOf()).setMembers([...(await targetOf()).state.members.filter(({ agentId }) => agentId !== hermes.identity.agentId), { agentId: hermes.identity.agentId as string, name: 'Hermes', keys: hermes.identity.keys.publicKeys }]);
     const project = await again(hermes).open(target.id);
     const created = await project.createTicket({ title: 'New work', dependsOn: [ticketViews(project)[0]?.id as string] });
     await project.addComment(created, 'Comment');
@@ -113,7 +112,7 @@ describe('a takeover across a restored backup', () => {
     const target = await targetOf();
     const backup = server.backup();
     await takeOver().run();
-    const members = (await targetOf()).state.list?.members ?? [];
+    const members = (await targetOf()).state.members;
     if (!members.some(({ agentId }) => agentId === hermes.identity.agentId)) await (await targetOf()).setMembers([...members, { agentId: hermes.identity.agentId as string, name: 'Hermes', keys: hermes.identity.keys.publicKeys }]);
     const project = await again(hermes).open(target.id);
     const base = await project.createTicket({ title: 'Comes first' });
@@ -122,19 +121,18 @@ describe('a takeover across a restored backup', () => {
     const draft = await saveDraft(project, created, { title: 'Screen', html: '<p>x</p>' });
     const image = PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64');
     await addScreenshot(project, { ticketId: created, id: draft.id, version: 1 }, { png_base64: image, width: 390, height: 200, theme: 'light' });
-    const shot = fileHashOf(hermes.store.entries(target.id).flatMap(({ entry }) => entry.changes).find(({ kind }) => kind === 'draft.screenshot') as ChainChange) as string;
-    const file = path.join(hermes.store.directory, 'projects', `${target.id}.files`, created, `${shot}.json`);
-    expect(fs.existsSync(file)).toBe(true);
-    if (!hasShot) fs.rmSync(file);
+    const shot = project.state.tickets.get(created)?.drafts[0]?.versions[0]?.screenshots[0]?.file.blocks ?? [];
+    expect(blocksLeft(hermes.store, target.id, shot)).toEqual(shot);
+    if (!hasShot) hermes.store.removeBlocks(target.id, hermes.store.entries(target.id), (block) => shot.includes(block));
     await server.agent(again(owner), 'Iris', [target.id]);
-    expect((await targetOf()).state.list?.members.map(({ name }) => name)).toContain('Iris');
-    const length = server.db.e2e.entries(target.id, 0, 200).length;
+    expect((await targetOf()).state.members.map(({ name }) => name)).toContain('Iris');
+    const length = server.db.e2e.entries(target.id, 0).length;
     owner = await server.restore(backup, owner);
-    const kept = server.db.e2e.entries(target.id, 0, 200).length;
+    const kept = server.db.e2e.entries(target.id, 0).length;
     expect(kept).toBeLessThan(length);
     // Only the agent has what came after the backup, also of the files
     owner.store.shorten(target.id, kept, () => undefined);
-    fs.rmSync(path.join(owner.store.directory, 'projects', `${target.id}.files`, created), { recursive: true, force: true });
+    owner.store.removeAllBlocks(target.id);
     await closeAll();
     shown = [];
     await takeOver().reject();
@@ -160,10 +158,10 @@ describe('a takeover across a restored backup', () => {
     const [before, after] = ['Comes first', 'New work'].map((title) => ticketViews(rescued).find((each) => each.title === title)?.id as string) as [string, string];
     const saved = rescued.state.tickets.get(after);
     expect(saved?.dependsOn).toEqual([before]);
-    expect(saved?.comments.map(({ id, body }) => rescued.text(body, 'comment', id, 'body')).join('\n')).toContain('Comment');
+    expect(saved?.comments.map(({ body }) => textOf(body)).join('\n')).toContain('Comment');
     const [version] = [...saved?.drafts.values() ?? []].flatMap(({ versions }) => versions);
     expect(version?.screenshots).toHaveLength(hasShot ? 1 : 0);
-    if (hasShot) expect(pngOf(rescued, after, version as DraftVersion, version?.screenshots[0]?.id as string)?.toString('base64')).toBe(image);
+    if (hasShot) expect(pngOf(rescued, version as DraftVersion, version?.screenshots[0]?.id as string)?.toString('base64')).toBe(image);
     await rescued.createTicket({ title: 'Writable' });
     expect((await targetOf()).state.takeover?.status).toBe('rejected');
   });
@@ -172,11 +170,11 @@ describe('a takeover across a restored backup', () => {
     const target = await interrupt();
     const backup = server.backup();
     await takeOver().run();
-    const members = (await targetOf()).state.list?.members.filter(({ agentId }) => agentId !== hermes.identity.agentId) ?? [];
+    const members = (await targetOf()).state.members.filter(({ agentId }) => agentId !== hermes.identity.agentId);
     await (await targetOf()).setMembers([...members, { agentId: hermes.identity.agentId as string, name: 'Hermes', keys: hermes.identity.keys.publicKeys }]);
     await (await again(hermes).open(target.id)).createTicket({ title: 'New work' });
     owner = await server.restore(backup, owner);
-    owner.store.shorten(target.id, server.db.e2e.entries(target.id, 0, 200).length, () => undefined);
+    owner.store.shorten(target.id, server.db.e2e.entries(target.id, 0).length, () => undefined);
     await closeAll();
     await takeOver().reject();
     const rejected = await targetOf();
@@ -186,9 +184,9 @@ describe('a takeover across a restored backup', () => {
     await new Restore(owner).grant(hermes.identity.agentId as string, [target.id]);
     await again(hermes).refresh().catch(() => undefined);
     const { store } = hermes;
-    const left = [...store.entries(target.id), ...store.read(`projects/${target.id}.aside.json`) as ReturnType<typeof store.entries>];
+    const left = [...store.entries(target.id), ...store.read(`projects/${target.id}.aside.json`) as Entry[]];
     expect(left.length).toBeGreaterThan(0);
-    expect(left.flatMap(({ contents }) => contents).filter((content) => content?.sealed !== undefined)).toEqual([]);
+    expect(left.flatMap((entry) => store.blocks(target.id, { entry })).filter((data) => data !== null)).toEqual([]);
     expect((await new Rescue(owner).view(target.id)).tickets).toEqual([]);
   });
 

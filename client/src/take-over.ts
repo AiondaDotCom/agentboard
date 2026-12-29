@@ -65,9 +65,11 @@ export class TakeOver {
   /** Ends the takeover without a result. The old project can be changed again. */
   async reject(): Promise<void> {
     const project = await this.require('running');
+    // Exactly what is compared now
+    const { head } = project.state;
     if (project.state.takeover?.interrupted === true) this.dialog.say(...await this.leftOnlyThere(project), ...missingAgents(project));
     if (!await this.dialog.confirm(message('Reject the takeover? The old project can be changed again. The new one is hidden and cannot be restored'), 'Reject')) return;
-    await project.rejectTakeover();
+    await project.rejectTakeover(head);
     if (project.state.takeover?.status !== 'rejected') throw new MessageError(message('The takeover was released in the meantime'));
     this.dialog.say(message('Rejected. The new project {id} is in the trash, where you can delete it for good.', { id: project.id }));
   }

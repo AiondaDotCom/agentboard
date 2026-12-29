@@ -1224,8 +1224,8 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
     onlyHere: { digest: hash('9'), isOldThere: false, tickets: [{ id: 't1', title: 'Pay by invoice', parts: ['the whole ticket'] }, { id: 't2', title: 'Login fails', parts: ['comments', 'drafts'] }] },
     gaps: [{ missingUntil: 11, known: [{ seq: 12, kinds: ['ticket.create'] }] }],
     missing: [
-      { seq: 3, index: 0, objectId: 't2', ticketId: 't2', title: 'Login fails', fields: ['column', 'assignee', 'group', 'dependsOn'], needed: { column: 'backlog', assignee: 'g2', group: 'login', dependsOn: ['t1'] } },
-      { seq: 4, index: 0, objectId: 'c1', ticketId: 't2', title: 'Login fails', fields: ['body'], needed: {} },
+      { seq: 3, time, kind: 'ticket.update', ticketId: 't2', title: 'Login fails' },
+      { seq: 4, time, kind: null, ticketId: null, title: '' },
     ],
     orders: [
       { hash: hash('c'), seq: 7, project: false, certain: true, tickets: [{ id: 't3', title: 'Private data', changedLater: true }] },
@@ -1238,7 +1238,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   };
   const stuck = {
     ...project, id: 'p2', name: 'p2', head: null, formerOwner: false, back: null, until: null, takeover: null, histories: [], gaps: [], missing: [], missingEpochs: [], missingPeriods: [], orders: [], computers: [], agents: [], onlyHere: null,
-    problem: 'The first member list of this project is missing or damaged in every copy so far. Without it nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy',
+    problem: 'The history of this project is damaged or incomplete in every copy so far. Nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy',
     stuck: { source: 'old1', sourceExists: false, givenUp: false },
   };
   const view = {
@@ -1292,7 +1292,6 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
     { title: 'Is this your project?', confirm: 'This is my project. It gets my current keys.', shot: 'owner' },
     { title: 'Changes that nobody can put together', confirm: 'I give up these changes.', shot: 'gaps' },
     { title: 'Content that nobody has any more', confirm: 'I give up this content. It will be shown as lost.', shot: 'lost' },
-    { title: 'New values', shot: 'values' },
     { title: 'Was this deleted for good by you?', shot: 'orders' },
     { title: 'Which computers are yours?', shot: 'computers' },
     { title: 'Some agents have not reported yet', confirm: 'Go on without them', shot: 'silent' },
@@ -1301,16 +1300,13 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   const question = page.locator('#question');
   for (const { title, confirm, shot } of questions) {
     await expect(question).toHaveText(title);
-    if (title !== 'New values') await expect(content.locator('input:checked')).toHaveCount(0);
+    await expect(content.locator('input:checked')).toHaveCount(0);
+    if (shot === 'lost') await expect(content).toContainText(/Login fails: Ticket changed .*A change nobody can tell anything about/);
     await shoot(page, `restore-7-${shot}`, true);
     if (confirm !== undefined) {
       await onward.press('Enter');
       await expect(question).toHaveText(title);
       await content.getByRole('checkbox', { name: confirm }).press('Space');
-    }
-    if (title === 'New values') {
-      await expect(content).toContainText('Last known: Iris');
-      await content.getByLabel('Login fails: Column').selectOption('done');
     }
     await onward.press('Enter');
   }
@@ -1327,11 +1323,11 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await finish.press('Enter');
   await expect(page.locator('#error')).toContainText('Look at it again');
   expect(sent).toEqual([{ route: '/projects/p1/close', body: {
-    head: project.head, computers: [], orders: [hash('c'), hash('e')], values: { t2: { column: 'done', assignee: null, group: 'login', dependsOn: ['t1'] } }, accept_lost: true, accept_gaps: true, accept_only_here: hash('9'), confirm_owner: true,
+    head: project.head, computers: [], orders: [hash('c'), hash('e')], accept_lost: true, accept_gaps: true, accept_only_here: hash('9'), confirm_owner: true,
   } }]);
   // Nothing that was entered is gone after the refusal
   for (let step = 0; step < 4; step++) await page.getByRole('button', { name: 'Previous question' }).press('Enter');
-  await expect(content.getByLabel('Login fails: Column')).toHaveValue('done');
+  await expect(content.getByRole('checkbox', { name: 'I give up this content.' })).toBeChecked();
 
   // A project nobody can check: what can be read, and giving it up
   await page.locator('.restore-waiting button', { hasText: 'p2' }).press('Enter');

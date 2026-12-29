@@ -23,7 +23,7 @@ import { memberOf } from './computer.js';
 import { Past, reportBack } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
 import { isWorthAnotherAttempt } from './plain-operations.js';
-import { repaired } from './repaired.js';
+import { recovering, repaired } from './repaired.js';
 import { route } from './route.js';
 import { isRefusal, told, UncertainError } from './repeated.js';
 import { Store, type Identity } from './store.js';
@@ -302,18 +302,16 @@ export class Project {
     return items.filter(({ kind, objectId }) => !known.has(`${kind}/${objectId}`) && (kind === 'ticket.delete' ? (tickets.get(objectId)?.deleted ?? null) === null : !usedIds.has(objectId)));
   }
 
-  /** Nothing else may have been added since `head`. */
-  releaseTakeover(head: ChainHead): Promise<void> {
+  /** Nothing else may have been added since `head`. The same for rejecting, or something would be hidden that nobody has compared. */
+  releaseTakeover(head: ChainHead): Promise<void> { return this.endTakeover('release', head); }
+  rejectTakeover(head: ChainHead): Promise<void> { return this.endTakeover('reject', head); }
+
+  private endTakeover(step: 'release' | 'reject', head: ChainHead): Promise<void> {
     return this.write((draft) => {
       if (this.current.takeover?.status !== 'running') return draft;
       if (head.hash !== this.chain.head.hash) throw new BoardRuleError('changed', 'The new project was changed since the comparison. Continue the takeover to compare again');
-      return { ...draft, admin: { takeover: { step: 'release' } } };
+      return { ...draft, admin: { takeover: { step } } };
     }, 'owner');
-  }
-
-  /** Whatever was added meanwhile is rejected as well. */
-  rejectTakeover(): Promise<void> {
-    return this.write((draft) => (this.current.takeover?.status === 'running' ? { ...draft, admin: { takeover: { step: 'reject' } } } : draft), 'owner');
   }
 
   /** Deletes the readable project of the takeover for good. The entry is added once, also when this is repeated. */
@@ -405,7 +403,7 @@ export class Project {
       if (lostEpochs.length === 0) return { ...next, admin: { owner: true, card, access } };
       const away = new Set([...this.current.away].filter((id) => !access.removed.includes(id)));
       return {
-        ...next, changes: stateChanges(repaired(this.current, members, away, draft.author)),
+        ...next, changes: stateChanges(repaired(this.recovered(), members, away, draft.author)),
         admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs), rejected: [] } },
       };
     }, 'new owner');
@@ -420,15 +418,21 @@ export class Project {
       const next = this.replaceMembers(draft, members, true, [], true);
       const access = next.admin?.access as NonNullable<Admin['access']>;
       const epochs = lostEpochs.length === 0 ? {} : { lostEpochs };
-      if (purge.project) return { ...next, admin: { close, access, ...epochs, project: { step: 'purge', refers: this.current.deleted ?? head } } };
+      if (purge.project) {
+        const { seq, hash } = this.current.deleted ?? head;
+        return { ...next, admin: { close, access, ...epochs, project: { step: 'purge', refers: { seq, hash } } } };
+      }
       const blocks = new Set([...this.unreadableBlocks(lostEpochs), ...purge.blocks, ...[...purge.tickets].flatMap((id) => this.blocksOfTicket(id))].filter((id) => !this.current.removed.has(id)));
       const removal = blocks.size === 0 ? {} : { remove: { blocks: [...blocks], rejected: [] } };
       const admin = { close, access, ...epochs, ...removal };
       if (this.current.takeover?.status === 'running') return { ...next, admin };
       const away = new Set([...this.current.away, ...this.current.members.map(({ agentId }) => agentId)]);
-      return { ...next, admin, changes: stateChanges(repaired(this.current, members, away, draft.author, purge.tickets)) };
+      return { ...next, admin, changes: stateChanges(repaired(this.recovered(), members, away, draft.author, purge.tickets)) };
     }, 'owner');
   }
+
+  /** The board with everything that can still be read, also where it needs something that is gone. */
+  private recovered(): BoardState { return buildBoard(this.id, this.identity.owner, this.steps, recovering()); }
 
   /** `isKeeping`: whoever is missing in the list is only not back yet. */
   private replaceMembers(draft: Draft, members: readonly Member[], isNewEpoch: boolean, gone: readonly string[], isKeeping = false): Draft {
