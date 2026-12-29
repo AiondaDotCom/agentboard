@@ -50,8 +50,8 @@ function applySettled(state: BoardState, changes: readonly Change[], { admin }: 
     try {
       applyChange({ draft, change, mark, isTakenOver: false }, isOwner);
       state = draft;
-    } catch (error) {
-      if (!(error instanceof BoardRuleError)) throw error;
+    } catch {
+      // Whatever is wrong with it is the same for everyone, and must not stop anybody
     }
   }
   return state;

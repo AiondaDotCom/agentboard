@@ -245,6 +245,19 @@ describe('the board as the owner writes it down', () => {
 });
 
 describe('what nobody can read', () => {
+  it('is missing if any part of a long head is gone, and wrong if its author built it wrongly', () => {
+    const world = new World(owner).start(MEMBERS);
+    // So many changes that their list does not fit into one block
+    const written = world.write(hermes, { changes: Array.from({ length: 200 }, (_, index) => ticket(`ticket-${String(index).padStart(4, '0')}`)) });
+    const context = { projectId: world.projectId, epoch: 1 };
+    const key = world.keys.get(1) as Buffer;
+    world.accept(iris, [sealBlock(Buffer.from('?'), context, key), sealBlock(Buffer.from('?'), context, key)]);
+    world.lose((id) => id === written.blocks[1]?.id);
+    expect(world.steps.map(({ content }) => (content === 'gone' ? 'gone' : Object.keys(content).join()))).toEqual(['changes', 'gone', 'broken']);
+    expect([...world.board.gaps]).toEqual([2]);
+    expect([...world.board.refused.keys()]).toEqual([3]);
+  });
+
   it('is named and changes nothing', () => {
     const world = new World(owner).start(MEMBERS);
     world.write(hermes, { changes: [ticket(T1), ticket(T2)] });
