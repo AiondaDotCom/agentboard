@@ -23,7 +23,7 @@ describe('messages with binary parts', () => {
   });
 
   it('are refused if they are malformed', () => {
-    const wrong = [Buffer.of(1), framed('{}').subarray(0, 5), framed('no json'), framed('{}', Buffer.of(1)), framed('{"$bytes":2}', Buffer.of(1)), framed('{"$bytes":-1}'), framed('{"$bytes":"1"}')];
+    const wrong = [Buffer.of(1), framed('{}').subarray(0, 5), framed('no json'), framed('{}', Buffer.of(1)), framed('{"$bytes":2}', Buffer.of(1)), framed('{"$bytes":-1}'), framed('{"$bytes":"1"}'), framed(`${'['.repeat(100_000)}${']'.repeat(100_000)}`)];
     for (const body of wrong) expect(() => decodeBody(body)).toThrow('Malformed message');
   });
 });

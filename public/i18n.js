@@ -344,6 +344,7 @@
     "From {from} until {until}": "Von {from} bis {until}",
     "Go on with history {letter}": "Mit Verlauf {letter} weitermachen",
     "There are different histories": "Es gibt verschiedene Verläufe",
+    "The server has this project only from other copies, and none of them counts there yet. Choose the one that goes on.": "Der Server hat dieses Projekt nur aus anderen Kopien, und dort zählt noch keine davon. Wähle die, mit der es weitergeht.",
     "After {time}, work went on in different ways, for example because an older backup was restored. Only one can go on. The changes of the others are kept aside, and you can enter them again later.": "Ab {time} ging es unterschiedlich weiter, zum Beispiel weil ein älteres Backup eingespielt wurde. Nur einer kann weitergehen. Die Änderungen der anderen werden beiseitegelegt, und du kannst sie später neu eintragen.",
     "These changes will no longer count": "Diese Änderungen gelten dann nicht mehr",
     "They are kept aside, but are no longer in the project:": "Sie werden beiseitegelegt, stehen aber nicht mehr im Projekt:",

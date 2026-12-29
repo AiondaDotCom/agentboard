@@ -37,14 +37,32 @@ export class RestoreStore {
   // ---- Projects that wait for the owner ----
 
   isOpen(projectId: string): boolean {
-    return this.db.prepare('SELECT 1 FROM sealed_restores WHERE project_id = ?').get(projectId) !== undefined;
+    return this.db.prepare('SELECT 1 FROM sealed_restores WHERE project_id = ? AND closed = 0').get(projectId) !== undefined;
   }
 
   open(projectId: string): void {
-    this.db.prepare('INSERT OR IGNORE INTO sealed_restores (project_id) VALUES (?)').run(projectId);
+    this.db.prepare('INSERT OR REPLACE INTO sealed_restores (project_id) VALUES (?)').run(projectId);
   }
 
-  /** The owner went back to this entry on purpose, although later ones are known. */
+  /** A closing entry for this data has come back. It counts once everything it needs is there. */
+  setClosing(projectId: string, hash: string): void {
+    this.db.prepare('UPDATE sealed_restores SET closing = ? WHERE project_id = ?').run(hash, projectId);
+  }
+
+  isClosing(projectId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM sealed_restores WHERE project_id = ? AND closing IS NOT NULL AND closed = 0').get(projectId) !== undefined;
+  }
+
+  /** Closed by an entry that came back. */
+  resumeProject(projectId: string): void {
+    this.db.prepare('UPDATE sealed_restores SET closed = 1 WHERE project_id = ?').run(projectId);
+  }
+
+  isResumed(projectId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM sealed_restores WHERE project_id = ? AND closed = 1').get(projectId) !== undefined;
+  }
+
+  /** Nothing is added after this entry, although later ones are known. */
   stopAt(projectId: string, hash: string | null): void {
     this.db.prepare('UPDATE sealed_restores SET stop_at = ? WHERE project_id = ?').run(hash, projectId);
   }
@@ -97,28 +115,70 @@ export class RestoreStore {
 
   /** What is there already keeps its sender and only gets blocks that were missing. */
   addAside(entry: Entry, blocks: readonly (Buffer | null)[], sender?: { readonly agentId: string; readonly isUnchecked: boolean }): void {
-    const { projectId, seq, author } = entry;
-    this.db.prepare('INSERT OR IGNORE INTO sealed_aside (project_id, hash, seq, entry, agent_id, unchecked) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(projectId, entryHash(entry), seq, JSON.stringify(entry), sender?.agentId ?? null, sender?.isUnchecked === true ? 1 : 0);
+    const { projectId, seq, prev, author } = entry;
+    this.db.prepare('INSERT OR IGNORE INTO sealed_aside (project_id, hash, seq, prev, blocks, entry, agent_id, unchecked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(projectId, entryHash(entry), seq, prev, entry.blocks.length, JSON.stringify(entry), sender?.agentId ?? null, sender?.isUnchecked === true ? 1 : 0);
     const insert = this.db.prepare(`INSERT INTO sealed_blocks (project_id, id, hash, author, data) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT DO UPDATE SET data = COALESCE(data, excluded.data)`);
     entry.blocks.forEach(({ id, hash }, index) => { insert.run(projectId, id, hash, author, blocks[index] ?? null); });
   }
 
-  /** Hashes of what this agent has delivered. */
-  asideFrom(projectId: string, agentId: string): { hash: string; isUnchecked: boolean }[] {
-    const rows = this.db.prepare('SELECT hash, unchecked FROM sealed_aside WHERE project_id = ? AND agent_id = ?').all(projectId, agentId) as { hash: string; unchecked: number }[];
-    return rows.map(({ hash, unchecked }) => ({ hash, isUnchecked: unchecked === 1 }));
+  /** How much of what this agent has delivered is still aside: entries, blocks they name, ends of histories, and entries nobody could check. */
+  asideFrom(projectId: string, agentId: string): { entries: number; blocks: number; histories: number; unchecked: number } {
+    return this.db.prepare(`SELECT COUNT(*) AS entries, COALESCE(SUM(blocks), 0) AS blocks, COALESCE(SUM(unchecked), 0) AS unchecked,
+      COALESCE(SUM(unchecked = 0 AND NOT EXISTS (SELECT 1 FROM sealed_aside later WHERE later.project_id = own.project_id AND later.prev = own.hash)), 0) AS histories
+      FROM sealed_aside own WHERE project_id = ? AND agent_id = ?`).get(projectId, agentId) as { entries: number; blocks: number; histories: number; unchecked: number };
   }
 
-  /** By hash, in the order of their numbers. */
-  aside(projectId: string): Map<string, Entry> {
-    const rows = this.db.prepare('SELECT hash, entry FROM sealed_aside WHERE project_id = ? ORDER BY seq, hash').all(projectId) as { hash: string; entry: string }[];
+  /** In the order of their numbers, beginning with the one at this place. */
+  *aside(projectId: string, from = 0): Generator<Entry> {
+    const next = this.db.prepare('SELECT entry FROM sealed_aside WHERE project_id = ? ORDER BY seq, hash LIMIT 200 OFFSET ?').pluck();
+    let place = from;
+    let rows: string[];
+    do {
+      rows = next.all(projectId, place) as string[];
+      yield* rows.map((entry) => JSON.parse(entry) as Entry);
+      place += rows.length;
+    } while (rows.length > 0);
+  }
+
+  asideAt(projectId: string, hash: string): Entry | undefined {
+    const row = this.db.prepare('SELECT entry FROM sealed_aside WHERE project_id = ? AND hash = ?').pluck().get(projectId, hash) as string | undefined;
+    return row === undefined ? undefined : JSON.parse(row) as Entry;
+  }
+
+  /** What names this entry as the one before it. */
+  followers(projectId: string, hash: string): Entry[] {
+    return (this.db.prepare('SELECT entry FROM sealed_aside WHERE project_id = ? AND prev = ? ORDER BY hash').pluck().all(projectId, hash) as string[]).map((entry) => JSON.parse(entry) as Entry);
+  }
+
+  /** By hash. Only agents have such entries. */
+  unchecked(projectId: string): Map<string, Entry> {
+    const rows = this.db.prepare('SELECT hash, entry FROM sealed_aside WHERE project_id = ? AND unchecked = 1').all(projectId) as { hash: string; entry: string }[];
     return new Map(rows.map(({ hash, entry }) => [hash, JSON.parse(entry) as Entry]));
+  }
+
+  setChecked(projectId: string, hash: string): void {
+    this.db.prepare('UPDATE sealed_aside SET unchecked = 0 WHERE project_id = ? AND hash = ?').run(projectId, hash);
+  }
+
+  /** With all blocks that no other entry names. */
+  dropAside(projectId: string, entries: Iterable<readonly [string, Entry]>): void {
+    for (const [hash, entry] of entries) {
+      const blocks = JSON.stringify(entry.blocks.map(({ id }) => id));
+      this.removeAside(projectId, hash);
+      this.db.prepare(`DELETE FROM sealed_blocks WHERE project_id = ? AND seq IS NULL AND id IN (SELECT value FROM json_each(?))
+        AND id NOT IN (SELECT json_extract(block.value, '$.id') FROM sealed_aside other, json_each(other.entry, '$.blocks') block WHERE other.project_id = ?)`).run(projectId, blocks, projectId);
+    }
   }
 
   countAside(projectId: string): number {
     return this.db.prepare('SELECT COUNT(*) FROM sealed_aside WHERE project_id = ?').pluck().get(projectId) as number;
+  }
+
+  /** Also of projects the backup does not have. */
+  asideProjects(): string[] {
+    return this.db.prepare('SELECT DISTINCT project_id FROM sealed_aside ORDER BY project_id').pluck().all() as string[];
   }
 
   /** The entry is part of the history now. Its blocks stay. */

@@ -564,6 +564,8 @@ export class Project {
 
   /** The same in histories the owner has decided against. The server still has them, and their blocks. */
   private async blocksAside(id: string): Promise<string[]> {
+    // What only this computer has could come back later
+    if (this.past.aside().length > 0) await this.past.deliver(this.chain.head.hash);
     const { entries, keys } = await serverAside(this.api, this.id);
     return this.past.blocksOfTicket(id, entries, keys);
   }

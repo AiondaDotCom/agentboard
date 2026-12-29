@@ -181,10 +181,11 @@ export class Past {
     if (gone.size > 0) this.store.removeBlocks(this.id, aside, (id) => gone.has(id));
   }
 
-  /** The blocks with content of one ticket in other histories, here and in `given`. */
+  /** The blocks with content of one ticket in other histories, `given` by the server. It refuses ids it never heard of. */
   blocksOfTicket(id: string, given: readonly StoredEntry[], keys: readonly WrappedKey[]): string[] {
     const every = openKeys(this.id, [...keys, ...this.keys()], this.identity);
-    return [...given, ...this.aside().map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].flatMap((stored) => blocksOfTickets(openAny(stored, every))
+    const there = new Set(given.map(({ entry }) => entryHash(entry)));
+    return [...given, ...this.aside().filter((entry) => there.has(entryHash(entry))).map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].flatMap((stored) => blocksOfTickets(openAny(stored, every))
       .flatMap(([block, ticket]) => (ticket === id ? [block] : [])));
   }
 
@@ -291,7 +292,11 @@ export class Past {
     // The keys come at the end, when all lists that name them are there
     const listed = new Set(all.flatMap(({ admin }) => Object.values(admin?.access?.keys ?? {})));
     for (const entries of inParts(all.map((entry) => ({ entry, blocks: entry.blocks.map(() => null) })))) await send({ entries });
-    let answer = await send({ entries: [], keys: this.keys().filter((key) => listed.has(wrappedKeyHash(key))) });
+    let answer = await send({ entries: [], keys: this.keys().filter((key) => listed.has(wrappedKeyHash(key))) }).catch((error: unknown) => {
+      // Signed with keys of the owner that this server does not know. Then it names the key as missing
+      if (!(error instanceof ServerError && error.status === 400)) throw error;
+      return send({ entries: [] });
+    });
     // One answer names only so many. This copy may have none of these, but some of the next
     for (let after = ''; ;) {
       for (const entries of inParts(this.withBlocks(all, new Set(answer.wanted)))) await send({ entries });

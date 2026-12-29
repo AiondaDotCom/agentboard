@@ -56,16 +56,20 @@ it('writes and reads the largest texts and images through MCP and the local boar
   const call = await connect(hermes);
   const { id, version_id: version } = await call('create_ticket', { project_id: project.id, title: 'One' });
   const target = { project_id: project.id, ticket_id: id };
-  const updated = await call('update_ticket', { ...target, description: LARGE, blocked_reason: LARGE, expected_version: version });
-  expect(updated.description === LARGE && updated.blockedReason === LARGE).toBe(true);
-  await call('add_comment', { ...target, body: LARGE });
+  expect((await call('update_ticket', { ...target, description: LARGE, expected_version: version })).description === LARGE).toBe(true);
+  // The history keeps every text, so all of it together would fill the project
+  const more = await owner.create('More', '', DEFAULT_COLUMNS);
+  const about = await more.createTicket({ title: 'One', blockedReason: LARGE });
+  await more.addComment(about, LARGE);
   const draft = await call('save_html_draft', { ...target, title: 'Screen', html: '<p>x</p>' });
   const shot = await call('add_draft_screenshot', { ...target, draft_id: draft.id, version: 1, expected_version: draft.version_id, ...SHOT });
 
   const other = await fresh(owner, 'second-computer').open(project.id);
   const [ticket] = ticketViews(other);
-  expect(ticket?.description === LARGE && ticket.blockedReason === LARGE).toBe(true);
-  expect(commentViews(other, other.requireTicket(id as string))[0]?.body === LARGE).toBe(true);
+  expect(ticket?.description === LARGE).toBe(true);
+  const copy = await fresh(owner, 'second-computer').open(more.id);
+  expect(ticketViews(copy)[0]?.blockedReason === LARGE).toBe(true);
+  expect(commentViews(copy, copy.requireTicket(about))[0]?.body === LARGE).toBe(true);
   const known = await fresh(owner, 'second-computer').open(project.id);
   expect(known.entries).toHaveLength(other.entries.length);
 

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { anyBody } from '../../../src/api/middleware/json-bodies.js';
 import { createBatchRoutes } from '../../../src/api/routes/batch.js';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
@@ -331,7 +331,7 @@ describe('check access', () => {
     // Neither blocks nor project keys
     expect(read.body).toEqual({ entries: forge.sent.slice(0, 2).map(({ entry }) => entry), head: { seq: 2, hash: forge.sent[2]?.entry.prev }, open: true });
     for (const route of [entries(), `/restore${project('/aside')}`]) expect((await send('get', route, as(checker))).status).toBeGreaterThanOrEqual(401);
-    expect((await send('post', entries(), as(checker), forge.sign(hermes))).status).toBe(404);
+    expect((await send('post', entries(), as(checker), forge.sign(hermes))).body).toMatchObject({ code: 'restore_open' });
     expect((await send('put', `/restore${project('/choice')}`, as(checker), {})).status).toBe(403);
     expect((await deliver(forge.sent, as(checker))).body).toMatchObject({ head: { seq: 3 } });
     expect((await send('get', '/projects', as(checker))).body).toEqual([]);
@@ -569,7 +569,7 @@ describe('without a restore that is open', () => {
     expect((await deliver([fork.sign(hermes)], as(agents.hermes))).status).toBe(200);
   });
 
-  it('accepts a removal of another history also for blocks that only this one has, and does not carry it out', async () => {
+  it('keeps a removal of another history, also of blocks that are only in this one', async () => {
     const shared = await write(hermes);
     const fork = forkAt(2);
     const own = fork.do(hermes);
@@ -579,12 +579,12 @@ describe('without a restore that is open', () => {
     const good = fork.removal([idsOf(shared)[1] as string, idsOf(own)[1] as string]);
     const other = fork.removal([idsOf(here)[1] as string]);
     expect((await deliver([own, more, good, other], as(agents.hermes))).body).toMatchObject({ refused: 0 });
-    expect(blocksAt(3)).toEqual(here.blocks);
     // A block cannot be used twice in the same history either
     const reused = fork.signWith(hermes, own.entry.blocks, own.blocks as Buffer[]);
     expect((await deliver([reused], as(agents.hermes))).body).toMatchObject({ refused: 1 });
     expect(await statusOf()).toMatchObject({ aside: 4 });
     expect(blocksAt(2)).toEqual(shared.blocks);
+    expect(blocksAt(3)).toEqual(here.blocks);
     // Nor in the history that counts, as long as the other one is kept
     expect((await post(forge.signWith(hermes, own.entry.blocks, own.blocks as Buffer[]), as(agents.hermes))).body.error).toMatch(/already used/);
   });
@@ -1019,6 +1019,361 @@ describe('lost content', () => {
     expect((await choose(forge.state.head.hash)).body).toEqual({ head: forge.state.head });
     expect((await send('get', entries(), person)).body.entries).toEqual(forge.stored());
     expect((await close()).status).toBe(200);
+  });
+});
+
+describe('limits for agents', () => {
+  /** Signs on top of the head without telling anybody. */
+  const branch = (fork: SealedForge, count: number, blocks = 2): StoredEntry[] => Array.from({ length: count }, () => {
+    const { entry } = fork.do(hermes, { count: blocks });
+    return { entry, blocks: entry.blocks.map(() => null) };
+  });
+  const isKept = async (given: readonly StoredEntry[]): Promise<number> => (await deliver(given, as(agents.hermes))).status;
+
+  it('Agent legt sehr viel beiseite: entries and blocks are limited, also without their data', async () => {
+    await write(iris);
+    const [first] = branch(forkAt(1), 1);
+    expect(await isKept([first as StoredEntry])).toBe(200);
+    sql('UPDATE sealed_aside SET blocks = 131071');
+    expect(await isKept(branch(forkAt(1), 1))).toBe(409);
+    sql('UPDATE sealed_aside SET blocks = 2');
+    sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) INSERT INTO sealed_aside (project_id, hash, seq, prev, blocks, entry, agent_id)
+      SELECT project_id, 'x' || i, 9, 'x' || (i + 1), 0, '{}', agent_id FROM sealed_aside, n`);
+    expect(await isKept(branch(forkAt(1), 1))).toBe(409);
+    expect((await statusOf()).aside).toBe(10_001);
+    // The owner is not held up by it
+    expect((await deliver(branch(forkAt(1), 1))).status).toBe(200);
+  });
+
+  it('Langer Verlauf beiseite: is not checked again for every part', async () => {
+    await write(iris);
+    const fork = forkAt(1);
+    expect(await isKept(branch(fork, 40))).toBe(200);
+    expect(await isKept(branch(fork, 1))).toBe(200);
+    // Only where it leaves the other history
+    expect(service.restore['checkedAgain'].entries.get(agents.hermes.id)).toBe(1);
+  });
+
+  it('Viele Verläufe beiseite: all of them are listed once, over several answers', async () => {
+    await write(iris);
+    const fork = forkAt(1);
+    const all = Array.from({ length: 230 }, () => fork.sign(hermes));
+    await deliver(all);
+    const seen: string[] = [];
+    for (let from: number | null = 0; from !== null;) {
+      const { entries: page, next } = (await send('get', `/restore${project('/aside')}?from=${String(from)}`, person)).body as { entries: StoredEntry[]; next: number | null };
+      seen.push(...page.map(({ entry }) => entryHash(entry)));
+      from = next;
+    }
+    expect(seen).toEqual(all.map(({ entry }) => entryHash(entry)).sort());
+  });
+
+  it('Agent lässt immer wieder nachprüfen: has to wait for the next minute', async () => {
+    await write(iris);
+    await write(iris);
+    expect(await isKept(branch(forkAt(2), 1))).toBe(200);
+    service.restore['checkedAgain'].entries.set(agents.hermes.id, 5000);
+    expect((await deliver(branch(forkAt(1), 1), as(agents.hermes))).body).toMatchObject({ code: 'too_fast' });
+    // Known by now, so nothing has to be checked again
+    expect(await isKept(branch(forkAt(2), 1))).toBe(200);
+    vi.useFakeTimers({ now: Date.now() + 61_000, toFake: ['Date'] });
+    try { expect(await isKept(branch(forkAt(1), 1))).toBe(200); } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps only so many states of other histories in memory', async () => {
+    await write(iris);
+    service.restore['known'].clear();
+    for (let index = 0; index < 60; index++) service.restore['known'].set(`x${String(index)}`, forge.state);
+    expect(await isKept(branch(forkAt(1), 1))).toBe(200);
+    expect(service.restore['known'].size).toBe(50);
+    expect(service.restore['known'].has('x0')).toBe(false);
+  });
+
+  it('Mehr fehlende Blöcke als in eine Antwort passen: the rest follows after the last one', async () => {
+    const added = await write(hermes);
+    const [creation] = forge.sent as [Submission];
+    sql(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000) INSERT INTO sealed_blocks (project_id, id, hash, author) SELECT ?, printf('%064d', i), 'x', 'x' FROM n`, forge.projectId);
+    const lostIds = [...idsOf(added), ...idsOf(creation)].sort();
+    lose(...lostIds);
+    const first = (await deliver([])).body as { wanted: string[]; more: boolean };
+    expect(first).toMatchObject({ more: true, wanted: expect.objectContaining({ length: 10_000 }) as unknown });
+    const { wanted, more } = (await deliver([], person, { wantedAfter: first.wanted.at(-1) })).body as typeof first;
+    expect([...first.wanted, ...wanted]).toEqual([...first.wanted, ...wanted].sort());
+    expect([...first.wanted, ...wanted]).toEqual(expect.arrayContaining(lostIds));
+    expect(more).toBe(false);
+    expect((await deliver([], person, { wantedAfter: 1 })).status).toBe(400);
+  });
+
+  it('Prüfzugang mit fremdem Namen: what nobody can check counts for whoever sent it, and a forged signature is refused', async () => {
+    await restoreNow();
+    const checker = service.reactivateAgent(agents.hermes.id);
+    await send('put', `/restore/checks/${checker.id}`, person, { projects: [forge.projectId] });
+    const before = db.e2e.countBlocks(forge.projectId, keyId(iris.publicKeys));
+    const lost = { seq: 50, hash: 'a'.repeat(64) };
+    const real = forge.sign(iris);
+    const signed: StoredEntry = { entry: signEntry(lost, { projectId: forge.projectId, epoch: 1, time: 1, operationId: randomUUID(), blocks: real.entry.blocks }, iris), blocks: real.blocks };
+    const forged = { ...signed, entry: { ...signed.entry, operationId: randomUUID() } };
+    expect((await deliver([forged], as(checker))).body).toMatchObject({ refused: 1 });
+    // Somebody this server does not know may have joined in between
+    const stranger = after(lost, forge.sign(hermes), generateKeyPair());
+    expect((await deliver([signed, stranger], as(checker))).body).toMatchObject({ refused: 0 });
+    expect(db.e2e.countBlocks(forge.projectId, keyId(iris.publicKeys))).toBe(before);
+    expect(db.restores.asideFrom(forge.projectId, checker.id)).toEqual({ entries: 2, blocks: 4, histories: 0, unchecked: 2 });
+    // Nor does an access list count that nobody has signed
+    const { access, keys } = forge.access(members());
+    const list = after(lost, forge.sign(hermes, { admin: { access } }), generateKeyPair());
+    expect((await deliver([list], as(checker), { keys })).status).toBe(400);
+  });
+});
+
+describe('order and repetition', () => {
+  it('Eintrag schon vor dem Backup beiseite gelegt: does not go first, the owner decides', async () => {
+    await write(hermes);
+    const early = forkAt(2).sign(hermes);
+    expect((await deliver([early], as(agents.hermes))).status).toBe(200);
+    backup();
+    const honest = await write(iris);
+    restore();
+    await confirm();
+    expect((await deliver([])).body).toMatchObject({ head: { seq: 2 } });
+    expect((await deliver([honest])).body).toMatchObject({ head: { seq: 2 } });
+    expect((await choose(entryHash(honest.entry))).body).toMatchObject({ head: { seq: 3 } });
+  });
+
+  it('Vorgangsnummer noch einmal verwendet: does not fit, and stops nothing', async () => {
+    const { entry: { operationId } } = await write(hermes);
+    await restoreNow();
+    const twice = forge.sign(hermes, { operationId });
+    expect((await deliver([twice])).body).toMatchObject({ head: { seq: 2 } });
+    expect((await choose(entryHash(twice.entry))).body.error).toMatch(/same operation twice/);
+    const good = forge.sign(hermes);
+    expect((await deliver([good])).body).toMatchObject({ head: { seq: 3 } });
+  });
+
+  it('Derselbe Eintrag zweimal in einer Lieferung: keeps what either of them has', async () => {
+    await write(hermes);
+    await restoreNow();
+    // Two could follow, so it stays aside
+    const [one, two] = [forge.sign(hermes), forge.sign(hermes)];
+    const { entry, blocks: [first, second] } = one;
+    expect((await deliver([{ entry, blocks: [first as Buffer, null] }, { entry, blocks: [null, second as Buffer] }, { entry, blocks: [null, null] }, two])).body).toMatchObject({ head: { seq: 2 }, wanted: [] });
+  });
+
+  it('Vorgänger kommt später: what nobody could check is judged again, and the rest goes with the closing entry', async () => {
+    await write(hermes);
+    await restoreNow();
+    const checker = service.reactivateAgent(agents.hermes.id);
+    await send('put', `/restore/checks/${checker.id}`, person, { projects: [forge.projectId] });
+    const fork = forkAt(1);
+    const [second, third, wrong] = [fork.do(hermes), fork.do(hermes), fork.sign(hermes, { admin: { rules: 2 } })];
+    expect((await deliver([third, wrong], as(checker))).body).toMatchObject({ refused: 0 });
+    expect(db.restores.unchecked(forge.projectId).size).toBe(2);
+    expect((await deliver([second], as(checker))).body).toMatchObject({ refused: 0 });
+    expect(db.restores.asideFrom(forge.projectId, checker.id)).toMatchObject({ entries: 2, histories: 1, unchecked: 0 });
+    expect(db.e2e.isBlockKnown(forge.projectId, idsOf(third)[0] as string)).toBe(true);
+    // Its predecessor never comes. A block that somebody else names as well stays
+    const lost = { seq: 50, hash: 'a'.repeat(64) };
+    const alone = after(lost, forge.sign(hermes));
+    const shared: StoredEntry = { entry: signEntry(lost, { projectId: forge.projectId, epoch: 1, time: 1, operationId: randomUUID(), blocks: second.entry.blocks }, hermes), blocks: second.blocks };
+    expect((await deliver([alone, shared], as(checker))).status).toBe(200);
+    expect((await close()).status).toBe(200);
+    expect((await statusOf()).aside).toBe(2);
+    expect(db.e2e.isBlockKnown(forge.projectId, idsOf(alone)[0] as string)).toBe(false);
+    expect(db.e2e.isBlockKnown(forge.projectId, idsOf(second)[0] as string)).toBe(true);
+    // Later deliveries are not held up by them
+    expect((await deliver([forkAt(1).sign(hermes)], as(checker))).status).toBe(200);
+  });
+
+  it('Abschluss kommt in Teilen zurück: the project opens only when everything is there, and what followed is added in any order', async () => {
+    await restoreNow();
+    backup();
+    const closing = forge.closing((await status()).set);
+    await must(closing);
+    agents = { ...agents, hermes: service.reactivateAgent(agents.hermes.id) };
+    const later = await write(hermes);
+    await must(forge.membership(members().slice(0, 1)));
+    putBack();
+    start();
+    await send('put', `/restore/checks/${agents.iris.id}`, person, { projects: [forge.projectId] });
+    const without = { ...closing, blocks: closing.blocks.map(() => null) };
+    await deliver([{ entry: without.entry, blocks: without.blocks }]);
+    expect(await statusOf()).toMatchObject({ open: true, closing: 1, missing: { epochs: [2], blocks: [{ seq: 2 }, { seq: 2 }] } });
+    await deliver([closing, forge.sent[3] as Submission]);
+    expect(await statusOf()).toMatchObject({ open: false, closing: 1, head: { seq: 2 }, aside: 1 });
+    expect(db.restores.checks()).toHaveLength(1);
+    await deliver([later]);
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 4 }, aside: 0 });
+    expect(db.restores.checks()).toEqual([]);
+    // From the next change on, the history has moved on
+    const fork = forge.fork();
+    await must(forge.sign(owner));
+    await deliver([fork.sign(owner)]);
+    expect(db.restores.isResumed(forge.projectId)).toBe(false);
+    expect(await statusOf()).toMatchObject({ head: { seq: 5 }, aside: 1 });
+  });
+
+  it('Abschluss kommt mit späterer Mitgliederliste auf einmal zurück: ends the check access as well', async () => {
+    await restoreNow();
+    backup();
+    await must(forge.closing((await status()).set));
+    await must(forge.membership([]));
+    putBack();
+    start();
+    await send('put', `/restore/checks/${agents.iris.id}`, person, { projects: [forge.projectId] });
+    await deliver(forge.sent);
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 3 } });
+    expect(db.restores.checks()).toEqual([]);
+  });
+
+  it('Wahl kommt verspätet noch einmal an: undoes nothing', async () => {
+    await write(hermes);
+    await restoreNow();
+    const { set } = await status();
+    const first = entryHash((forge.sent[0] as Submission).entry);
+    const wish = { hash: first, set, head: forge.state.head.hash };
+    const pick = async (body: object): Promise<Answer> => send('put', `/restore${project('/choice')}`, person, body);
+    expect((await pick({ ...wish, set: 'other' })).status).toBe(409);
+    expect((await pick({ ...wish, head: 'other' })).status).toBe(409);
+    expect((await pick(wish)).body).toEqual({ head: { seq: 1, hash: first } });
+    expect((await pick(wish)).body).toEqual({ head: { seq: 1, hash: first } });
+    forge = forkAt(1);
+    expect((await close()).status).toBe(200);
+    expect((await pick(wish)).status).toBe(409);
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 2 } });
+  });
+
+  it('Projekt fehlt im Backup und hat zwei Anfänge: is listed, and the owner chooses', async () => {
+    backup();
+    const id = randomUUID();
+    restore();
+    await confirm();
+    forge = new SealedForge(owner, id);
+    const [a, b] = [forge.creation(members()), forge.creation(members())];
+    expect((await deliver([a, b])).body).toMatchObject({ head: { seq: 0 } });
+    expect(await statusOf(id)).toMatchObject({ open: true, head: null, aside: 2, missing: NO_GAPS });
+    const pick = { hash: entryHash(a.entry), head: '' };
+    expect((await send('put', `/restore/projects/${id}/choice`, person, pick)).body).toMatchObject({ head: { seq: 1 } });
+    expect((await send('get', '/projects', person)).body).toContainEqual(expect.objectContaining({ id, head: { seq: 1, hash: pick.hash } }));
+    expect(await statusOf(id)).toMatchObject({ open: true, aside: 1 });
+  });
+});
+
+describe('what is there and what is not', () => {
+  it('Endgültig Gelöschtes: stays gone after going back to a history that does not have the order', async () => {
+    const added = await write(hermes);
+    const at = forge.state.head.hash;
+    const fork = forge.fork();
+    const [, second] = idsOf(added) as [string, string];
+    await must(forge.removal([second]));
+    await restoreNow();
+    expect((await choose(at)).status).toBe(200);
+    expect((await deliver([added])).body).toMatchObject({ wanted: [] });
+    expect(blocksAt(2)).toEqual([added.blocks[0], null]);
+    forge = fork;
+    expect((await close({ lost: [second] })).body.error).toMatch(/not exactly/);
+    expect((await close({ remove: [second, 'f'.repeat(64)] })).body.error).toMatch(/does not belong/);
+    expect((await close({ remove: [second] })).status).toBe(200);
+  });
+
+  it('Löschliste nennt Blöcke anderer Verläufe: also those that only a decision there names', async () => {
+    await write(hermes);
+    const fork = forkAt(1);
+    const [own, other] = [fork.do(hermes), 'e'.repeat(64)];
+    const order = fork.removal([other]);
+    await restoreNow();
+    await deliver([own, order]);
+    expect((await close({ remove: [idsOf(own)[1] as string, other] })).status).toBe(200);
+    expect((await send('get', `/restore${project('/aside')}`, person)).body).toMatchObject({ entries: [{ blocks: [own.blocks[0], null] }, {}] });
+  });
+
+  it('Ganzes Projekt endgültig gelöscht: nothing comes back, no key either, whatever history is chosen', async () => {
+    const added = await write(hermes);
+    const at = forge.state.head.hash;
+    const fork = forge.fork();
+    await purgeProject();
+    await restoreNow();
+    expect((await choose(at)).status).toBe(200);
+    expect((await deliver(forge.sent)).body).toMatchObject({ wanted: [], more: false });
+    expect(blocksAt(2)).toEqual([null, null]);
+    expect([...db.e2e.wrappedKeys(forge.projectId), ...db.restores.keys(forge.projectId)]).toEqual([]);
+    forge = fork;
+    expect((await close({ purge: true })).status).toBe(200);
+    expect(db.e2e.isBlockKnown(forge.projectId, idsOf(added)[0] as string)).toBe(true);
+  });
+
+  it('Beschädigte Bytes im Backup: count as missing, and the right ones replace them', async () => {
+    const added = await write(hermes);
+    const [first, second] = idsOf(added);
+    sql('UPDATE sealed_blocks SET data = ? WHERE id = ?', Buffer.alloc(8220), second);
+    await restoreNow();
+    expect((await statusOf()).missing.blocks).toEqual([{ id: second, seq: 2, index: 1 }]);
+    expect((await deliver([added])).body).toMatchObject({ wanted: [] });
+    expect(blocksAt(2)).toEqual(added.blocks);
+    // Damaged only later
+    sql('UPDATE sealed_blocks SET data = ? WHERE id = ?', Buffer.alloc(8220), first);
+    await deliver([added]);
+    expect(blocksAt(2)).toEqual(added.blocks);
+  });
+
+  it('Eingepackter Schlüssel überholt: the epoch counts as missing until the right one is there', async () => {
+    await write(hermes);
+    backup();
+    const list = await must(forge.membership(members()));
+    restore();
+    await confirm();
+    await deliver([{ entry: list.entry, blocks: [] }]);
+    expect(await statusOf()).toMatchObject({ head: { seq: 3 }, missing: { epochs: [1] } });
+    await deliver([], person, { keys: list.keys });
+    expect((await statusOf()).missing).toEqual(NO_GAPS);
+  });
+
+  it('Abschluss eines anderen Verlaufs: has to be named, with an entry both share', async () => {
+    await write(hermes);
+    await restoreNow();
+    const { set } = await status();
+    const fork = forkAt(1);
+    const other = fork.do(hermes);
+    fork.accept(fork.closing(set, { number: 3 }));
+    const [closing] = fork.sent.slice(-1) as [Submission];
+    // Another project with the same id has nothing in common that could be named
+    const apart = new SealedForge(owner, forge.projectId);
+    apart.do(owner, { admin: apart.creation([]).entry.admin as Admin });
+    apart.accept(apart.closing(set, { number: 2 }));
+    await deliver([other, closing, ...apart.sent]);
+    const hash = entryHash(closing.entry);
+    const common = { seq: 1, hash: entryHash((forge.sent[0] as Submission).entry) };
+    expect((await close()).body.error).toMatch(/does not name/);
+    expect((await close({ number: 4 })).body.error).toMatch(/does not name/);
+    expect((await close({ number: 4, dropped: [{ number: 3, hash, common: { seq: 1, hash } }] })).body.error).toMatch(/does not name/);
+    expect((await close({ number: 4, dropped: [{ number: 3, hash, common }] })).status).toBe(200);
+  });
+
+  it('Datenbank kurz nicht lesbar: is an error once, and nothing is taken for damaged', async () => {
+    await write(hermes);
+    db.close();
+    start();
+    const problem = Object.assign(new Error('disk I/O error'), { name: 'SqliteError' });
+    const chain = vi.spyOn(db.e2e, 'chain').mockImplementation(() => { throw problem; });
+    expect(() => service.e2e.isCheckable(forge.projectId)).toThrow(problem);
+    expect((await send('get', '/projects', person)).status).toBe(500);
+    expect((await send('get', '/restore', person)).status).toBe(500);
+    chain.mockRestore();
+    expect((await send('get', '/projects', person)).body).toHaveLength(1);
+  });
+
+  it('Aufräumen nach der Wahl scheitert: the chosen history counts all the same', async () => {
+    await write(hermes);
+    await restoreNow();
+    const first = entryHash((forge.sent[0] as Submission).entry);
+    const scrub = vi.spyOn(db, 'scrubIfPending').mockImplementation(() => { throw new Error('disk full'); });
+    expect((await choose(first)).status).toBe(500);
+    scrub.mockRestore();
+    expect(await statusOf()).toMatchObject({ head: { seq: 1 } });
+  });
+
+  it('finds the place of a block by its id', () => {
+    const plan = new Database(file).prepare('EXPLAIN QUERY PLAN SELECT id, seq, position AS "index" FROM sealed_blocks WHERE project_id = ? AND id = ? AND seq IS NOT NULL ORDER BY seq LIMIT 1').all('a', 'b') as { detail: string }[];
+    expect(plan.map(({ detail }) => detail).join()).toMatch(/idx_sealed_blocks_id .*id=\?/);
   });
 });
 

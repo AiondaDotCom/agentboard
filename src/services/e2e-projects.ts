@@ -3,7 +3,7 @@ import type { PairingRow, StoredProject } from '../db/e2e-store.js';
 import { AccessError, applyAccess, emptyAccess, type AccessState, type OwnerLine as OwnerKeys, type Takeover } from '../e2e/access.js';
 import { blockHash, FORMAT, SEALED_BLOCK_SIZE } from '../e2e/block.js';
 import { E2eError, fromBase64 } from '../e2e/encoding.js';
-import { entryHash, isEntrySigned, NewerFormatError, parseEntry, type Admin, type ChainHead, type Entry, type ProjectCard } from '../e2e/entry.js';
+import { entryHash, isEntrySigned, NewerFormatError, parseEntry, type Admin, type ChainHead, type Closing, type Entry, type ProjectCard } from '../e2e/entry.js';
 import { wrappedKeyHash, type WrappedKey } from '../e2e/wrapped-key.js';
 import { generateKeyPair, isSigned, keyId, keyPairFromSecret, parsePublicKeys, type KeyPair, type PublicKeys, type SecretKeys, type Signature } from '../e2e/keys.js';
 import { continuesLine, formerOwners, isOutdated, isOwnerChangeSigned, type OwnerLine } from '../e2e/owner-change.js';
@@ -46,6 +46,9 @@ export class ServerOutdatedError extends ConflictError {
 export class QuotaError extends ConflictError {
   constructor(override readonly code: 'too_fast' | 'quota_exceeded', message: string) { super(message); }
 }
+
+/** What is stored of the project does not add up. Unlike an error of the database, that stays so. */
+export class DamagedError extends ConflictError {}
 
 /** What one agent may store. */
 export interface Quota {
@@ -218,8 +221,9 @@ export class E2eProjectService {
     const isUsable = (id: string): boolean => {
       try {
         return this.canRead(id, actor);
-      } catch {
-        return false;
+      } catch (error) {
+        if (error instanceof DamagedError) return false;
+        throw error;
       }
     };
     const known = this.db.e2e.projects().flatMap(({ id, format, card }: StoredProject): (ProjectSummary | UnknownProject)[] => {
@@ -271,8 +275,9 @@ export class E2eProjectService {
   isCheckable(projectId: string): boolean {
     try {
       return this.stateOf(projectId) !== undefined;
-    } catch {
-      return false;
+    } catch (error) {
+      if (error instanceof DamagedError) return false;
+      throw error;
     }
   }
 
@@ -306,6 +311,8 @@ export class E2eProjectService {
     const { admin = {}, author } = entry;
     const known = this.stateOf(projectId);
     const state = known ?? emptyAccess(projectId, owner);
+    // Perhaps the owner has removed it since the backup, but that is not known yet
+    if (actor !== 'person' && this.db.restores.isOpen(projectId) && state.members.some(({ agentId }) => agentId === actor.agentId)) throw new RestoreOpenError('restore_open', RESTORE_OPEN);
     if (known !== undefined) this.requireReadable(projectId, actor);
     else if (actor !== 'person' || entry.seq !== 1) throw new NotFoundError('Project not found');
 
@@ -333,6 +340,7 @@ export class E2eProjectService {
       // Also not one that was removed, or that only another history has
       if (entry.blocks.some(({ id }) => this.db.e2e.isBlockKnown(projectId, id))) throw new E2eError('A block was already used');
       requireKeys(entry, keys);
+      this.requireKnownBlocks(projectId, admin.remove?.blocks ?? []);
     });
     const takeover = next.takeover === state.takeover ? null : next.takeover;
     if (takeover?.status === 'running' && state.takeover === null) {
@@ -340,19 +348,24 @@ export class E2eProjectService {
       this.sources.check(takeover.source);
     }
     if (isChange || close !== undefined) checked(() => { this.requireExactLosses(projectId, state, next, admin); });
+    if (close !== undefined) this.requireKnownClosings(projectId, owner, close);
     if (actor !== 'person') this.requireRoom(projectId, actor.agentId, author, entry.blocks.length);
     this.db.transaction(() => {
       if (known === undefined) this.db.e2e.createProject(projectId, admin.card as ProjectCard);
       else if (admin.card !== undefined) this.db.e2e.setCard(projectId, admin.card);
       this.db.e2e.addEntry(entry, blocks);
       for (const key of keys) this.db.e2e.addWrappedKey(key);
-      if (close !== undefined) this.db.restores.close(projectId);
+      if (close !== undefined) {
+        this.db.restores.close(projectId);
+        this.db.restores.dropAside(projectId, this.db.restores.unchecked(projectId));
+      } else if (this.db.restores.isResumed(projectId)) this.db.restores.close(projectId);
       this.endChecks(state, next, close !== undefined);
       // What was deleted with the former key counts from here on
       if (isRemoving(admin)) this.removeForGood(next);
       deleteSource?.();
     });
     this.states.set(projectId, next);
+    if (actor !== 'person') this.written.blocks.set(actor.agentId, (this.written.blocks.get(actor.agentId) ?? 0) + entry.blocks.length);
     this.db.scrubIfPending();
     // Nothing here says what the change is about. A computer of the owner is no agent of this server
     this.audit(actor === 'person' ? null : actor.agentId, 'ENCRYPTED', `/e2e/projects/${projectId}`, describe(entry));
@@ -369,7 +382,6 @@ export class E2eProjectService {
     // The first one always, or the largest could never be written
     if (written > 0 && written + count > this.quota.blocksPerMinute) throw new QuotaError('too_fast', 'This agent has written too much in the last minute. Nothing was changed, try again in a minute');
     this.requireShare(projectId, author, count);
-    this.written.blocks.set(agentId, written + count);
   }
 
   /** Deleting for good makes room again. */
@@ -393,18 +405,31 @@ export class E2eProjectService {
    */
   removeForGood(state: AccessState): void {
     const { projectId, purged, removed } = state;
-    if (isOutdated(state, this.requireOwner())) return;
+    const owner = this.requireOwner();
+    if (isOutdated(state, owner)) return;
     const { e2e, restores } = this.db;
-    const count = purged ? e2e.removeAllBlocks(projectId) + e2e.removeWrappedKeys(projectId) + restores.removeKeys(projectId) : e2e.removeBlocks(projectId, removed);
+    // It stays in force if the owner goes back to a history that does not have it
+    const done = e2e.removedIds(projectId, keyId(owner));
+    const ids = purged ? [EVERYTHING] : [...removed].filter((id) => !done.has(id));
+    e2e.addRemoved(projectId, ids, keyId(owner));
+    const count = purged ? e2e.removeAllBlocks(projectId) + e2e.removeWrappedKeys(projectId) + restores.removeKeys(projectId) : e2e.removeBlocks(projectId, ids);
     // Rewriting the file is expensive, so only if something was still there
     if (count === 0) return;
     this.db.setSetting('scrub_pending', '1');
   }
 
+  /** Whether the owner has removed a block for good, in any history. */
+  goneIn(projectId: string): (id: string) => boolean {
+    const done = this.db.e2e.removedIds(projectId, keyId(this.requireOwner()));
+    return (id) => done.has(EVERYTHING) || done.has(id);
+  }
+
   /** What neither the server nor any delivered copy has. */
-  missingParts({ projectId, purged, removed, lost, lostEpochs, owner, epoch: last }: AccessState): Missing {
+  missingParts({ projectId, purged, removed, lost, lostEpochs, owner, epoch: last, wrappedKeys }: AccessState): Missing {
     if (purged) return { blocks: [], epochs: [] };
-    const own = new Set(this.db.e2e.wrappedKeys(projectId, keyId(owner)).map(({ epoch }) => epoch));
+    // A key the owner has replaced since does not count
+    const isExpected = (key: WrappedKey): boolean => wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key);
+    const own = new Set(this.db.e2e.wrappedKeys(projectId, keyId(owner)).filter(isExpected).map(({ epoch }) => epoch));
     return {
       blocks: this.db.e2e.emptyBlocks(projectId).filter(({ id }) => !removed.has(id) && !lost.has(id)),
       epochs: Array.from({ length: last }, (_, index) => index + 1).filter((epoch) => !own.has(epoch) && !lostEpochs.has(epoch)),
@@ -423,12 +448,43 @@ export class E2eProjectService {
     const removed = new Set([...before.removed, ...remove?.blocks ?? []]);
     const given = new Set(close?.lost);
     const [missing, headless] = [new Set(blocks.map(({ id }) => id)), new Set(close === undefined ? [] : blocks.filter(({ index }) => index === 0).map(({ seq }) => seq))];
-    exact([...given].every((id) => missing.has(id) && !removed.has(id)));
+    // What was removed for good in another history is not lost. It is removed in this one too
+    const isGone = this.goneIn(projectId);
+    exact([...given].every((id) => missing.has(id) && !removed.has(id) && !isGone(id)));
     exact(close === undefined || [...missing].every((id) => given.has(id) || removed.has(id)));
     if (epochs.length === 0 && headless.size === 0) return;
     for (const { seq, epoch, blocks: named } of this.db.e2e.chain(projectId)) {
       if (headless.has(seq) || epochs.includes(epoch)) exact(named.every(({ id }) => removed.has(id)));
     }
+  }
+
+  /** Of any history, or named by a decision of the owner in one whose other entries are missing. */
+  private requireKnownBlocks(projectId: string, ids: readonly string[]): void {
+    const unknown = ids.filter((id) => !this.db.e2e.isBlockKnown(projectId, id));
+    if (unknown.length === 0) return;
+    const named = new Set([...this.db.restores.aside(projectId)].flatMap(({ admin }) => admin?.remove?.blocks ?? []));
+    if (!unknown.every((id) => named.has(id))) throw new E2eError('A block to remove does not belong to this project');
+  }
+
+  /**
+   * Clients follow a closing entry only if it outnumbers and names those they know.
+   * Only what the current key has signed: with an earlier one, somebody else could
+   * have used up all numbers.
+   */
+  private requireKnownClosings(projectId: string, owner: PublicKeys, { number, dropped }: Closing): void {
+    const others = [...this.db.restores.aside(projectId)].filter((entry) => entry.admin?.close !== undefined && isEntrySigned(entry, owner));
+    // Without any common entry there is nothing to name, and no client that knows it follows
+    const isApart = (entry: Entry): boolean => {
+      let first: Entry | undefined = entry;
+      while (first !== undefined && first.seq > 1) first = this.db.restores.asideAt(projectId, first.prev);
+      return first !== undefined;
+    };
+    const isNamed = (entry: Entry): boolean => number > (entry.admin?.close?.number as number) && (dropped.some(({ hash }) => hash === entryHash(entry)) || isApart(entry));
+    const isShared = ({ common }: Closing['dropped'][number]): boolean => {
+      const entry = this.db.e2e.entryAt(projectId, common.seq);
+      return entry !== undefined && entryHash(entry) === common.hash;
+    };
+    if (!others.every(isNamed) || !dropped.every(isShared)) throw new ConflictError('The closing entry does not name every closing entry of the other histories. Look at the project again');
   }
 
   // ---- Pairing ----
@@ -460,9 +516,9 @@ export class E2eProjectService {
         if (member !== undefined && entry.time >= (newest?.time ?? 0) && line.some((owner) => isEntrySigned(entry, owner))) newest = { time: entry.time, name: member.name };
       }
     };
-    for (const id of this.db.e2e.projectIds()) {
+    for (const id of new Set([...this.db.e2e.projectIds(), ...this.db.restores.asideProjects()])) {
       look(this.db.e2e.chain(id));
-      look(this.db.restores.aside(id).values());
+      look(this.db.restores.aside(id));
     }
     return newest?.name;
   }
@@ -561,14 +617,16 @@ export class E2eProjectService {
     if (cached !== undefined) return cached;
     const owner = this.getOwner();
     if (owner === null) return undefined;
-    if (this.damaged.has(projectId)) throw new ConflictError(DAMAGED);
+    if (this.damaged.has(projectId)) throw new DamagedError(DAMAGED);
     let state = emptyAccess(projectId, owner);
     try {
       for (const entry of this.db.e2e.chain(projectId)) state = this.apply(state, entry, owner);
     } catch (error) {
+      // The next time it may be readable again
+      if ((error as Error).name === 'SqliteError') throw error;
       this.damaged.add(projectId);
       console.error(`Encrypted project ${projectId} cannot be read: ${(error as Error).message}`);
-      throw new ConflictError(DAMAGED);
+      throw new DamagedError(DAMAGED);
     }
     if (state.head.seq === 0) return undefined;
     this.states.set(projectId, state);
@@ -584,6 +642,9 @@ export class E2eProjectService {
     });
   }
 }
+
+/** In the list of removed blocks: the whole project. */
+const EVERYTHING = '*';
 
 /** So many blocks go to everybody at once: 256 KiB. Of larger entries, only their place is sent. */
 const LARGEST_EVENT = 32;

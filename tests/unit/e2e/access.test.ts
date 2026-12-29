@@ -188,19 +188,15 @@ describe('deleting', () => {
     expect([...chain.state.rejected]).toEqual([3]);
     expect(chain.state.removed.size).toBe(3);
     expect(() => chain.add(remove([second[1] as string]))).toThrow('already removed');
+    // One of another history. Its id cannot come back in this one either
+    const elsewhere = refs();
+    chain.add(remove([elsewhere[1]?.id as string]));
+    expect(() => chain.add({ by: alice, blocks: elsewhere })).toThrow('already used');
     // Judged once, never again
     expect(() => chain.add(remove([second[2] as string], [3]))).toThrow('since the last decision');
     chain.add({ by: alice, blocks: refs(4) });
     chain.add(remove([second[2] as string]));
     expect([...chain.state.rejected]).toEqual([3]);
-  });
-
-  it('accepts blocks of another history unseen, and never their use afterwards', () => {
-    const chain = Chain.with();
-    const [there] = refs();
-    chain.add({ admin: { remove: { blocks: [there?.id as string], rejected: [] } }, blocks: refs() });
-    expect(chain.state.removed.has(there?.id as string)).toBe(true);
-    expect(() => chain.add({ by: alice, blocks: [there as BlockRef, ...refs().slice(1)] })).toThrow('already used');
   });
 
   it('can empty an entry that was rejected earlier', () => {

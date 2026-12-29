@@ -53,13 +53,13 @@ export function decodeBody(body: Buffer): unknown {
     position += length as number;
     return bytes;
   };
-  let value: unknown;
+  let restored: unknown;
   try {
-    value = JSON.parse(body.toString('utf8', LENGTH_BYTES, position));
+    restored = restore(JSON.parse(body.toString('utf8', LENGTH_BYTES, position)));
   } catch {
+    // Also if it is nested too deeply
     throw new E2eError('Malformed message');
   }
-  const restored = restore(value);
   if (position !== body.length) throw new E2eError('Malformed message');
   return restored;
 }

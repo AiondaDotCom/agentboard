@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileRef } from '../../src/e2e/board.js';
-import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import { entryHash, signEntry, type Admin, type Entry } from '../../src/e2e/entry.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { saveDraft } from '../src/attachments.js';
 import { Chain } from '../src/chain.js';
@@ -8,7 +10,7 @@ import { OwnCopy } from '../src/own-copy.js';
 import { isDecided, Past } from '../src/past.js';
 import { LOST, TamperError, Workspace, type Project } from '../src/project.js';
 import { Restore, type ProjectRestore } from '../src/restore.js';
-import { submit } from './forge.js';
+import { forged, submit } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
 import { TestServer } from './server.js';
 
@@ -35,7 +37,7 @@ const close = async (): Promise<Project> => {
 const titlesIn = (project: Project): unknown[] => [...project.state.tickets.values()].map(({ texts }) => texts['title']);
 /** What the server has of these blocks, in all histories. */
 const onServer = (ids: readonly string[]): string[] => {
-  const empty = new Set(server.db.e2e.emptyBlockIds(id));
+  const empty = new Set(server.db.e2e.emptyBlockIds(id, '', 10_000, ''));
   return ids.filter((block) => !empty.has(block));
 };
 /** The same project with two histories: `extra` is only in the one that does not go on. */
@@ -143,6 +145,54 @@ describe('finishing a restore', () => {
     }
     // Even if nothing says that it does not count
     expect(after.withState({ ...after.state, refused: new Map() }).changesAt(refused[1] as number)).toEqual([]);
+  });
+
+  it('lets the owner choose how a project begins that the backup does not have', async () => {
+    const backup = server.backup();
+    const made = await owner.create('After the backup', '', DEFAULT_COLUMNS);
+    const [entry] = made.entries as [Entry];
+    const [stored] = storedIn(owner.store, made.id) as [StoredEntry];
+    // The same project from another computer, with another first entry
+    const { projectId, epoch, time, blocks, admin } = entry;
+    const twin = { entry: signEntry({ seq: 0, hash: '' }, { projectId, epoch, time, blocks, operationId: randomUUID(), admin: admin as Admin }, owner.identity.keys), blocks: stored.blocks };
+    const keys = new Past(made.id, owner.api, owner.store, owner.identity).keys();
+    owner = await server.restore(backup, owner);
+    // This computer has nothing of it
+    owner = new Workspace(owner.identity, server.store('other'));
+    await owner.api.call('POST', `/restore/projects/${made.id}/entries`, { entries: [stored, twin], keys });
+    const find = async (): Promise<ProjectRestore> => (await restore().view()).projects.find((each) => each.id === made.id) as ProjectRestore;
+    const before = await find();
+    expect(before).toMatchObject({ head: null, open: true, problem: null, stuck: null });
+    expect(before.histories.map(({ hash }) => hash).sort()).toEqual([entry, twin.entry].map(entryHash).sort());
+    await expect(restore().choose(made.id, 'f'.repeat(64))).rejects.toThrow(/not there any more/);
+    await restore().choose(made.id, entryHash(twin.entry));
+    expect((await find()).head).toMatchObject({ seq: 1, hash: entryHash(twin.entry) });
+  });
+
+  it('removes what another history has removed, and does not ask whether it is lost', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'Secret' });
+    await project.createTicket({ title: 'Kept' });
+    const content = contentOf(project, ({ objectId }) => objectId === ticket);
+    const backup = server.backup();
+    const other = forged(owner, project, { changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title: 'Other', column: 'backlog' } }] });
+    await project.deleteTicket(ticket);
+    await project.purgeTicket(ticket, project.state.head);
+    const removing = storedIn(owner.store, id);
+    owner = await server.restore(backup, owner);
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: removing });
+    // The removal counted for a moment. On a computer without a copy, the owner goes on without it
+    owner = new Workspace(owner.identity, server.store('other'));
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: [other] });
+    await restore().choose(id, entryHash(other.entry));
+    const view = await projectOf();
+    expect(view.missing).toEqual([]);
+    const { head, orders } = view;
+    const after = await restore().close(id, { head: head as never, orders: orders.map(({ hash }) => hash) });
+    const { admin } = after.entries.at(-1) as Entry;
+    expect(admin?.close?.lost).toEqual([]);
+    expect(admin?.remove?.blocks).toEqual(expect.arrayContaining(content));
+    expect(titlesIn(after)).toEqual(['Kept', 'Other']);
   });
 
   it('tells the server which state was looked at when another history is chosen', async () => {

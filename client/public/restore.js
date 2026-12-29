@@ -390,7 +390,7 @@
         make('button', { type: 'submit', className: 'plain', text: t('Go on with history {letter}', { letter: letter(index) }) })), () => choose(project, history.hash, orders.map(({ hash }) => hash)));
     };
     return [
-      say('After {time}, work went on in different ways, for example because an older backup was restored. Only one can go on. The changes of the others are kept aside, and you can enter them again later.', { time: time(project.histories.map(({ from }) => from).sort()[0]) }),
+      project.head === null ? say('The server has this project only from other copies, and none of them counts there yet. Choose the one that goes on.') : say('After {time}, work went on in different ways, for example because an older backup was restored. Only one can go on. The changes of the others are kept aside, and you can enter them again later.', { time: time(project.histories.map(({ from }) => from).sort()[0]) }),
       ...project.histories.map(card), ...askBack(project),
     ];
   }
@@ -536,7 +536,8 @@
 
   /** One after the other. Only what this project really needs is asked. */
   function questionsOf(project, draft) {
-    const isSplit = project.histories.length > 1;
+    // Without a head, none of them counts yet
+    const isSplit = project.histories.length > 1 || project.head === null;
     const disputed = disputedIn(project, currentOf(project));
     return [
       ...(isSplit ? [{ title: 'There are different histories', ask: askHistory, isChoice: true }, { title: 'These changes will no longer count', ask: askDropped }] : []),

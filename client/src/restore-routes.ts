@@ -65,7 +65,7 @@ async function page(workspace: Workspace): Promise<RestorePage> {
   const view = await new Restore(workspace).view();
   const { projects: known } = await new Restore(workspace).status();
   const projects = await Promise.all(view.projects.map(async (project) => {
-    if (project.histories.length === 0) return { ...project, columns: [], tickets: {}, missingPeriods: [], disputed: false };
+    if (project.histories.length === 0 || project.head === null) return { ...project, columns: [], tickets: {}, missingPeriods: [], disputed: false };
     const { columns, tickets, changes, periods } = await serverHistory(workspace, project.id);
     // What the current history has on its own is lost if another one is chosen
     const others = project.histories.filter(({ current }) => !current).map(({ common }) => common);

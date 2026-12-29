@@ -186,7 +186,7 @@ function checkRemoval({ blocks, rejected }: NonNullable<Admin['remove']>, { seq,
   for (const id of blocks) {
     const place = placeOf(id);
     rule(!state.removed.has(id), 'invalid', 'A block was already removed');
-    // Of another history, which not every copy has. The id is used up from here on
+    // Only the server can tell whether one that is not in this chain belongs to another history
     rule(place === undefined || place.index > 0 || rejected.includes(place.seq) || state.rejected.has(place.seq), 'invalid', 'The head of an entry that counts cannot be removed');
   }
 }

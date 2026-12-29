@@ -342,7 +342,7 @@ flowchart LR
 | Encrypted | Visible |
 |---|---|
 | Names of projects, columns and groups, instructions for agents | Ids and number of projects |
-| Titles, descriptions, comments, blocked reasons | Names of the members and who writes when |
+| Titles, descriptions, comments, blocked reasons | Names of the members, the host names of their computers from pairing, and who writes when |
 | Column, priority, work type, assignments, dependencies | Roughly how much was written, in steps |
 | HTML drafts, screenshots, reviews, approvals, process diagrams | Changes of members, takeovers, restores, deleted projects |
 | What kind of change it was, and to which ticket | What was deleted for good together |

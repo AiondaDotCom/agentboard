@@ -4,6 +4,7 @@ import { keyId } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { RestoreProject } from '../../src/services/restore.js';
 import { Chain } from './chain.js';
+import { isRemoving } from './disputed.js';
 import { Past } from './past.js';
 import type { Workspace } from './project.js';
 import { keysOf, openKeys } from './reading.js';
@@ -89,8 +90,13 @@ export class OwnCopy {
     const recipient = keyId(access.owner);
     const listed = new Set(this.keys.filter((key) => key.recipient === recipient && access.wrappedKeys.get(`${String(key.epoch)}/${recipient}`) === wrappedKeyHash(key)).map(({ epoch }) => epoch));
     const here = new Set([...this.own.values()].flatMap(({ entry, blocks }) => entry.blocks.flatMap(({ id }, index) => ((blocks[index] ?? null) === null ? [] : [id]))));
-    const left = { blocks: missing.blocks.filter(({ id }) => !here.has(id)), epochs: missing.epochs.filter((epoch) => !listed.has(epoch)) };
-    const lacking = [...this.own].filter(([hash, own]) => isLacking(own, given.get(hash), (id) => !isOutdated && (access.purged || access.removed.has(id))));
+    // Another history of the current key may have removed it for good
+    const orders = [...given.values()].filter(({ entry }) => isRemoving(entry) && isEntrySigned(entry, this.workspace.identity.owner));
+    const removed = new Set(orders.flatMap(({ entry }) => entry.admin?.remove?.blocks ?? []));
+    const isPurged = orders.some(({ entry }) => entry.admin?.project?.step === 'purge');
+    if (isPurged) return { others, missing, withheld: false };
+    const left = { blocks: missing.blocks.filter(({ id }) => removed.has(id) || !here.has(id)), epochs: missing.epochs.filter((epoch) => !listed.has(epoch)) };
+    const lacking = [...this.own].filter(([hash, own]) => isLacking(own, given.get(hash), (id) => removed.has(id) || (!isOutdated && (access.purged || access.removed.has(id)))));
     const isLess = left.blocks.length < missing.blocks.length || left.epochs.length < missing.epochs.length;
     if ((lacking.length === 0 && !isLess) || !this.isWhole) return { others, missing, withheld: false };
     const mainHashes = new Set(main.map(hashOf));

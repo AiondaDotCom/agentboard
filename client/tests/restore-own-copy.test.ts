@@ -35,7 +35,7 @@ const closeAnyway = async ({ head, orders }: ProjectRestore): Promise<unknown> =
 const swallow = (): void => {
   const service = server.service.restore;
   const deliver = service.deliver.bind(service);
-  vi.spyOn(service, 'deliver').mockImplementation((projectId, _input, actor) => ({ ...deliver(projectId, {}, actor), wanted: [] }));
+  vi.spyOn(service, 'deliver').mockImplementation((projectId, _input, actor) => ({ ...deliver(projectId, {}, actor), wanted: [], more: false }));
 };
 const answers = (method: string, end: string, change: (answer: any) => unknown): void => { // eslint-disable-line @typescript-eslint/no-explicit-any
   server.tamper = (req: Request, answer: unknown): unknown => (req.method === method && req.path.endsWith(end) ? change(answer) : answer);
@@ -149,7 +149,7 @@ describe('a server that keeps back what this computer has', () => {
     const { seq } = entries.at(-1) as Entry;
     withoutContent(seq);
     vi.spyOn(owner.store, 'entries').mockReturnValue(entries.map((entry) => (entry.seq === seq ? { ...entry, time: entry.time + 1 } : entry)));
-    vi.spyOn(server.service.restore, 'deliver').mockReturnValue({ head: { seq, hash: '' }, wanted: [], refused: 0 });
+    vi.spyOn(server.service.restore, 'deliver').mockReturnValue({ head: { seq, hash: '' }, wanted: [], more: false, refused: 0 });
     expect(await projectOf()).toMatchObject({ withheld: false, problem: null });
   });
 
