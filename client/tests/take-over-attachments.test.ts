@@ -1,3 +1,4 @@
+import { randomFillSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Request } from 'express';
 import { PNG } from 'pngjs';
@@ -10,9 +11,15 @@ import { blockers } from '../src/take-over-plan.js';
 import { withFormerRefs } from '../src/take-over-attachments.js';
 import { TakeOver } from '../src/take-over.js';
 import { ticketViews } from '../src/view.js';
+import { submit } from './forge.js';
 import { answering, TestServer } from './server.js';
 
-const png = (width: number): string => PNG.sync.write(new PNG({ width, height: 200 })).toString('base64');
+const png = (width: number): string => {
+  const image = new PNG({ width, height: 200 });
+  // Noise, so that it is as large as a real one
+  randomFillSync(image.data);
+  return PNG.sync.write(image).toString('base64');
+};
 const FLOW = {
   lanes: [{ id: 'user', name: 'User' }],
   nodes: [{ id: 'a', type: 'start', label: 'Go', lane: 'user' }, { id: 'b', type: 'end', label: 'End', lane: 'user' }],
@@ -109,8 +116,10 @@ describe('attachments in a takeover', () => {
       expect((result as Error).message).toMatch(/may have been saved or not: .*Interrupted/);
       expect(++failures).toBeLessThan(40);
     }
-    // Every file has an entry of its own
-    expect(failures).toBeGreaterThan(6);
+    // Several entries for the files, and every one of them was interrupted
+    const { entries } = await taken();
+    expect(entries.length).toBeGreaterThan(4);
+    expect(failures).toBe(entries.length - 1);
     const tickets = [...(await taken()).state.tickets.values()];
     expect(tickets.map(({ drafts, diagrams }) => [drafts.map(({ versions }) => versions.map(({ screenshots }) => screenshots.length)), diagrams.length])).toEqual([[[[4]], 1], [[[0]], 0]]);
   });
@@ -118,10 +127,14 @@ describe('attachments in a takeover', () => {
   it('keep an approval out that somebody adds during the takeover', async () => {
     await takeOver(/Release/).run();
     const project = await taken();
-    const [ticket] = [...project.state.tickets.values()];
-    const draft = ticket?.drafts[0];
-    const { seq, hash } = draft?.versions[0] as { seq: number; hash: string };
-    await expect(project.changeAttachment(() => ({ kind: 'draft.approve', objectType: 'draft', objectId: draft?.id ?? '', ticketId: ticket?.id ?? '', refers: { seq, hash } }))).rejects.toThrow(/still being taken over/);
+    const draft = project.state.pending.find(({ kind }) => kind === 'draft.save');
+    const { seq, hash } = project.state.head;
+    const approval = { head: { kind: 'draft.approve', objectId: draft?.objectId ?? '', parentId: draft?.parentId ?? '', refers: { seq, hash } } };
+    await expect(project.changeAttachment(() => approval)).rejects.toThrow(/still being taken over/);
+    // Another program with the owner key could send it all the same. Then nothing is released
+    await submit(owner, project, { changes: [approval] });
+    await expect(takeOver().run()).rejects.toThrow(/does not belong to a takeover/);
+    expect((await taken()).state).toMatchObject({ takeover: { status: 'running' }, tickets: new Map() });
   });
 });
 
@@ -157,7 +170,7 @@ describe('a server that cheats with attachments', () => {
   it('is stopped before the owner signs something that is no image', async () => {
     during((answer) => { answer.png_base64 = Buffer.from('<svg onload="alert(1)">').toString('base64'); }, (req) => req.originalUrl.includes(shotId), 1);
     await notReleased(/png/i);
-    expect((await taken()).state.tickets.values().next().value?.drafts[0]?.versions[0]?.screenshots.length).toBeLessThan(4);
+    expect((await taken()).state.pending).toEqual([]);
   });
 
   it.each<[string, (source: TakeoverSource) => void, RegExp]>([

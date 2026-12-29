@@ -51,7 +51,7 @@ describe('protecting the keys', () => {
     const { share } = server.store('owner').read('vault.json') as { share: string };
     expect(JSON.stringify([server.db.getSetting('e2e_owner_vault'), door.recoveryFile()])).not.toContain(share);
     const project = await door.workspaceOf(identity).create('Secret', '', DEFAULT_COLUMNS);
-    expect(project.state.list).not.toBeNull();
+    expect(project.state.members).not.toHaveLength(0);
   });
 
   it('needs the words that were shown', async () => {

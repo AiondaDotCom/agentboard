@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { LocalUi } from '../src/ui.js';
 import { VERSION } from '../src/package.js';
 import { pairAgent } from '../src/pairing.js';
 import type { Workspace } from '../src/project.js';
+import { submit } from './forge.js';
 import { openDoor, TestServer } from './server.js';
 
 const root = path.resolve(import.meta.dirname, '../..');
@@ -100,6 +102,25 @@ it('offers what the board needs', async () => {
   expect((await call('GET', '/api/projects/unknown')).status).toBe(404);
   const { body } = await call('POST', '/graphql', { query: `{ projects { id name } project(id: "${String(project.id)}") { name } }` });
   expect(body.data).toMatchObject({ projects: [{ name: 'Secret' }], project: { name: 'Secret' } });
+});
+
+it('shows which entries do not count, and why', async () => {
+  const project = await owner.open(String((await call('POST', '/api/projects', { name: 'Secret' })).body.id));
+  const agent = await server.agent(owner, 'Hermes', [project.id]);
+  const theirs = await agent.open(project.id);
+  const route = `/api/projects/${project.id}/uncounted`;
+  expect((await call('GET', route)).body).toEqual([]);
+  await submit(agent, theirs, { changes: [{ head: { kind: 'comment.create', objectId: randomUUID(), parentId: randomUUID() }, content: { body: 'Hi' } }] });
+  await theirs.sync();
+  await submit(agent, theirs, { changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title: '', column: 'backlog' } }] });
+  await project.sync();
+  expect((await call('GET', route)).body).toEqual([
+    { seq: project.state.head.seq, timestamp: expect.any(String) as unknown, agentId: agent.identity.agentId, author: 'Hermes', reason: 'A ticket needs a title' },
+    { seq: project.state.head.seq - 1, timestamp: expect.any(String) as unknown, agentId: agent.identity.agentId, author: 'Hermes', reason: 'Ticket not found' },
+  ]);
+  expect((await call('GET', '/api/projects/unknown/uncounted')).status).toBe(404);
+  expect((await call('GET', '/projects/x')).body).toContain('/uncounted.js');
+  expect((await call('GET', '/uncounted.js')).status).toBe(200);
 });
 
 it('changes and deletes only what was shown, and says what is different', async () => {

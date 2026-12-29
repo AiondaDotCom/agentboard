@@ -8,10 +8,9 @@ import { Connection, ConnectionError, parseFingerprint } from '../src/connection
 import { Live } from '../src/live.js';
 import { OwnerDoor } from '../src/owner.js';
 import { Workspace, type Project } from '../src/project.js';
-import { ADMIN_KEY, TestServer } from './server.js';
+import { ADMIN_KEY, TestServer, titles } from './server.js';
 
 const PACE = { heartbeat: 100, retry: 20, longest: 200 };
-const titles = (project: Project): string[] => [...project.state.tickets.values()].map((ticket) => project.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'));
 
 let server: TestServer;
 let owner: Workspace;
@@ -23,6 +22,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { await server.stop(); });
 
+/** Every byte is one character, so that nothing readable is lost between the encrypted parts. */
+const readable = (data: Buffer): string => data.toString('latin1');
+
 /** Stands between client and server like a company proxy. `change` sees each message to the client. */
 class Proxy {
   readonly seen: string[] = [];
@@ -31,7 +33,7 @@ class Proxy {
   /** Like `answer`, but only after the server has executed the request. */
   afterwards: ((path: string) => { status: number; body: string } | undefined) | undefined;
   connected: () => void = () => undefined;
-  change: ((text: string) => string | null) = (text) => text;
+  change: ((message: Buffer) => Buffer | null) = (message) => message;
   private readonly http: Server;
   private readonly sockets = new WebSocketServer({ noServer: true });
 
@@ -40,16 +42,16 @@ class Proxy {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
-        const body = Buffer.concat(chunks).toString();
-        this.seen.push(`${String(req.method)} ${String(req.url)} ${JSON.stringify(req.headers)} ${body}`);
+        const body = Buffer.concat(chunks);
+        this.seen.push(`${String(req.method)} ${String(req.url)} ${JSON.stringify(req.headers)} ${readable(body)}`);
         const forged = this.answer?.(String(req.url));
         if (forged !== undefined) { res.writeHead(forged.status).end(forged.body); return; }
-        fetch(this.target + String(req.url), { method: 'POST', headers: { 'Content-Type': 'application/json', 'Agentboard-Session': String(req.headers['agentboard-session']) }, body }).then(async (response) => {
-          const text = await response.text();
-          this.seen.push(text);
+        fetch(this.target + String(req.url), { method: 'POST', headers: { 'Content-Type': String(req.headers['content-type']), 'Agentboard-Session': String(req.headers['agentboard-session']) }, body }).then(async (response) => {
+          const content = Buffer.from(await response.arrayBuffer());
+          this.seen.push(readable(content));
           const lie = this.afterwards?.(String(req.url));
           if (lie !== undefined) { res.writeHead(lie.status).end(lie.body); return; }
-          res.writeHead(response.status, { 'Content-Type': 'application/json' }).end(text);
+          res.writeHead(response.status, { 'Content-Type': String(response.headers.get('content-type')) }).end(content);
         }, () => { res.destroy(); });
       });
     });
@@ -59,10 +61,10 @@ class Proxy {
       this.sockets.handleUpgrade(req, socket, head, (near) => {
         this.connected();
         const far = new WebSocket(this.target.replace('http', 'ws') + String(req.url));
-        const early: string[] = [];
-        near.on('message', (data: Buffer) => { this.seen.push(data.toString()); if (far.readyState === WebSocket.OPEN) far.send(data.toString()); else early.push(data.toString()); });
-        far.on('open', () => { for (const text of early) far.send(text); });
-        far.on('message', (data: Buffer) => { this.seen.push(data.toString()); const text = this.change(data.toString()); if (text !== null) near.send(text); });
+        const early: Buffer[] = [];
+        near.on('message', (data: Buffer) => { this.seen.push(readable(data)); if (far.readyState === WebSocket.OPEN) far.send(data); else early.push(data); });
+        far.on('open', () => { for (const message of early) far.send(message); });
+        far.on('message', (data: Buffer) => { this.seen.push(readable(data)); const message = this.change(data); if (message !== null) near.send(message); });
         for (const [one, other] of [[near, far], [far, near]] as const) { one.on('close', () => { other.terminate(); }); one.on('error', () => undefined); }
       });
     });
@@ -203,7 +205,7 @@ describe('behind a proxy that reads everything', () => {
 
   const follow = (events: string[]): (() => void) => {
     const live = new Live(new Connection(address, owner.identity.serverKey), { Cookie: `agentboard_session=${owner.identity.credential}` }, PACE);
-    const stops = [live.follow(project.id, ({ entry }) => { events.push(`entry ${String(entry.seq)}`); }, () => { events.push('load'); })];
+    const stops = [live.follow(project.id, (stored) => { events.push(`entry ${String(stored?.entry.seq)}`); }, () => { events.push('load'); })];
     stops.push(live.follow('unknown', () => { events.push('wrong'); }, () => undefined));
     return () => { for (const stop of [...stops, ...stops]) stop(); };
   };
@@ -213,19 +215,19 @@ describe('behind a proxy that reads everything', () => {
     const stop = follow(events);
     await expect.poll(() => events).toEqual(['load']);
     let dropped = 0;
-    for (const interfere of [(): null => null, (text: string): string => text.replace('"ct":"', '"ct":"AAAA')]) {
+    for (const interfere of [(): null => null, (message: Buffer): Buffer => { const changed = Buffer.from(message); changed.writeUInt8(changed.readUInt8(changed.length - 1) ^ 1, changed.length - 1); return changed; }]) {
       const before = events.length;
-      proxy.change = (text): string | null => (dropped++ < 1 ? interfere(text) : text);
+      proxy.change = (message): Buffer | null => (dropped++ < 1 ? interfere(message) : message);
       dropped = 0;
       await project.createTicket({ title: 'Dropped' });
       await expect.poll(() => events.slice(before), { timeout: 4000 }).toContain('load');
-      proxy.change = (text): string => text;
+      proxy.change = (message): Buffer => message;
     }
     // Nothing arrives any more, and the connection still looks open
     const before = events.length;
     proxy.change = (): null => null;
     await new Promise((resolve) => setTimeout(resolve, 3 * PACE.heartbeat));
-    proxy.change = (text): string => text;
+    proxy.change = (message): Buffer => message;
     await expect.poll(() => events.length, { timeout: 4000 }).toBeGreaterThan(before);
     stop();
     expect(events).not.toContain('wrong');
@@ -247,7 +249,7 @@ describe('behind a proxy that reads everything', () => {
     let messages = 0;
     proxy.connected = (): void => { messages = 0; };
     // Lets through "open" and the acknowledgement, nothing after that
-    proxy.change = (text): string | null => (++messages <= 2 ? text : (proxy.cut(), null));
+    proxy.change = (message): Buffer | null => (++messages <= 2 ? message : (proxy.cut(), null));
     const stop = follow(events);
     await expect.poll(() => events.length, { timeout: 4000 }).toBeGreaterThan(2);
     stop();

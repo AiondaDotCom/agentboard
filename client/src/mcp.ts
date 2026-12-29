@@ -12,8 +12,10 @@ import { VERSION } from './package.js';
 import { PreviewServer } from './previews.js';
 import type { Project, TicketUpdate, Workspace } from './project.js';
 import { resultOf, told } from './repeated.js';
-import { commentViews, projectView, instructionAt, revisionViews, ticketView, ticketViews } from './view.js';
+import { commentViews, projectView, instructionAt, refusedViews, revisionViews, ticketView, ticketViews } from './view.js';
 
+/** How many entries that do not count are listed for an agent. */
+const MOST_UNCOUNTED = 5;
 const project = { project_id: z.string().describe('Project ID') };
 const target = { ...project, ticket_id: z.string().describe('Ticket ID') };
 const columns = z.array(z.object({ id: z.string(), title: z.string(), instruction: z.string().max(MAX_COLUMN_INSTRUCTION).optional().describe(`What agents should do with tickets in this column, at most ${String(MAX_COLUMN_INSTRUCTION)} characters. Omit it to keep the stored one, an empty string deletes it.`) })).min(2).max(20).optional()
@@ -58,6 +60,15 @@ export function boardTools(workspace: Workspace, find: (id: string) => Promise<P
     return opened;
   };
   const showProject = (opened: Project): unknown => ({ ...projectView(opened), encrypted: true, ...(opened.warning === null ? {} : { warning: opened.warning }) });
+  /** Without the reasons: they can repeat text of whoever wrote the entry. */
+  const uncounted = (opened: Project): object => {
+    const entries = refusedViews(opened);
+    if (entries.length === 0) return {};
+    return { uncountedEntries: {
+      total: entries.length, latest: entries.slice(0, MOST_UNCOUNTED).map(({ seq, timestamp, agentId, author }) => ({ entry: seq, timestamp, agentId, author })),
+      note: 'These entries were signed by a member, but they break a rule of the board or cannot be read. They change nothing for anyone. If one of them is yours, check whether your change is there. Tell the person about them: the reasons are on the local board of the owner',
+    } };
+  };
   /** Returns the ticket as it was before, or null if nothing had to be changed. */
   const replace = async (opened: Project, id: string, update: TicketUpdate, check: ReturnType<typeof checkFields>): Promise<BoardTicket | null> => {
     let before: BoardTicket | null = null;
@@ -78,7 +89,10 @@ export function boardTools(workspace: Workspace, find: (id: string) => Promise<P
       const usable = (await workspace.refresh()).filter((opened) => opened.state.deleted === null).map(listProject);
       return [...usable, ...[...workspace.problems].map(([id, problem]) => ({ id: PROJECT_ID.test(id) ? id : 'not a valid id', error: told(problem) }))];
     }),
-    get_project: tool('Get a project with its columns and their instructions for agents', project, async ({ project_id }) => showProject(await open(project_id))),
+    get_project: tool('Get a project with its columns and their instructions for agents', project, async ({ project_id }) => {
+      const opened = await open(project_id);
+      return { ...showProject(opened) as object, ...uncounted(opened) };
+    }),
     create_project: tool('Create an encrypted project (owner only)', { name: z.string(), description: z.string().optional(), columns, encrypted: z.boolean().default(true) }, async ({ name, description, columns: wanted }) =>
       showProject(await workspace.create(name, description ?? '', wanted ?? DEFAULT_COLUMNS))),
     update_project: tool('Rename a project or change its columns', { ...project, name: z.string().optional(), description: z.string().optional(), columns }, async ({ project_id, ...update }) => {

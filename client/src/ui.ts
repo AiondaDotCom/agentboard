@@ -36,7 +36,7 @@ import { Invitation } from './pairing.js';
 import { Previews } from './previews.js';
 import { TamperError, type NewTicket, type Project, type Workspace } from './project.js';
 import type { Identity } from './store.js';
-import { activityViews, agentOf, commentViews, deletedTicketViews, projectView, revisionViews, ticketView, ticketViews } from './view.js';
+import { activityViews, agentOf, commentViews, deletedTicketViews, projectView, refusedViews, revisionViews, ticketView, ticketViews } from './view.js';
 import { ConflictError } from './expected.js';
 import { takeOverRoutes, TakeOverRuns } from './take-over-runs.js';
 import { PlainOperations } from './plain-operations.js';
@@ -353,7 +353,7 @@ export class LocalUi {
       res.type('html').send(html
         .replace('<head>', '<head>\n  <script src="/access.js"></script>')
         .replace('</head>', '  <link rel="stylesheet" href="/local.css">\n</head>')
-        .replace('</body>', '  <script src="/local.js"></script>\n  <script src="/edit-ticket.js"></script>\n  <script src="/take-over.js"></script>\n</body>'));
+        .replace('</body>', '  <script src="/local.js"></script>\n  <script src="/edit-ticket.js"></script>\n  <script src="/uncounted.js"></script>\n  <script src="/take-over.js"></script>\n</body>'));
     };
     app.get('/login.html', (_req, res) => { res.type('text').send(CLOSED); });
     app.get(['/protect', '/new-keys', '/join-keys'], (_req, res) => { res.sendFile(path.join(this.files.local, 'door.html')); });
@@ -386,6 +386,7 @@ export class LocalUi {
     app.get(base, this.answer((req) => projectView(find(req))));
     app.delete(base, this.answer((req) => find(req).delete()));
     ticketRoutes(app, base, (work) => this.answer(work), find, ticket, () => new PlainOperations(this.workspace.store));
+    app.get(`${base}/uncounted`, this.answer((req) => refusedViews(find(req))));
     app.get(`${base}/activity`, this.answer((req) => { const project = find(req); return project.entries.flatMap((entry) => activityViews(project, entry)).reverse(); }));
 
     app.get(`${base}/tickets`, this.answer((req) => {

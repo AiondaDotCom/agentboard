@@ -270,7 +270,7 @@ it('two computers of the owner sign one after the other', async () => {
 
 describe('a batch for both kinds', () => {
   it('keeps the order, and a failure stops only what belongs together', async () => {
-    const second = await owner.create('Second', '', DEFAULT_COLUMNS, project.state.list?.members ?? []);
+    const second = await owner.create('Second', '', DEFAULT_COLUMNS, project.state.members);
     const call = await connect(agent);
     const create = (id: string, title?: string): object => ({ op: 'create_ticket', args: { project_id: id, title } });
     const results = await call('batch', { operations: [
@@ -686,7 +686,7 @@ describe('a server that lies about a change', () => {
     append.mockRestore();
     const { id } = await call('create_ticket', args);
     expect(await titles()).toEqual([id]);
-    expect(agent.store.entries(project.id).at(-1)?.entry.operationId).toBe(pending?.operationId);
+    expect(agent.store.entries(project.id).at(-1)?.operationId).toBe(pending?.operationId);
   });
 
   it.each(['invalid', 'owner_changed'])('cannot cause a duplicate by refusing what it has saved (%s)', async (code) => {
@@ -1004,7 +1004,7 @@ it('a project the owner has removed the agent from, or deleted, is no missing on
   server.tamper = (req, answer): unknown => (req.originalUrl === '/api/e2e/projects' ? [] : answer);
   await agent.refresh();
   expect([...agent.problems.keys()]).toEqual([]);
-  fs.appendFileSync(`${agent.store.directory}/projects/${project.id}.jsonl`, '{"entry":{"seq":99},"contents":[]}\n');
+  fs.appendFileSync(server.chainFile('Hermes', project.id), '{"seq":99,"blocks":[]}\n');
   const again = restarted(agent);
   await again.refresh();
   expect(again.problems.get(project.id)?.message).toContain('damaged');

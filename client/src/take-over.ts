@@ -104,6 +104,8 @@ export class TakeOver {
     const adminKey = await askAdminKey();
     if (JSON.stringify(await this.readIfThere()) !== JSON.stringify(compared)) throw new MessageError(message('The old project was changed since the comparison. Nothing was deleted. Start again to compare it once more.'));
     const wiped = await project.deleteSource(adminKey);
+    // If this does not work now, it is made up for with the next refresh
+    await this.workspace.signDirectory();
     this.dialog.say(message(wiped ? 'Deleted for good.' : 'Deleted. The server was busy and removes the last traces from its database file later.'));
   }
 

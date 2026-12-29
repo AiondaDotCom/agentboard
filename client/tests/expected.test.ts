@@ -313,9 +313,9 @@ describe('after a restored backup', () => {
   /** What the server had before entry `seq`, with clients that begin again. */
   async function restore(seq: number): Promise<void> {
     const { db } = server.db as unknown as { db: { prepare: (sql: string) => { run: (seq: number) => void } } };
-    for (const table of ['e2e_contents', 'e2e_entries']) db.prepare(`DELETE FROM ${table} WHERE seq >= ?`).run(seq);
+    for (const table of ['sealed_blocks', 'sealed_entries']) db.prepare(`DELETE FROM ${table} WHERE seq >= ?`).run(seq);
     (server.service.e2e as unknown as { states: Map<string, unknown> }).states.clear();
-    for (const { store } of [hermes, iris]) store.remove(`projects/${project.id}.jsonl`);
+    for (const { store } of [hermes, iris]) store.remove(`projects/${project.id}.chain`);
     [hermes, iris] = [new Workspace(hermes.identity, hermes.store), new Workspace(iris.identity, iris.store)];
     [asHermes, asIris] = [await connect(hermes), await connect(iris)];
   }
@@ -362,7 +362,7 @@ describe('after a restored backup', () => {
     }
 
     const store = server.store('owner');
-    store.remove(`projects/${project.id}.jsonl`);
+    store.remove(`projects/${project.id}.chain`);
     const root = path.resolve(import.meta.dirname, '../..');
     const ui = new LocalUi(openDoor(new Workspace(owner.identity, store)), { board: path.join(root, 'public'), local: path.join(root, 'client/public'), marked: '', dompurify: '' });
     const address = new URL(await ui.start());
