@@ -61,6 +61,7 @@ export function createE2eRoutes(service: BoardService): Router {
   const file = (req: Request): [string, string, number] => [id(req), routeParam(req, 'draftId'), Number(routeParam(req, 'version'))];
   router.get('/takeovers/:id/drafts/:draftId/:version', person, answer((req) => service.getTakeoverFile(...file(req))));
   router.get('/takeovers/:id/drafts/:draftId/:version/screenshots/:screenshotId', person, answer((req) => service.getTakeoverFile(...file(req), routeParam(req, 'screenshotId'))));
+  router.get('/takeovers/:id/versions/:objectId/:version', person, answer((req) => service.getTakeoverVersion(id(req), routeParam(req, 'objectId'), Number(routeParam(req, 'version')))));
   router.delete('/takeovers/:id', admin, answer((req) => service.deleteTakenOverProject(id(req), req.body)));
 
   // After a backup was restored. Agents with check access see signed entries, but no blocks

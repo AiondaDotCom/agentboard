@@ -125,7 +125,7 @@ async function itemChange(released: Project, taken: BoardTicket, { drafts }: Sou
       : message('New or changed: HTML draft "{draft}", version {version}, at ticket {id} "{title}"', { draft: texts['title'] ?? '', version: origin?.version ?? 0 });
   }
   if (kind === 'draft.screenshot') {
-    const known = taken.drafts.flatMap(({ versions }) => versions[0]?.screenshots ?? []).find(({ id }) => id === objectId);
+    const known = taken.drafts.find(({ id }) => id === item.values?.['draft'])?.versions[0]?.screenshots.find(({ id }) => id === objectId);
     const draft = drafts.find(({ id }) => id === source?.draftId)?.title ?? '';
     const isEqual = known !== undefined && isText(known.info, 'info') && names.isSameOrigin(originOfScreenshot(known), origin) ? await isSame() : false;
     if (isEqual === true) return null;

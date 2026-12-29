@@ -17,7 +17,7 @@ import { OwnerVaultService } from './owner-vault.js';
 import { ProjectDirectoryService } from './project-directory.js';
 import { OwnerKeyService } from './owner-keys.js';
 import { fingerprint, keyId } from '../e2e/keys.js';
-import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
+import { readSource, readSourceFile, readSourceVersion, WriteProtectedError } from './takeover-source.js';
 import type { AccessState, Takeover } from '../e2e/access.js';
 import type { ChainHead } from '../e2e/entry.js';
 import type { TakeoverSource } from '../e2e/takeover-source.js';
@@ -664,6 +664,11 @@ export class BoardService {
   /** Large content of the project above, one at a time. */
   getTakeoverFile(id: string, draftId: string, version: number, screenshotId?: string): ReturnType<typeof readSourceFile> {
     return readSourceFile(this.db, this.requireProject(id).id, draftId, version, screenshotId);
+  }
+
+  /** An earlier version of a draft or process diagram, to compare a copy with it. */
+  getTakeoverVersion(id: string, objectId: string, version: number): ReturnType<typeof readSourceVersion> {
+    return readSourceVersion(this.db, this.requireProject(id).id, objectId, version);
   }
 
   /** Lets in an agent whose own computer was restored from a backup. */

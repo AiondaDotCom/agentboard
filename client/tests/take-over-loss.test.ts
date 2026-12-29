@@ -1,10 +1,13 @@
 import { PNG } from 'pngjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ORIGIN } from '../../src/e2e/board.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { onlyThere, purgeProject } from '../src/only-there.js';
 import { LOST, Project, Workspace } from '../src/project.js';
+import type { Read } from '../src/reading.js';
+import { Rescue } from '../src/rescue.js';
 import { saveCopy, type CopySource } from '../src/save-copy.js';
 import { TakeOver } from '../src/take-over.js';
 import { blockers, TakeoverPlan } from '../src/take-over-plan.js';
@@ -17,6 +20,7 @@ vi.setConfig({ testTimeout: 60_000 });
 /** Nothing of a takeover may disappear without the owner knowing. */
 const png = (width: number): string => PNG.sync.write(new PNG({ width, height: 200 })).toString('base64');
 const SHOT = { png_base64: png(390), width: 390, height: 200, theme: 'light' } as const;
+const FLOW = { lanes: [{ id: 'user', name: 'User' }], nodes: [{ id: 'a', type: 'start', label: 'Go', lane: 'user' }, { id: 'b', type: 'end', label: 'End', lane: 'user' }], flows: [{ from: 'a', to: 'b' }] };
 
 let server: TestServer;
 let owner: Workspace;
@@ -391,11 +395,11 @@ describe('a rejected takeover', () => {
     service.deleteTicket(old.id, three);
     const project = await rejected();
     expect(await partsOf(project)).toEqual({});
-    const later = (field: string): object => ({ agentId: null, field, oldValue: '', newValue: 'Later', createdAt: '2099-01-01 00:00:00' });
+    const later = (field: string, oldValue: string): object => ({ agentId: null, field, oldValue, newValue: 'Later', createdAt: '2099-01-01 00:00:00' });
     /** Whatever it says about the time: only an entry in the history shows that the old ticket went on. */
-    const changed = (id: string, change: object, field?: string) => (source: TakeoverSource): void => {
+    const changed = (id: string, change: object, field?: string, before = '') => (source: TakeoverSource): void => {
       const found = ticketIn(source, id);
-      Object.assign(found ?? {}, change, { updatedAt: '2099-01-01 00:00:00', revisions: [...found?.revisions ?? [], ...(field === undefined ? [] : [later(field)])] });
+      Object.assign(found ?? {}, change, { updatedAt: '2099-01-01 00:00:00', revisions: [...found?.revisions ?? [], ...(field === undefined ? [] : [later(field, before)])] });
     };
     const cases: [(source: TakeoverSource) => void, Record<string, string[]>][] = [
       [(source): void => { Object.assign(source.project, { name: 'Another name' }); }, { 'Old project': ['name, description or columns of the project'] }],
@@ -417,10 +421,17 @@ describe('a rejected takeover', () => {
       [changed(ids.one, { agentId: null }), { One: ['fields'] }],
       [changed(ids.one, { createdAt: '2020-01-01 00:00:00' }, 'title'), { One: ['fields'] }],
       [changed(three, { deletion: null }, 'title'), { Three: ['deletion'] }],
+      // A later change shows only that what it replaced was there
+      [changed(ids.one, { createdAt: '2020-01-01 00:00:00', agentId: null }, 'agentId', hermes), { One: ['fields'] }],
+      [changed(ids.one, { title: 'Later' }, 'title', 'Something else'), { One: ['fields'] }],
+      [changed(ids.one, { column: 'done' }, 'column', 'in_progress'), { One: ['fields'] }],
+      [changed(ids.one, { agentId: null }, 'agentId', 'somebody-else'), { One: ['fields'] }],
+      [changed(three, { deletion: null }, 'deleted'), { Three: ['deletion'] }],
     ];
     for (const change of [
-      changed(ids.one, {}), changed(ids.one, { title: 'Later' }, 'title'), changed(ids.one, { priority: 'high' }, 'priority'), changed(ids.one, { blockedReason: 'Later' }, 'blocked_reason'),
-      changed(ids.one, { assigneeId: hermes }, 'assigneeId'), changed(ids.one, { agentId: null }, 'agentId'), changed(three, { deletion: null }, 'deleted'),
+      changed(ids.one, {}), changed(ids.one, { title: 'Later' }, 'title', 'One'), changed(ids.one, { priority: 'high' }, 'priority', 'medium'), changed(ids.one, { blockedReason: 'Later' }, 'blocked_reason'),
+      changed(ids.one, { assigneeId: hermes }, 'assigneeId'), changed(ids.one, { agentId: null }, 'agentId', hermes), changed(three, { deletion: null }, 'deleted', 'some-deletion'),
+      changed(ids.one, { column: 'done' }, 'column', old.columns[0]?.id), changed(three, { dependsOn: [ids.two] }, 'depends_on'),
     ]) {
       showing(change);
       expect(await partsOf(project)).toEqual({});
@@ -452,5 +463,199 @@ describe('a rejected takeover', () => {
     expect(await partsOf(project)).toEqual({ One: [part] });
     server.tamper = (req, answer): unknown => { if (route.test(req.originalUrl)) server.cut(); return answer; };
     await expect(partsOf(project)).rejects.toThrow();
+  });
+
+  /** As if other histories had these changes as well. */
+  const withOthers = (others: (changes: readonly Read[]) => readonly Read[]): void => {
+    const { changesWithFiles } = Rescue.prototype;
+    vi.spyOn(Rescue.prototype, 'changesWithFiles').mockImplementation(async function more(this: Rescue, id) {
+      const found = await changesWithFiles.call(this, id);
+      return { ...found, changes: [...found.changes, ...others(found.changes)] };
+    });
+  };
+  const kindOf = (changes: readonly Read[], kind: string): Read => changes.find(({ change }) => change.kind === kind) as Read;
+
+  it('compares the beginning of every history, each with its own ids', async () => {
+    const project = await rejected();
+    const second = (change: Record<string, string>) => (changes: readonly Read[]): Read[] => { const start = kindOf(changes, 'project.create'); return [{ ...start, hash: 'second', texts: { ...start.texts, ...change } }]; };
+    withOthers(second({}));
+    expect(await partsOf(project)).toEqual({});
+    vi.restoreAllMocks();
+    withOthers(second({ description: 'Only in the second' }));
+    expect(await partsOf(project)).toEqual({ 'Old project': ['name, description or columns of the project'] });
+    vi.restoreAllMocks();
+    // With another seed everything has other ids, but it is still the same
+    const origin = { id: old.id, seed: 'ab'.repeat(32), tickets: [], groups: {} };
+    const other = (id: string, change: Record<string, string> = {}) => (changes: readonly Read[]): Read[] => {
+      const source = { project: { id: old.id, name: old.name, description: old.description, columns: old.columns }, agents: [{ id: hermes, name: 'Hermes' }], takenOverBy: null, tickets: [server.db.getTicket(old.id, ids.two)].map((ticket) => ({ ...ticket, revisions: [], comments: [], drafts: [], diagrams: [], deletion: null }) as unknown as SourceTicket) };
+      const plan = new TakeoverPlan(source, { ...origin, id }, new Set());
+      const [item] = plan.items();
+      const start = kindOf(changes, 'project.create');
+      return [
+        { ...start, hash: 'second', texts: plan.startTexts(), values: { columns: plan.columns().map((column) => column.id) } },
+        { ...kindOf(changes, 'ticket.create'), hash: 'third', ticketId: item?.objectId ?? '', change: { kind: 'ticket.create', objectId: item?.objectId ?? '' }, texts: { ...item?.texts, ...change }, values: item?.values ?? {} },
+      ];
+    };
+    withOthers(other(old.id));
+    expect(await partsOf(project)).toEqual({});
+    vi.restoreAllMocks();
+    withOthers(other(old.id, { title: 'Second' }));
+    expect(await partsOf(project)).toEqual({ Second: ['fields'] });
+    vi.restoreAllMocks();
+    // Another old project is not the one it is compared with
+    withOthers(other('elsewhere'));
+    expect(await partsOf(project)).toEqual({ 'Old project': ['name, description or columns of the project'], Two: ['the whole ticket'] });
+  });
+
+  it('notices work in the new project that was written down as the state of a ticket', async () => {
+    const project = await rejected();
+    const { service } = server;
+    service.assignTicket(old.id, ids.one, hermes);
+    service.updateTicket(old.id, ids.one, { title: 'Went on' });
+    expect(await partsOf(project)).toEqual({});
+    const state = (texts: Record<string, string>, values: object) => (changes: readonly Read[]): Read[] => {
+      const created = changes.find(({ change, texts: { title } }) => change.kind === 'ticket.create' && title === 'One') as Read;
+      return [{ ...created, hash: 'state', texts: { ...created.texts, ...texts }, values: { ...created.values, ...values } }];
+    };
+    for (const [texts, values, isLost] of [[{}, {}, false], [{ title: 'Work' }, {}, true], [{}, { assignee: 'somebody' }, true], [{}, { assignee: hermes }, false]] as const) {
+      withOthers(state(texts, values));
+      expect(Object.values(await partsOf(project))).toEqual(isLost ? [['fields']] : []);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('compares an earlier version with the same one in the old project', async () => {
+    const { service } = server;
+    const flow = (label: string, id?: string): string => service.processDiagrams.save(old.id, ids.one, label, FLOW, hermes, id, id === undefined ? undefined : 1).id;
+    const diagram = flow('Flow');
+    const project = await rejected();
+    service.htmlDrafts.save(old.id, ids.one, 'Screen 2', '<p>two</p>', hermes, ids.draft, 1);
+    flow('Flow 2', diagram);
+    expect(await partsOf(project)).toEqual({});
+    interface Part { drafts: Record<string, unknown>[]; diagrams: Record<string, unknown>[] }
+    const cases: [RegExp, (part: Part) => void, string[]][] = [
+      [new RegExp(ids.draft), ({ drafts }): void => { Object.assign(drafts[0] ?? {}, { title: 'Other' }); }, ['drafts']],
+      [new RegExp(ids.draft), ({ drafts }): void => { Object.assign(drafts[0] ?? {}, { screenshots: [] }); }, ['screenshots']],
+      [new RegExp(diagram), ({ diagrams }): void => { Object.assign(diagrams[0] ?? {}, { title: 'Other' }); }, ['process diagrams']],
+      [new RegExp(diagram), ({ diagrams }): void => { diagrams.length = 0; }, ['process diagrams']],
+    ];
+    for (const [route, change, parts] of cases) {
+      server.tamper = (req, answer): unknown => { if (req.originalUrl.includes('/versions/') && route.test(req.originalUrl)) change(answer as Part); return answer; };
+      expect(await partsOf(project)).toEqual({ One: parts });
+    }
+    server.tamper = (req, answer): unknown => (req.originalUrl.endsWith(`/drafts/${ids.draft}/1`) ? { html: '<p>other</p>' } : answer);
+    expect(await partsOf(project)).toEqual({ One: ['drafts'] });
+    server.tamper = undefined;
+    vi.spyOn(server.db, 'getProcessDiagram').mockReturnValue(undefined);
+    expect(await partsOf(project)).toEqual({ One: ['process diagrams'] });
+    vi.restoreAllMocks();
+    // A version that was made in the new project is no earlier one of the old
+    withOthers((changes) => { const saved = kindOf(changes, 'draft.save'); return [{ ...saved, hash: 'new', texts: Object.fromEntries(Object.entries(saved.texts).filter(([field]) => field !== ORIGIN)) }]; });
+    expect(await partsOf(project)).toEqual({ One: ['drafts'] });
+    vi.restoreAllMocks();
+    server.tamper = (req, answer): unknown => { if (req.originalUrl.includes('/versions/')) server.cut(); return answer; };
+    await expect(partsOf(project)).rejects.toThrow();
+  });
+});
+
+/** Every field of the old project, changed alone. Null: not compared, and why. */
+describe('each field a takeover writes', () => {
+  type Fields = Record<string, unknown>;
+  const PROJECT = 'name, description or columns of the project';
+  const T = '2020-01-01 00:00:00';
+  const FIELDS: Record<string, Record<string, readonly [value: unknown, part: string] | null>> = {
+    project: { id: null /* names the project that is read */, name: ['Other', PROJECT], description: ['Other', PROJECT], columns: [[], PROJECT] },
+    column: { id: ['other', PROJECT], title: ['Other', PROJECT], instruction: ['Other', PROJECT] },
+    ticket: {
+      id: ['other', 'the whole ticket'], title: ['Other', 'fields'], description: ['Other', 'fields'], blockedReason: ['Other', 'fields'], column: ['done', 'fields'], priority: ['low', 'fields'], workType: ['judgment', 'fields'],
+      group: ['Other', 'fields'], assigneeId: ['iris', 'fields'], agentId: ['iris', 'fields'], dependsOn: [[], 'fields'], createdAt: [T, 'fields'], updatedAt: null /* whatever changes the content is in the history as well */,
+      revisions: [[], 'history'], comments: [[], 'comments'], drafts: [[], 'drafts'], diagrams: [[], 'process diagrams'], deletion: null /* deleted there: still in the trash with everything */,
+    },
+    deletion: { time: [T, 'deletion'], agentId: ['iris', 'deletion'], dependsOn: [[], 'deletion'], neededBy: [[], 'deletion'] },
+    revision: { agentId: ['iris', 'history'], field: ['other', 'history'], oldValue: ['Other', 'history'], newValue: ['Other', 'history'], createdAt: [T, 'history'] },
+    comment: { id: ['other', 'comments'], agentId: ['iris', 'comments'], body: ['Other', 'comments'], createdAt: [T, 'comments'] },
+    draft: { id: ['other', 'drafts'], version: [1, 'drafts'], title: ['Other', 'drafts'], agentId: ['iris', 'drafts'], createdAt: [T, 'drafts'], review: [null, 'reviews of drafts'], approvedAt: [T, 'reviews of drafts'], screenshots: [[], 'screenshots'] },
+    review: { status: ['passed', 'reviews of drafts'], findings: ['Other', 'reviews of drafts'], agentId: ['iris', 'reviews of drafts'], createdAt: [T, 'reviews of drafts'], screenshotIds: [[], 'reviews of drafts'] },
+    screenshot: { id: ['other', 'screenshots'], agentId: ['iris', 'screenshots'], createdAt: [T, 'screenshots'], width: [391, 'screenshots'], height: [201, 'screenshots'], theme: ['dark', 'screenshots'] },
+    diagram: { id: ['other', 'process diagrams'], version: [1, 'process diagrams'], title: ['Other', 'process diagrams'], agentId: ['iris', 'process diagrams'], createdAt: [T, 'process diagrams'], lanes: [[{ id: 'author', name: 'Other' }], 'process diagrams'], nodes: [[{ id: 'author', type: 'start', label: 'Go', lane: 'author', ref: 'S9' }, { id: 'b', type: 'end', label: 'End', lane: 'author', ref: 'S2' }], 'process diagrams'], flows: [[{ from: 'author', to: 'b', ref: 'F9' }], 'process diagrams'] },
+  };
+  let iris: string;
+  let gone: string;
+
+  beforeEach(() => {
+    const { service } = server;
+    iris = service.createAgent('Iris').id;
+    service.updateProject(old.id, { columns: old.columns.map((column, index) => (index === 0 ? { ...column, instruction: 'First' } : column)) });
+    service.updateTicket(old.id, ids.two, { column: 'done' });
+    service.updateTicket(old.id, ids.one, { group: 'Group', workType: 'mechanical', blockedReason: 'Waits', dependsOn: [ids.two] }, hermes);
+    service.assignTicket(old.id, ids.one, hermes);
+    service.htmlDrafts.save(old.id, ids.one, 'Screen', '<p>two</p>', hermes, ids.draft, 1);
+    const shot = service.htmlDrafts.screenshot(old.id, ids.one, ids.draft, 2, SHOT, hermes);
+    service.htmlDrafts.review(old.id, ids.one, ids.draft, 2, 'needs_changes', 'Button', [shot.id], true, hermes);
+    service.htmlDrafts.approve(old.id, ids.one, ids.draft, 2);
+    // A step can be called like a field
+    const flow = { lanes: [{ id: 'author', name: 'Author' }], nodes: [{ id: 'author', type: 'start', label: 'Go', lane: 'author' }, { id: 'b', type: 'end', label: 'End', lane: 'author' }], flows: [{ from: 'author', to: 'b' }] };
+    const { id } = service.processDiagrams.save(old.id, ids.one, 'Flow', flow, hermes);
+    service.processDiagrams.save(old.id, ids.one, 'Flow', flow, hermes, id, 1);
+    gone = service.createTicket(old.id, 'Gone', '', undefined, hermes, undefined, null, [ids.two]).id;
+    service.createTicket(old.id, 'Needs it', '', undefined, hermes, undefined, null, [gone]);
+    service.deleteTicket(old.id, gone, hermes);
+  });
+
+  const partOf = (source: TakeoverSource, kind: string): Fields | undefined => {
+    const one = ticketIn(source, ids.one);
+    const [draft] = one?.drafts ?? [];
+    const parts: Record<string, unknown> = {
+      project: source.project, column: source.project.columns[0], ticket: one, deletion: ticketIn(source, gone)?.deletion, revision: one?.revisions.find(({ field }) => field === 'group'), comment: one?.comments[0],
+      draft, review: draft?.review, screenshot: draft?.screenshots[0], diagram: one?.diagrams[0],
+    };
+    return parts[kind] as Fields | undefined;
+  };
+  const change = (kind: string, field: string, value: unknown): void => { showing((source) => { const part = partOf(source, kind); if (part !== undefined) part[field] = value === 'iris' ? iris : value; }); };
+  const compared = Object.entries(FIELDS).flatMap(([kind, fields]) => Object.entries(fields).flatMap(([field, found]) => (found === null ? [] : [{ kind, field, value: found[0], part: found[1] }])));
+
+  /** A new field has to be put into the table. */
+  const isComplete = async (): Promise<void> => {
+    const source = await owner.api.call<TakeoverSource>('GET', `/takeovers/${old.id}?from=0`);
+    for (const [kind, fields] of Object.entries(FIELDS)) {
+      const part = partOf(source, kind) as Fields;
+      expect([kind, Object.keys(part).filter((field) => field !== 'visuallyInspected').sort()]).toEqual([kind, Object.keys(fields).sort()]);
+      for (const field of Object.keys(fields)) if (field !== 'deletion') expect([kind, field, part[field] === null || (Array.isArray(part[field]) && part[field].length === 0)]).toEqual([kind, field, field === 'description' ? part[field] === null : false]);
+    }
+  };
+
+  it('is compared before a rejected takeover is deleted for good', async () => {
+    await isComplete();
+    await run(/^Release/);
+    await new TakeOver(again(), old.id, answering(shown)).reject();
+    const { id } = await taken();
+    const partsNow = async (): Promise<string[]> => (await onlyThere(owner, id, old.id)).tickets.flatMap(({ parts }) => parts);
+    expect(await partsNow()).toEqual([]);
+    const missed: string[] = [];
+    for (const { kind, field, value, part } of compared) {
+      change(kind, field, value);
+      if (!(await partsNow()).includes(part)) missed.push(`${kind}.${field}`);
+    }
+    expect(missed).toEqual([]);
+    change('ticket', 'updatedAt', T);
+    expect(await partsNow()).toEqual([]);
+  });
+
+  it('is compared before the archive is deleted', async () => {
+    await run();
+    const missed: string[] = [];
+    for (const { kind, field, value } of compared) {
+      // What is gone in the archive is no loss: the new project has it
+      if (Array.isArray(value) && value.length === 0 && ['comments', 'drafts', 'diagrams', 'screenshots'].includes(field)) continue;
+      change(kind, field, value);
+      shown = [];
+      const refused = await remove('stop', undefined, /^Delete the old project for good/).then(() => false, () => true);
+      if (!refused && !/^(New|Changed|New or changed): /m.test(said())) missed.push(`${kind}.${field}`);
+    }
+    expect(missed).toEqual([]);
+    change('ticket', 'updatedAt', T);
+    shown = [];
+    await remove(undefined, undefined, /^Delete the old project for good/);
+    expect(isThere()).toBe(true);
   });
 });

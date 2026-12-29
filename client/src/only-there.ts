@@ -41,6 +41,13 @@ export const readIfThere = (api: Api, id: string): Promise<TakeoverSource | null
   throw error;
 });
 
+/** One version of a draft or process diagram, as a part of its ticket. Null if the old project does not have it. */
+const readVersion = (api: Api, source: string, id: string, version: number): Promise<Versions | null> => api.call<Versions>('GET', route`/takeovers/${source}/versions/${id}/${version}`).catch((error: unknown) => {
+  if (error instanceof ServerError && error.status === 404) return null;
+  throw error;
+});
+type Versions = Pick<SourceTicket, 'drafts' | 'diagrams'>;
+
 /** One thing the old project lacks. `what` is what exactly, so that the confirmation covers it. */
 interface Loss { readonly part: string; readonly what: unknown }
 const contentOf = ({ hash, change: { kind, objectId, file }, texts, values, unreadable }: Read): unknown => [hash, kind, objectId, texts, values, file?.blocks ?? null, unreadable];
@@ -49,11 +56,16 @@ const contentOf = ({ hash, change: { kind, objectId, file }, texts, values, unre
 export async function onlyThere(workspace: Workspace, projectId: string, source: string): Promise<OnlyThere> {
   const old = await readIfThere(workspace.api, source);
   const { changes, load } = await new Rescue(workspace).changesWithFiles(projectId);
-  const start = changes.find(({ change }) => change.kind === 'project.create');
-  const origin = parse(start?.texts[ORIGIN] ?? 'null') as ProjectOrigin | null;
-  // Without the start nobody knows which ids belong together. Then everything counts as new
-  const plan = old === null || origin === null ? null : new TakeoverPlan(old, origin, new Set());
-  const known = new Map((plan === null ? [] : plan.source.tickets).map((ticket) => [plan?.newId('ticket', ticket.id), ticket]));
+  /** Each history can have its own, with other ids. Without a start nobody knows which ids belong together: then everything counts as new. */
+  const starts = changes.filter(({ change }) => change.kind === 'project.create').map((start) => {
+    const origin = parse(start.texts[ORIGIN] ?? 'null') as ProjectOrigin | null;
+    return { start, plan: old === null || origin?.id !== source ? null : new TakeoverPlan(old, origin, new Set()) };
+  });
+  const known = new Map(starts.flatMap(({ plan }) => {
+    if (plan === null) return [];
+    const names = new FormerNames(plan);
+    return plan.source.tickets.map((ticket) => [plan.newId('ticket', ticket.id), { plan, names, ticket }] as const);
+  }));
   const byTicket = new Map<string, Read[]>();
   for (const each of changes) if (each.ticketId !== null) byTicket.set(each.ticketId, [...byTicket.get(each.ticketId) ?? [], each]);
   /** Files of the copy that cannot be read. Nothing more can be lost of them, but the owner confirms the list as it is. */
@@ -74,12 +86,11 @@ export async function onlyThere(workspace: Workspace, projectId: string, source:
       throw error;
     }
   };
-  const names = plan === null ? null : new FormerNames(plan);
   const losses: [id: string, what: unknown][] = [];
   const tickets: OnlyThere['tickets'][number][] = [];
   for (const [id, all] of byTicket) {
-    const ticket = known.get(id);
-    const lost = plan === null || names === null || ticket === undefined ? all.map((each): Loss => ({ part: 'the whole ticket', what: contentOf(each) })) : await lossesOf(all, plan, ticket, names, isSameContent);
+    const there = known.get(id);
+    const lost = there === undefined ? all.map((each): Loss => ({ part: 'the whole ticket', what: contentOf(each) })) : await lossesOf(all, there, (objectId, version) => readVersion(workspace.api, source, objectId, version), isSameContent);
     if (lost.length === 0) continue;
     const title = all.filter(({ change, texts }) => change.objectId === id && texts['title'] !== undefined).at(-1)?.texts['title'] ?? id;
     tickets.push({ id, title, parts: [...new Set(lost.map(({ part }) => part))] });
@@ -87,9 +98,9 @@ export async function onlyThere(workspace: Workspace, projectId: string, source:
   }
   // The end of a restore writes everything down again, also what nobody has changed
   const stateOf = ({ texts, values }: Pick<Read, 'texts' | 'values'>): string => JSON.stringify([Object.entries(texts).filter(([field]) => field !== ORIGIN).sort(([a], [b]) => (a < b ? -1 : 1)), values['columns']]);
-  const isChanged = (each: Read): boolean => each.change.kind === 'project.update' || (each.change.kind === 'project.state' && (start === undefined || stateOf(each) !== stateOf(start)))
+  const isChanged = (each: Read): boolean => each.change.kind === 'project.update' || (each.change.kind === 'project.state' && !starts.some(({ start }) => stateOf(each) === stateOf(start)))
     // Without anything to compare it with, it is only here. Nothing can be lost of what nobody can read
-    || (each === start && (plan === null ? !each.unreadable : !isSameProject(start, plan)));
+    || starts.some(({ start, plan }) => each === start && (plan === null ? !each.unreadable : !isSameProject(start, plan)));
   const ofProject = changes.filter(isChanged);
   const project = { id: projectId, title: changes.filter(({ change, texts }) => change.objectId === projectId && texts['name'] !== undefined).at(-1)?.texts['name'] ?? projectId, parts: ['name, description or columns of the project'] };
   const all = ofProject.length > 0 ? [project, ...tickets] : tickets;
@@ -105,22 +116,36 @@ function isSameProject({ texts, values }: Read, plan: TakeoverPlan): boolean {
 
 const sorted = (value: unknown): string => JSON.stringify(Array.isArray(value) ? [...value as string[]].sort() : value);
 
+/** An old ticket, and how the ids and names in one copy belong to it. */
+interface There { readonly plan: TakeoverPlan; readonly names: FormerNames; readonly ticket: SourceTicket }
+
 /** What the old ticket lacks. If it is newer than the copy, it is no loss. */
-async function lossesOf(changes: readonly Read[], plan: TakeoverPlan, ticket: SourceTicket, names: FormerNames, isSameContent: (item: PlannedItem, copy: Read) => Promise<boolean>): Promise<Loss[]> {
+async function lossesOf(changes: readonly Read[], there: There, earlier: (id: string, version: number) => Promise<Versions | null>, isSameContent: (item: PlannedItem, copy: Read) => Promise<boolean>): Promise<Loss[]> {
+  const { plan, names, ticket } = there;
   const items = plan.itemsOf(ticket).filter(({ kind }) => kind !== 'ticket.delete');
   const planned = new Map(items.map((item) => [item.objectId, item]));
   const created = items[0] as PlannedItem;
-  const copied = changes.find(({ change }) => change.kind === 'ticket.create')?.texts ?? {};
   const losses: Loss[] = [];
-  /** Copies of an earlier version than the old project has now. The parts of a takeover are in any order. */
-  const superseded = new Set<string>();
-  const versions = ({ change, texts }: Read): ({ version: number; createdAt: string } | null)[] => [texts[ORIGIN], planned.get(change.objectId)?.texts?.[ORIGIN]].map((json) => parse(json ?? 'null') as { version: number; createdAt: string } | null);
-  for (const each of changes) {
-    const [copy, now] = each.change.kind === 'draft.save' || each.change.kind === 'diagram.save' ? versions(each) : [];
-    if (copy && now && now.version > copy.version) superseded.add(each.change.objectId);
+  type Versioned = Partial<DraftOrigin> | null;
+  const originIn = (texts: Read['texts'] | undefined): Versioned => parse(texts?.[ORIGIN] ?? 'null') as Versioned;
+  /** A copy of an earlier version than the old project has now is compared with the same one there. */
+  const versions = new Map<string, PlannedItem>();
+  const nameOf = (objectId: string, version: number | undefined): string => `${objectId}/${String(version)}`;
+  for (const { change: { kind, objectId }, texts } of changes) {
+    if (kind !== 'draft.save' && kind !== 'diagram.save') continue;
+    const [copy, item] = [originIn(texts), planned.get(objectId)];
+    const now = originIn(item?.texts);
+    if (item !== undefined) versions.set(nameOf(objectId, now?.version), item);
+    if (copy?.id === undefined || copy.version === undefined || now?.version === undefined || copy.version >= now.version) continue;
+    const found = await earlier(copy.id, copy.version);
+    if (found === null) continue;
+    for (const each of plan.itemsOf({ ...ticket, comments: [], deletion: null, ...found }).slice(1)) {
+      if (each.kind === 'draft.screenshot') planned.set(each.objectId, each);
+      else versions.set(nameOf(each.objectId, copy.version), each);
+    }
   }
-  const drafts = new Map(changes.filter(({ change }) => change.kind === 'draft.save').map(({ hash, change }) => [hash, change.objectId]));
-  const isSuperseded = ({ change: { refers }, values }: Read): boolean => superseded.has(refers === undefined ? String(values['draft']) : drafts.get(refers.hash) ?? '');
+  const creations = changes.filter(({ change }) => change.kind === 'ticket.create');
+  const isBackSince = creations.length > 0 && creations.every(({ texts, values }) => isReplaced(there, texts, values, 'deleted'));
 
   for (const each of changes) {
     const { change: { kind, objectId }, texts, values } = each;
@@ -128,19 +153,20 @@ async function lossesOf(changes: readonly Read[], plan: TakeoverPlan, ticket: So
     const lose = (part: string): void => { losses.push({ part, what: contentOf(each) }); };
     const isSameItem = (fields: readonly string[]): boolean => fields.every((field) => (texts[field] ?? '') === (item?.texts?.[field] ?? '')) && names.isSameOrigin(parse(texts[ORIGIN] ?? 'null'), parse(item?.texts?.[ORIGIN] ?? 'null'));
     switch (kind) {
-      case 'ticket.create': for (const part of olderParts(created, ticket, texts, values, names)) lose(part); break;
+      case 'ticket.create': for (const part of olderParts(created, there, texts, values)) lose(part); break;
       case 'ticket.update': if (Object.keys({ ...texts, ...values }).length > 0) lose('fields'); break;
-      case 'ticket.delete': if (ticket.deletion === null && !laterFields(created, copied, names).has('deleted')) lose('deletion'); break;
+      case 'ticket.delete': if (ticket.deletion === null && !isBackSince) lose('deletion'); break;
       case 'ticket.restore': if (ticket.deletion !== null) lose('deletion'); break;
       case 'comment.create': if (item === undefined || !isSameItem(['body'])) lose('comments'); break;
       case 'draft.save': case 'diagram.save': {
-        if (superseded.has(objectId)) break;
-        const [copy, now] = versions(each);
+        const copy = originIn(texts);
+        const same = versions.get(nameOf(objectId, copy?.version));
+        const now = originIn(same?.texts);
         const isDraft = kind === 'draft.save';
-        const { review: before = null, approvedAt: approvedBefore = null, ...rest } = { ...copy } as Partial<DraftOrigin>;
-        const { review = null, approvedAt = null, ...present } = { ...now } as Partial<DraftOrigin>;
-        const isSame = Boolean(copy) && Boolean(now) && names.isSameOrigin(rest, present) && ['title', 'diagram'].every((field) => (texts[field] ?? '') === (item?.texts?.[field] ?? ''));
-        if (!isSame || (isDraft && !await isSameContent(item as PlannedItem, each))) lose(isDraft ? 'drafts' : 'process diagrams');
+        const { review: before = null, approvedAt: approvedBefore = null, ...rest } = { ...copy };
+        const { review = null, approvedAt = null, ...present } = { ...now };
+        const isSame = Boolean(copy) && Boolean(now) && names.isSameOrigin(rest, present) && ['title', 'diagram'].every((field) => (texts[field] ?? '') === (same?.texts?.[field] ?? ''));
+        if (!isSame || (isDraft && !await isSameContent(same as PlannedItem, each))) lose(isDraft ? 'drafts' : 'process diagrams');
         // A later one takes its place
         const isReviewLost = before !== null && !names.isSameOrigin(before, review) && !(review !== null && review.createdAt > before.createdAt);
         if (isReviewLost || (approvedBefore !== null && (approvedAt === null || approvedAt < approvedBefore))) lose('reviews of drafts');
@@ -148,7 +174,7 @@ async function lossesOf(changes: readonly Read[], plan: TakeoverPlan, ticket: So
       }
       case 'diagram.delete': if (item !== undefined) lose('process diagrams'); break;
       case 'draft.review': case 'draft.approve': lose('reviews of drafts'); break;
-      case 'draft.screenshot': if (!isSuperseded(each) && (item === undefined || !isSameItem(['info']) || !await isSameContent(item, each))) lose('screenshots'); break;
+      case 'draft.screenshot': if (item === undefined || values['draft'] !== item.values?.['draft'] || !isSameItem(['info']) || !await isSameContent(item, each)) lose('screenshots'); break;
       default:
     }
   }
@@ -157,25 +183,46 @@ async function lossesOf(changes: readonly Read[], plan: TakeoverPlan, ticket: So
 
 const historyIn = (json: string | undefined): EarlierChange[] => (parse(json ?? 'null') as EarlierChange[] | null) ?? [];
 
-/** What was changed in the old ticket after the copy. Its history says so, and only if it begins with the one of the copy. */
-function laterFields({ texts: wanted = {} }: PlannedItem, texts: Read['texts'], names: FormerNames): ReadonlySet<string> {
-  const [then, now] = [historyIn(texts[HISTORY]), historyIn(wanted[HISTORY])];
-  return new Set(names.isContinued(then, now) ? now.slice(then.length).map(({ field }) => field) : []);
+const textIn = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** The fields of a ticket by their names in the history of a readable project, as they are written there. */
+const IN_HISTORY: Readonly<Record<string, (texts: Read['texts'], values: Read['values'], origin: TicketOrigin | null) => string>> = {
+  title: ({ title = '' }) => title, description: ({ description = '' }) => description, blocked_reason: ({ blockedReason = '' }) => blockedReason,
+  priority: (_, { priority }) => textIn(priority), work_type: (_, { workType }) => textIn(workType), group: (_, { group }) => textIn(group),
+  depends_on: (_, { dependsOn }) => (Array.isArray(dependsOn) ? dependsOn.join(', ') : ''),
+  assigneeId: (_texts, _values, origin) => origin?.assignee?.name ?? '', agentId: (_texts, _values, origin) => origin?.author ?? '',
+};
+
+/** Whether the old ticket had this value of the copy, and was changed since. Its history says so, and only if it begins with the one of the copy. */
+function isReplaced({ plan, names, ticket }: There, texts: Read['texts'], values: Read['values'], field: string): boolean {
+  const [then, now] = [historyIn(texts[HISTORY]), plan.historyOf(ticket)];
+  const next = names.isContinued(then, now) ? now.slice(then.length).find((each) => each.field === field) : undefined;
+  if (next === undefined) return false;
+  const origin = parse(texts[ORIGIN] ?? 'null') as TicketOrigin | null;
+  // Restored since. The history has only a number of the deletion
+  if (field === 'deleted') return next.before !== '' && Boolean(origin?.deletion);
+  // The column can be gone, and then the history has its id
+  if (field === 'column') return plan.columnId(next.before) === values['column'] || plan.columns().some(({ id, title }) => id === values['column'] && title === next.before);
+  return names.isSameValue(field, IN_HISTORY[field]?.(texts, values, origin) ?? '', next.before);
 }
 
-/** Names of the same fields in the history of a readable project. */
-const IN_HISTORY: Readonly<Record<string, string>> = { blockedReason: 'blocked_reason', workType: 'work_type', dependsOn: 'depends_on' };
-
 /** The old ticket was set back to a state before the copy, or has gone on from there. */
-function olderParts(created: PlannedItem, ticket: SourceTicket, texts: Read['texts'], values: Read['values'], names: FormerNames): string[] {
-  const { texts: wanted = {}, values: planned = {} } = created;
+function olderParts({ texts: wanted = {}, values: planned = {} }: PlannedItem, there: There, texts: Read['texts'], values: Read['values']): string[] {
+  const { names, ticket } = there;
   const [origin, present] = [texts[ORIGIN], wanted[ORIGIN]].map((json) => parse(json ?? 'null') as TicketOrigin | null) as [TicketOrigin | null, TicketOrigin | null];
-  const later = laterFields(created, texts, names);
-  const isOlder = (field: string, isSame: boolean): boolean => !isSame && !later.has(IN_HISTORY[field] ?? field);
-  const isField = ['title', 'description', 'blockedReason'].some((field) => isOlder(field, (texts[field] ?? '') === (wanted[field] ?? '')))
-    || Object.entries(planned).some(([field, value]) => field !== 'assignee' && isOlder(field, sorted(values[field] ?? null) === sorted(value)))
-    || isOlder('assigneeId', (origin?.assignee?.id ?? null) === ticket.assigneeId)
-    || isOlder('agentId', names.isSameStart(origin, present));
+  const isOlder = (field: string, isSame: boolean): boolean => !isSame && !isReplaced(there, texts, values, field);
+  const isSameText = (field: string): boolean => (texts[field] ?? '') === (wanted[field] ?? '');
+  const isSameValue = (field: string): boolean => sorted(values[field] ?? null) === sorted(planned[field]);
+  // What the takeover has written. Another one was assigned in the new project
+  const assigned = origin?.assignee?.kept === true ? origin.assignee.id : null;
+  const { assignee = null } = values;
+  const isField = isOlder('title', isSameText('title')) || isOlder('description', isSameText('description')) || isOlder('blocked_reason', isSameText('blockedReason'))
+    || isOlder('column', isSameValue('column')) || isOlder('priority', isSameValue('priority')) || isOlder('work_type', isSameValue('workType'))
+    || isOlder('group', isSameValue('group')) || isOlder('depends_on', isSameValue('dependsOn'))
+    || isOlder('assigneeId', (origin?.assignee?.id ?? null) === ticket.assigneeId) || (assignee !== null && assignee !== assigned && assignee !== ticket.assigneeId)
+    || isOlder('agentId', names.isSameOrigin({ author: origin?.author ?? null }, { author: present?.author ?? null }))
+    // Nothing ever changes it
+    || origin?.createdAt !== present?.createdAt;
   return [
     ...(isField ? ['fields'] : []),
     ...(names.isContinued(historyIn(texts[HISTORY]), historyIn(wanted[HISTORY])) ? [] : ['history']),

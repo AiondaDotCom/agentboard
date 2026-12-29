@@ -401,6 +401,14 @@ describe('reading the old project for the takeover', () => {
     expect((await file(`${first.id}/2/screenshots/${shot.id}`)).body).toEqual({ png_base64: png });
     for (const wrong of [`${first.id}/3`, `${first.id}/x`, 'unknown/1', `${first.id}/1/screenshots/${shot.id}`]) expect((await file(wrong)).status).toBe(404);
     expect((await file(`${first.id}/2`, { 'X-Api-Key': agents.hermes.apiKey })).status).toBe(403);
+    // An earlier version, to compare a copy with it
+    const version = (route: string, project = old.id, headers: object = person): request.Test => request(app).get(`/api/e2e/takeovers/${project}/versions/${route}`).set(headers);
+    expect((await version(`${first.id}/2`)).body).toEqual({ drafts: of(ticket.id)?.drafts.filter(({ id }) => id === first.id), diagrams: [] });
+    expect((await version(`${first.id}/1`)).body).toMatchObject({ drafts: [{ id: first.id, version: 1, title: 'Screen', review: null, screenshots: [{ theme: 'dark' }] }], diagrams: [] });
+    expect((await version(`${diagram.id}/1`)).body).toEqual({ drafts: [], diagrams: of(gone)?.diagrams });
+    for (const wrong of [`${first.id}/3`, `${diagram.id}/x`, 'unknown/1']) expect((await version(wrong)).status).toBe(404);
+    expect((await version(`${first.id}/2`, other.id)).status).toBe(404);
+    expect((await version(`${first.id}/2`, old.id, { 'X-Api-Key': agents.hermes.apiKey })).status).toBe(403);
     // A draft of another project is not part of this takeover
     expect((await request(app).get(`/api/e2e/takeovers/${other.id}/drafts/${first.id}/2`).set(person)).status).toBe(404);
   });

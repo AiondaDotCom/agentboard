@@ -33,6 +33,8 @@ export class FormerNames {
     const [before, after] = [then, now].map((origin) => {
       const authors: (string | null)[] = [];
       const rest = JSON.stringify(origin, (key, value: unknown) => {
+        // Steps of a process diagram can be called anything, also like this
+        if (key === 'nodes') return Object.entries(value as object);
         if (key !== 'author') return value;
         authors.push(value as string | null);
         return undefined;
@@ -60,11 +62,16 @@ export class FormerNames {
     return then.every((change, index) => { const other = now[index]; return other !== undefined && this.isSameChange(change, other); });
   }
 
-  private isSameChange(then: EarlierChange, now: EarlierChange): boolean {
-    const names = then.field === 'column' ? this.columns : then.field === 'assigneeId' || then.field === 'agentId' ? this.agents : undefined;
+  /** Two values in a history. */
+  isSameValue(field: string, then: string, now: string): boolean {
+    const names = field === 'column' ? this.columns : field === 'assigneeId' || field === 'agentId' ? this.agents : undefined;
     const isSameTicket = (before: string, after: string | undefined): boolean => before === after || this.plan.newId('ticket', before) === after || (after !== undefined && before === this.plan.newId('ticket', after));
     const isSameList = (before: readonly string[], after: readonly string[]): boolean => before.length === after.length && before.every((id, index) => isSameTicket(id, after[index]));
-    const isSame = (before: string, after: string): boolean => (then.field === 'depends_on' ? isSameList(before.split(', '), after.split(', ')) : names === undefined || before === '' || after === '' ? before === after : names.isSame(before, after));
-    return then.time === now.time && then.field === now.field && this.agents.isSame(then.author, now.author) && isSame(then.before, now.before) && isSame(then.after, now.after);
+    if (field === 'depends_on') return isSameList(then.split(', '), now.split(', '));
+    return names === undefined || then === '' || now === '' ? then === now : names.isSame(then, now);
+  }
+
+  private isSameChange(then: EarlierChange, now: EarlierChange): boolean {
+    return then.time === now.time && then.field === now.field && this.agents.isSame(then.author, now.author) && this.isSameValue(then.field, then.before, now.before) && this.isSameValue(then.field, then.after, now.after);
   }
 }

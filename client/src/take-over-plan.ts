@@ -173,7 +173,7 @@ export class TakeoverPlan implements Names {
     return newId(this.origin.seed, kind, id);
   }
 
-  private columnId(id: string): string {
+  columnId(id: string): string {
     return `c${newId(this.origin.seed, 'column', id).replaceAll('-', '').slice(0, 24)}`;
   }
 
