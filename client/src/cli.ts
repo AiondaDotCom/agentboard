@@ -17,7 +17,7 @@ import { pairAgent } from './pairing.js';
 import { followPlain } from './plain-events.js';
 import { replaceOwner } from './replace-owner.js';
 import { Workspace, type Project } from './project.js';
-import { Store, type Identity } from './store.js';
+import { defaultDirectory, Store, type Identity } from './store.js';
 import { format, MessageError, oneLine } from './message.js';
 import { told } from './repeated.js';
 import { TakeOver, type Dialog } from './take-over.js';
@@ -52,7 +52,12 @@ const HELP = `agentboard-client – end-to-end encrypted Agentboard projects
   confirm-restore <id>  Compare the accepted entry after a restore of the server with
                   the owner. Only a person may do this
 
-Files are kept in ~/.agentboard-client, or in AGENTBOARD_CLIENT_HOME.
+  --as <name>     Goes with every command of an agent, for example "mcp --as codex". Each
+                  name has its own keys, so that several agents and the owner can
+                  use the same computer
+
+Files are kept in ~/.agentboard-client, with --as in ~/.agentboard-client-<name>.
+AGENTBOARD_CLIENT_HOME names another directory.
 Prototype: use it with test data only.`;
 
 /** Never from the arguments: they are visible to other programs and end up in the shell history. */
@@ -143,9 +148,19 @@ async function connectWithFirstKey(store: Store, address: string, server: string
   }
 }
 
-async function main([command, argument, option]: readonly string[]): Promise<void> {
+/** Takes "--as <name>" out of the arguments, wherever it is. */
+function takeName(args: readonly string[]): { name?: string; rest: string[] } {
+  const at = args.indexOf('--as');
+  if (at === -1) return { rest: [...args] };
+  const name = args[at + 1];
+  if (name === undefined) throw new Error('The name is missing: --as <name>');
+  return { name, rest: args.filter((_, index) => index !== at && index !== at + 1) };
+}
+
+async function main(args: readonly string[]): Promise<void> {
+  const { name: as, rest: [command, argument, option] } = takeName(args);
   if (command === undefined || command === 'help' || command === '--help') { log(HELP); return; }
-  const store = new Store();
+  const store = new Store(defaultDirectory(as));
   switch (command) {
     case 'init': {
       if (argument === undefined) throw new Error('Name the server: init https://board.example');
@@ -158,7 +173,7 @@ async function main([command, argument, option]: readonly string[]): Promise<voi
     case 'pair': {
       if (argument === undefined) throw new Error('The code is missing: pair <code>');
       const { name, server } = await pairAgent(store, argument, log, undefined, hasPerson() ? askNewOwner : undefined);
-      log(`Set up as "${name}" for ${server}. Add the MCP server, for example: claude mcp add agentboard-encrypted -- ${START} mcp`);
+      log(`Set up as "${name}" for ${server}. Add the MCP server, for example: claude mcp add agentboard-encrypted -- ${START} mcp${as === undefined ? '' : ` --as ${as}`}`);
       return;
     }
     case 'replace-owner': {

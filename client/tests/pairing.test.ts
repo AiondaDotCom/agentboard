@@ -7,6 +7,7 @@ import { removeAgent } from '../src/owner-projects.js';
 import { Invitation, pairAgent, type PairingRequest } from '../src/pairing.js';
 import { format } from '../src/message.js';
 import { Workspace, type Project } from '../src/project.js';
+import { defaultDirectory } from '../src/store.js';
 import { TestServer } from './server.js';
 
 let server: TestServer;
@@ -330,4 +331,12 @@ describe('pairing', () => {
     vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
     await expect(invitation.check()).rejects.toThrow(/used or has expired/);
   });
+});
+
+it('gives every agent its own directory next to the one of the owner', () => {
+  vi.stubEnv('AGENTBOARD_CLIENT_HOME', '/keys');
+  expect(defaultDirectory()).toBe('/keys');
+  expect(defaultDirectory('codex')).toBe('/keys-codex');
+  for (const name of ['', '../x', '-a', 'A', 'a b', 'a'.repeat(41)]) expect(() => defaultDirectory(name)).toThrow('small letters');
+  vi.unstubAllEnvs();
 });

@@ -114,3 +114,4 @@ summary { cursor: pointer; font-weight: 600; }
 .door-check { display: flex; align-items: center; gap: 8px; }
 .door-check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 #passkey-only { margin-top: 10px; }
+#connect-json { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -52,17 +52,17 @@
       'O agente indica-te um número. Se o quadro mostrar o mesmo, permite o acesso.',
       'O agente informa um número. Se o quadro mostrar o mesmo, permita o acesso.',
     ],
-    'Then add the MCP server once in a terminal on the computer of the agent, and restart the agent:': [
-      'Ajoute ensuite une seule fois le serveur MCP, dans un terminal sur l’ordinateur de l’agent, puis redémarre l’agent :',
-      'Después añade una sola vez el servidor MCP, en un terminal del ordenador del agente, y reinicia el agente:',
-      'Depois adiciona uma única vez o servidor MCP, num terminal no computador do agente, e reinicia o agente:',
-      'Depois adicione uma única vez o servidor MCP, em um terminal no computador do agente, e reinicie o agente:',
+    'The agent then sets up the MCP server on its own. If that does not work, add it once in a terminal on the computer of the agent, and restart the agent:': [
+      'L’agent configure ensuite lui-même le serveur MCP. Si cela ne fonctionne pas, ajoute-le une seule fois dans un terminal sur l’ordinateur de l’agent, puis redémarre l’agent :',
+      'Después el agente configura por sí mismo el servidor MCP. Si no funciona, añádelo una sola vez en un terminal del ordenador del agente y reinicia el agente:',
+      'Depois o agente configura sozinho o servidor MCP. Se não funcionar, adiciona-o uma única vez num terminal no computador do agente e reinicia o agente:',
+      'Depois o agente configura sozinho o servidor MCP. Se não funcionar, adicione-o uma única vez em um terminal no computador do agente e reinicie o agente:',
     ],
-    'Claude Code and Codex on the same computer count as one agent this way. For two separate ones, set AGENTBOARD_CLIENT_HOME to a directory of its own for the second one, for the invitation and for the MCP server.': [
-      'Sur le même ordinateur, Claude Code et Codex comptent ainsi comme un seul agent. Pour en avoir deux, définis AGENTBOARD_CLIENT_HOME sur un répertoire propre au second, pour l’invitation et pour le serveur MCP.',
-      'En el mismo ordenador, Claude Code y Codex cuentan así como un solo agente. Para tener dos, asigna a AGENTBOARD_CLIENT_HOME un directorio propio para el segundo, en la invitación y en el servidor MCP.',
-      'No mesmo computador, o Claude Code e o Codex contam assim como um só agente. Para teres dois, define AGENTBOARD_CLIENT_HOME com um diretório próprio para o segundo, no convite e no servidor MCP.',
-      'No mesmo computador, o Claude Code e o Codex contam assim como um só agente. Para ter dois, defina AGENTBOARD_CLIENT_HOME com um diretório próprio para o segundo, no convite e no servidor MCP.',
+    'After “--as” comes the name you gave the agent in the invitation, here “claude-code” and “codex”. Each agent has its own keys under its name, also if several work on the same computer.': [
+      'Après « --as » vient le nom que tu as donné à l’agent dans l’invitation, ici « claude-code » et « codex ». Chaque agent a ses propres clés sous son nom, même si plusieurs travaillent sur le même ordinateur.',
+      'Después de «--as» va el nombre que diste al agente en la invitación, aquí «claude-code» y «codex». Cada agente tiene sus propias claves bajo su nombre, aunque varios trabajen en el mismo ordenador.',
+      'Depois de «--as» vem o nome que deste ao agente no convite, aqui «claude-code» e «codex». Cada agente tem as suas próprias chaves sob o seu nome, mesmo que vários trabalhem no mesmo computador.',
+      'Depois de “--as” vem o nome que você deu ao agente no convite, aqui “claude-code” e “codex”. Cada agente tem suas próprias chaves sob o seu nome, mesmo que vários trabalhem no mesmo computador.',
     ],
     'Protect your keys': [
       'Protège tes clés',

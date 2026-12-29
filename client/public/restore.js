@@ -259,7 +259,7 @@
   }
 
   function showCode(agent, place, id, command, warnings) {
-    const prompt = `${t('Set up Agentboard:')} ${command}`;
+    const prompt = `${t('Set up Agentboard:')} ${command} --as ${agent.name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'agent'}`;
     const waiting = make('p', { text: t('Waiting for the agent …') });
     waiting.setAttribute('role', 'status');
     const own = { timer: null };

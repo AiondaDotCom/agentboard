@@ -135,8 +135,10 @@
     document.querySelector('.door').classList.toggle('is-first', isFirst);
     if (isFirst) encryptView();
     if (isFirst) {
-      $('connect-claude').textContent = `claude mcp add -s user agentboard-encrypted -- ${state.start} mcp`;
-      $('connect-codex').textContent = `codex mcp add agentboard-encrypted -- ${state.start} mcp`;
+      $('connect-claude').textContent = `claude mcp add -s user agentboard-encrypted -- ${state.start} mcp --as claude-code`;
+      $('connect-codex').textContent = `codex mcp add agentboard-encrypted -- ${state.start} mcp --as codex`;
+      const [command, ...args] = `${state.start} mcp --as claude-code`.split(' ');
+      $('connect-json').textContent = JSON.stringify({ mcpServers: { 'agentboard-encrypted': { command, args } } }, null, 2);
     }
     const firstKey = isChange ? undefined : state.firstAdminKey;
     $('first-key-field').hidden = firstKey === undefined;
@@ -158,7 +160,7 @@
     $('new-password').value = $('repeat-password').value = state.offer.password;
   });
   onClick('create-passkey', createPasskey);
-  for (const [button, source] of [['copy-first-key', 'first-key'], ['copy-claude', 'connect-claude'], ['copy-codex', 'connect-codex']]) {
+  for (const [button, source] of [['copy-first-key', 'first-key'], ['copy-claude', 'connect-claude'], ['copy-codex', 'connect-codex'], ['copy-json', 'connect-json']]) {
     onClick(button, async () => {
       await navigator.clipboard.writeText($(source).textContent);
       write($(button), () => t('Copied to the clipboard'));

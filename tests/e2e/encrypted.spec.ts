@@ -68,11 +68,15 @@ async function invite(page: Page, name: string, id?: string): Promise<void> {
   else await page.selectOption('#local-invite select[name=agent]', id);
   await page.click('#local-invite button[type=submit]');
   const text = await page.locator('#local-code').textContent() ?? '';
+  expect(text).toContain('"agentboard-encrypted"');
   const pairing = run(name, 'pair', /ab1\.\S+/.exec(text)?.[0] ?? '');
   const shown = (/number (\d{3} \d{3})/.exec(await pairing.line(/number/)) ?? [])[1];
   await expect(page.locator('#local-number')).toHaveText(shown ?? '');
   await page.click('[data-action=allow]');
   await expect(page.locator('#local-invitation')).toContainText(`${name} is set up.`);
+  // The way for later: under the agent, with its name
+  const later = page.locator('.agent-row', { hasText: name }).locator('+ .local-connect');
+  await expect(later.locator('code')).toHaveText([/"mcpServers"[\s\S]*whoami/, /^\{[\s\S]*"command": "npx"[\s\S]*"--as"[\s\S]*\}$/, /^claude mcp add -s user agentboard-encrypted -- .+ mcp --as [a-z0-9-]+$/, /^codex mcp add agentboard-encrypted -- .+ mcp --as [a-z0-9-]+$/]);
   await pairing.line(/Set up as/);
   // Neither key ever shows up in what the agent sees
   expect(pairing.lines.join('\n')).not.toMatch(/ab-[0-9a-f]{8}/);
@@ -651,8 +655,9 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await expect(page.locator('#done')).toBeVisible();
   await expect(page.locator('#first-key')).toHaveText('');
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
-  await expect(page.locator('#connect-claude')).toHaveText(/^claude mcp add -s user agentboard-encrypted -- npx -y @aiondadotcom\/agentboard-client@\S+ mcp$/);
-  await expect(page.locator('#connect-codex')).toHaveText(/^codex mcp add agentboard-encrypted -- npx -y \S+ mcp$/);
+  await expect(page.locator('#connect-claude')).toHaveText(/^claude mcp add -s user agentboard-encrypted -- npx -y @aiondadotcom\/agentboard-client@\S+ mcp --as claude-code$/);
+  await expect(page.locator('#connect-codex')).toHaveText(/^codex mcp add agentboard-encrypted -- npx -y \S+ mcp --as codex$/);
+  expect(JSON.parse(await page.locator('#connect-json').textContent() ?? '')).toMatchObject({ mcpServers: { 'agentboard-encrypted': { command: 'npx' } } });
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.click('#copy-codex');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await page.locator('#connect-codex').textContent());
@@ -698,6 +703,31 @@ test('a first setup on the computer of the server shows the admin key, and encry
   expect([lower?.left, lower?.width]).toEqual([upper?.left, upper?.width]);
   expect((lower?.top ?? 0) - (upper?.bottom ?? 0)).toBeCloseTo(10, 0);
   await page.click('#settings-close');
+  // An agent on the computer of the owner, exactly as the text for it says
+  await page.click('#agent-count');
+  await page.fill('#local-invite input[name=name]', 'Claude Code');
+  await page.locator('#local-invite input[name=project]').first().check();
+  await page.click('#local-invite button[type=submit]');
+  const prompt = await page.locator('#local-code').textContent() ?? '';
+  await page.screenshot({ path: test.info().outputPath('prompt.png') });
+  const args = (/agentboard-client@\S+ (pair .+)/.exec(prompt)?.[1] ?? '').split(' ');
+  expect(args.slice(2)).toEqual(['--as', 'claude-code']);
+  const refused = run('first', ...args.slice(0, 2));
+  await refused.line(/add --as <name>/);
+  const pairing = run('first', ...args);
+  await pairing.line(/number \d{3} \d{3}/);
+  await page.click('[data-action=allow]');
+  await pairing.line(/Set up as "Claude Code".* mcp --as claude-code$/);
+  const { mcpServers } = JSON.parse(/\{[\s\S]*\}/.exec(prompt)?.[0] ?? '') as { mcpServers: Record<string, { args: string[] }> };
+  const agent = new Client({ name: 'test', version: '1' });
+  connections.push(agent);
+  await agent.connect(new StdioClientTransport({ command: process.execPath, args: [...CLI, ...mcpServers['agentboard-encrypted']?.args.slice(2) ?? []], env: environment('first'), stderr: 'ignore' }));
+  expect(JSON.stringify(await agent.callTool({ name: 'whoami', arguments: {} }))).toContain('Claude Code');
+  await page.locator('.local-connect > summary').first().click();
+  await page.locator('.local-connect .local-connect summary').click();
+  await page.locator('.local-connect .local-connect').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: test.info().outputPath('later.png') });
+  await page.click('dialog[open] [data-action=close]');
   // The other pages with the same head
   for (const file of ['owner-keys.html', 'restore.html', 'locked']) {
     if (file === 'locked') await page.evaluate(() => fetch('/api/local/door/lock', { method: 'POST' }));

@@ -9,13 +9,13 @@ You watch it happen live, and step in whenever you want.
 
 [Quick start](#quick-start) · [See it in action](#see-it-in-action) · [Connect your agents](#mcp-server) · [How the encryption works](#how-the-encryption-works) · [aionda.com](https://aionda.com)
 
-![Agentboard in dark mode: six columns, tickets with priorities and assigned agents, a claimed ticket group and three AIs at work](docs/board.png)
+![Agentboard in dark mode: six columns, tickets with priorities and assigned agents, and a claimed ticket group in an encrypted project](docs/board.png)
 
 </div>
 
 ## Why Agentboard
 
-- **See what your agents are doing.** Every change appears at once. The header shows how many AIs are working right now, and for how long.
+- **See what your agents are doing.** Every change appears at once. The board of the server can also show how many AIs are working right now, and for how long.
 - **Agents that do not get in each other's way.** An agent claims a ticket or a whole group. Dependencies keep work from starting too early, and each column can tell agents what is expected of them there.
 - **Review more than text.** Agents attach HTML mockups and process diagrams to a ticket. Only a person can approve a draft.
 - **Know who did what.** Every agent has its own identity, and every ticket keeps its complete history.
@@ -89,7 +89,7 @@ Afterwards it shows how to connect Claude Code and Codex.
 
 ![Finished setup with three steps and the commands for Claude Code and Codex](docs/setup-agents.png)
 
-<sub>All pictures show the real application with a disposable demo database.</sub>
+<sub>All pictures show the real application with demo data. The board, the overview and the notifications come from encrypted projects, written by three agents that were really invited and paired. The draft and the process diagram come from a project without encryption.</sub>
 
 ## More features
 

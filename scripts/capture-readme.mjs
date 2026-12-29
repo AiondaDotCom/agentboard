@@ -12,54 +12,26 @@ import { chromium } from 'playwright';
 import { AgentboardDB } from '../dist/db/database.js';
 import { BoardService } from '../dist/services/board.service.js';
 import { FALLBACK_COLUMNS } from '../dist/types.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { runKeysCommand } from '../dist/keys.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = await mkdtemp(path.join(tmpdir(), 'agentboard-readme-'));
 let child;
 let setupServer;
+const agents = [];
 let client;
 let browser;
 try {
   const dbPath = path.join(temp, 'demo.db');
   const db = new AgentboardDB(dbPath);
   const service = new BoardService(db);
-  let adminKey, project, detailTicket, lastRead;
+  let adminKey;
   try {
     adminKey = service.resetKey('admin');
-    const planner = service.createAgent('architecture-agent');
-    const builder = service.createAgent('implementation-agent');
-    const reviewer = service.createAgent('review-agent');
-    project = service.createProject('Agentboard · Release 1.0', 'A shared workspace for AI agents and human reviewers.', null, FALLBACK_COLUMNS);
-    const platform = service.createProject('Platform Reliability', 'Resilient services, observability and performance.');
-    const docs = service.createProject('Developer Experience', 'Make the first integration straightforward.');
-    function ticket(title, column, description, agent = builder, priority = 'medium', group) {
-      return service.createTicket(project.id, title, description, column, agent.id, group, undefined, undefined, priority, 'mechanical');
-    }
-    ticket('Keyboard navigation for the board', 'backlog', 'Reach columns, cards and ticket details without a mouse.', planner);
-    ticket('Export project activity', 'backlog', 'Download recent activity for a project review.', planner, 'low');
-    const blocked = ticket('Validate webhook delivery', 'blocked', 'Check retries and delivery status against the staging endpoint.', builder, 'high');
-    service.updateTicket(project.id, blocked.id, { blockedReason: 'Waiting for the staging endpoint' }, builder.id);
-    detailTicket = ticket('Keep every project in view', 'in_progress', '## A live inbox for the whole board\n\nAgents work across several projects at once. The notification bell brings their updates into one place.\n\n- Stream ticket changes and comments immediately\n- Show unread events directly on the bell\n- Keep the board accessible beside ticket details\n- Restore missed events after reconnecting', builder, 'high', 'Realtime');
-    service.assignTicket(project.id, detailTicket.id, builder.id, planner.id);
-    const reconnect = ticket('Recover events after reconnecting', 'in_progress', 'Reload durable event history and avoid duplicate entries.', builder, 'high', 'Realtime');
-    service.assignTicket(project.id, reconnect.id, builder.id, planner.id);
-    ticket('Polish mobile ticket details', 'rework', 'Keep long descriptions readable at narrow viewport widths.', builder);
-    const review = ticket('Follow the system color scheme', 'in_review', 'Check light and dark surfaces, status colors and form controls.', reviewer);
-    service.assignTicket(project.id, review.id, reviewer.id, planner.id);
-    ticket('Choose English or German', 'done', 'Save the preferred UI language in local storage.', builder);
-    ticket('Make ticket changes visible', 'done', 'Animate updates without requiring a browser refresh.', builder);
-    const perf = service.createTicket(platform.id, 'Trace slow API requests', 'Connect request timings to database queries.', 'in_progress', builder.id);
-    service.createTicket(platform.id, 'Review connection limits', 'Verify behavior under concurrent agent sessions.', 'backlog', reviewer.id);
-    service.createTicket(docs.id, 'Document the MCP connection', 'Explain agent keys and the first tool call.', 'in_review', planner.id);
-    service.createComment(project.id, detailTicket.id, planner.id, 'The bell should cover **all projects**, even while someone is watching a different board.');
-    service.createComment(project.id, detailTicket.id, builder.id, 'The live stream and unread counter are connected. Read state survives a reload.');
-    service.createComment(project.id, detailTicket.id, reviewer.id, 'Verified comments, status changes and reconnects. The board remains usable beside the ticket.');
-    service.moveTicket(platform.id, perf.id, 'done', reviewer.id);
-    service.createComment(project.id, review.id, reviewer.id, 'Both color schemes follow the system setting without reloading the page.');
     service.reportRuntime({ host: 'demo-workstation', workingCodex: 2, workingClaude: 1, workingOpenCode: 0, workingCursor: 0, idleCodex: 0, idleClaude: 0, idleOpenCode: 0, idleCursor: 0 });
     db.setSetting('runtime_work_started_at', new Date(Date.now() - (3 * 60 + 12) * 60_000).toISOString());
-    lastRead = db.getBoardEvents()[0].id - 3;
   } finally { db.close(); }
 
   const reservation = createServer();
@@ -80,61 +52,16 @@ try {
   if (!ready) throw new Error('Screenshot server did not start');
   browser = await chromium.launch({ channel: 'chrome', headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1, colorScheme: 'dark' });
-  await page.addInitScript(({ read }) => {
-    localStorage.setItem('agentboard.language', 'en');
-    localStorage.setItem('agentboard.notifications.read', String(read));
-  }, { read: lastRead });
+  await page.addInitScript(() => localStorage.setItem('agentboard.language', 'en'));
   const login = await page.request.post(`${baseURL}/api/auth/login`, { data: { key: adminKey } });
   if (!login.ok()) throw new Error('Screenshot login failed');
   await mkdir(path.join(root, 'docs'), { recursive: true });
-  async function capture(name, options = {}) {
-    await page.evaluate(() => document.fonts.ready);
-    await page.screenshot({ path: path.join(root, 'docs', name), animations: 'disabled', ...options });
+  async function capture(name, options = {}, from = page) {
+    await from.evaluate(() => document.fonts.ready);
+    await from.screenshot({ path: path.join(root, 'docs', name), animations: 'disabled', ...options });
     console.log(`docs/${name}`);
   }
-  await page.goto(`${baseURL}/projects/${project.id}`);
-  await page.locator('.ticket-card').first().waitFor();
-  await page.waitForFunction(() => document.getElementById('notification-count').textContent === '3');
-  await capture('board.png');
-
-  await page.emulateMedia({ colorScheme: 'light' });
-  // Show all six columns beside the panel so clipping cannot look like an overlay.
-  await page.setViewportSize({ width: 2560, height: 1200 });
-  await page.locator(`[data-ticket-id="${detailTicket.id}"] .ticket-title`).click();
-  await page.locator('#modal-comments .modal-comment').first().waitFor();
-  await page.waitForFunction(() => getComputedStyle(document.querySelector('.modal-ticket')).backgroundColor === 'rgb(255, 255, 255)');
-  const boardBounds = await page.locator('#board').boundingBox();
-  const panelBounds = await page.locator('#ticket-modal').boundingBox();
-  assert.ok(boardBounds.x + boardBounds.width <= panelBounds.x, 'Ticket panel must sit beside the board');
-  for (const column of await page.locator('#board .column').all()) {
-    const bounds = await column.boundingBox();
-    assert.ok(bounds.x >= boardBounds.x && bounds.x + bounds.width <= panelBounds.x,
-      'Every column must be fully visible in the split-view screenshot');
-  }
-  await capture('ticket-split-view.png');
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await page.waitForFunction(() => getComputedStyle(document.querySelector('.modal-ticket')).backgroundColor !== 'rgb(255, 255, 255)');
-  await capture('ticket-split-view-dark.png');
-  await page.emulateMedia({ colorScheme: 'light' });
-  await page.locator('#ticket-modal .modal-close').click();
-  await page.locator('#ticket-modal').waitFor({ state: 'hidden' });
-  await page.setViewportSize({ width: 1600, height: 680 });
-  // Loaded again: after a change of the size, Chrome draws the fixed header twice
-  await page.goto(baseURL);
-  await page.locator('.overview-table tbody tr').first().waitFor();
-  await capture('overview.png');
-
-  await page.locator('.overview-project-name', { hasText: project.name }).click();
-  await page.locator('.ticket-card').first().waitFor();
-  await page.setViewportSize({ width: 1600, height: 1000 });
-  await page.emulateMedia({ colorScheme: 'dark' });
-  await page.locator('#notifications-toggle').click();
-  await page.locator('.notification-item').first().waitFor();
-  await page.waitForFunction(() => document.getElementById('notifications-title').textContent === 'Notifications');
-  await capture('notifications.png');
-
-  // HTML draft and process diagram: created through the REST API after the captures
-  // above, so the overview and the unread count of the earlier images stay unchanged.
+  // HTML draft and process diagram, created through the REST API.
   async function api(method, url, data, headers) {
     const response = await fetch(`${baseURL}${url}`, {
       method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data),
@@ -220,7 +147,7 @@ try {
     'Sub-IDs must stay stable across diagram versions');
 
   // Ticket as full page, light: the mobile draft preview with its draft ID; process folded away.
-  await page.evaluate(() => localStorage.setItem('agentboard.ticketFull', '1'));
+  await page.addInitScript(() => localStorage.setItem('agentboard.ticketFull', '1'));
   await page.emulateMedia({ colorScheme: 'light' });
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.goto(`${baseURL}/projects/${mailApp.id}/tickets/${folderTicket.id}`);
@@ -300,8 +227,128 @@ try {
   await setup.locator('#connect').waitFor();
   await setup.screenshot({ path: path.join(root, 'docs', 'setup-agents.png'), fullPage: true });
   console.log('docs/setup-agents.png');
+
+  // The board itself: real encrypted projects, written by three agents that were
+  // invited, compared and allowed like any other. Nothing in the pictures is staged.
+  const { origin } = new URL(setup.url());
+  const local = (method, route, body) => setup.evaluate(async ([verb, url, data]) => {
+    const response = await fetch(url, { method: verb, headers: { 'Content-Type': 'application/json' }, ...(data ? { body: JSON.stringify(data) } : {}) });
+    if (!response.ok) throw new Error(`${verb} ${url} failed: ${response.status} ${await response.text()}`);
+    return response.status === 204 ? null : response.json();
+  }, [method, route, body]);
+  const RELEASE = 'Agentboard · Release 1.0';
+  const made = await local('POST', '/api/projects', { name: RELEASE, description: 'A shared workspace for AI agents and human reviewers.' });
+  const release = made.id;
+  await local('PUT', `/api/projects/${release}/columns`, { shown: made.columns, columns: FALLBACK_COLUMNS });
+  const { id: platform } = await local('POST', '/api/projects', { name: 'Platform Reliability', description: 'Resilient services, observability and performance.' });
+  const { id: guides } = await local('POST', '/api/projects', { name: 'Developer Experience', description: 'Make the first integration straightforward.' });
+
+  async function join(name) {
+    const home = { ...env, AGENTBOARD_CLIENT_HOME: path.join(temp, name) };
+    const invitation = await local('POST', '/api/local/invitations', { name, project_ids: [release, platform, guides] });
+    const pairing = spawn(process.execPath, ['client/dist/cli.js', 'pair', invitation.command.split(' ').at(-1)], { cwd: root, env: home, stdio: ['ignore', 'pipe', 'pipe'] });
+    let said = '';
+    for (const stream of [pairing.stdout, pairing.stderr]) stream.on('data', data => { said += data; });
+    const finished = once(pairing, 'exit');
+    const { number } = await until(() => local('GET', `/api/local/invitations/${invitation.id}`), `${name} did not answer`);
+    await until(async () => said.includes(`${number.slice(0, 3)} ${number.slice(3)}`), `${name} shows another number`);
+    await local('POST', `/api/local/invitations/${invitation.id}/approve`);
+    const [code] = await finished;
+    assert.equal(code, 0, said);
+    const mcp = new Client({ name: 'screenshots', version: '1' });
+    await mcp.connect(new StdioClientTransport({ command: process.execPath, args: ['client/dist/cli.js', 'mcp'], cwd: root, env: home, stderr: 'ignore' }));
+    agents.push(mcp);
+    return async (tool, args = {}) => {
+      const { content, isError } = await mcp.callTool({ name: tool, arguments: args });
+      if (isError) throw new Error(`${tool}: ${content[0].text}`);
+      return JSON.parse(content[0].text);
+    };
+  }
+  const planner = await join('architecture-agent');
+  const builder = await join('implementation-agent');
+  const reviewer = await join('review-agent');
+  const ids = Object.fromEntries((await local('GET', '/api/agents')).map(agent => [agent.name, agent.id]));
+  const ticket = async (title, column, description, agent = builder, priority = 'medium', more = {}) =>
+    (await agent('create_ticket', { project_id: release, title, description, column, priority, work_type: 'mechanical', ...more })).id;
+  const assign = (id, name) => planner('assign_ticket', { project_id: release, ticket_id: id, assignee_id: ids[name] });
+  const comment = (agent, id, body) => agent('add_comment', { project_id: release, ticket_id: id, body });
+  await ticket('Keyboard navigation for the board', 'backlog', 'Reach columns, cards and ticket details without a mouse.', planner);
+  await ticket('Export project activity', 'backlog', 'Download recent activity for a project review.', planner, 'low');
+  await ticket('Validate webhook delivery', 'blocked', 'Check retries and delivery status against the staging endpoint.', builder, 'high', { blocked_reason: 'Waiting for the staging endpoint' });
+  const detail = await ticket('Keep every project in view', 'in_progress', '## A live inbox for the whole board\n\nAgents work across several projects at once. The notification bell brings their updates into one place.\n\n- Stream ticket changes and comments immediately\n- Show unread events directly on the bell\n- Keep the board accessible beside ticket details\n- Restore missed events after reconnecting', builder, 'high', { group: 'Realtime' });
+  await assign(detail, 'implementation-agent');
+  await assign(await ticket('Recover events after reconnecting', 'in_progress', 'Reload durable event history and avoid duplicate entries.', builder, 'high', { group: 'Realtime' }), 'implementation-agent');
+  await ticket('Polish mobile ticket details', 'rework', 'Keep long descriptions readable at narrow viewport widths.');
+  const review = await ticket('Follow the system color scheme', 'in_review', 'Check light and dark surfaces, status colors and form controls.', reviewer);
+  await assign(review, 'review-agent');
+  await ticket('Choose English or German', 'done', 'Save the preferred UI language in local storage.');
+  await ticket('Make ticket changes visible', 'done', 'Animate updates without requiring a browser refresh.');
+  const { id: traces } = await builder('create_ticket', { project_id: platform, title: 'Trace slow API requests', description: 'Connect request timings to database queries.', column: 'in_progress' });
+  await reviewer('create_ticket', { project_id: platform, title: 'Review connection limits', description: 'Verify behavior under concurrent agent sessions.', column: 'backlog' });
+  await planner('create_ticket', { project_id: guides, title: 'Document the MCP connection', description: 'Explain the invitation and the first tool call.', column: 'in_review' });
+  await comment(planner, detail, 'The bell should cover **all projects**, even while someone is watching a different board.');
+  await comment(builder, detail, 'The live stream and unread counter are connected. Read state survives a reload.');
+  await comment(reviewer, detail, 'Verified comments, status changes and reconnects. The board remains usable beside the ticket.');
+  await reviewer('move_ticket', { project_id: platform, ticket_id: traces, column: 'done' });
+  await comment(reviewer, review, 'Both color schemes follow the system setting without reloading the page.');
+  // The last event has reached the board of the owner
+  const read = await until(async () => {
+    const [latest] = await local('GET', '/api/notifications');
+    return latest.kind === 'comment_added' && latest.ticketTitle === 'Follow the system color scheme' && latest.id - 3;
+  }, 'The changes of the agents did not arrive');
+
+  const board = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1, colorScheme: 'dark', locale: 'en-US' });
+  await board.addInitScript(last => {
+    localStorage.setItem('agentboard.language', 'en');
+    localStorage.setItem('agentboard.notifications.read', String(last));
+  }, read);
+  await board.goto(address);
+  await board.locator('.overview-table tbody tr').first().waitFor();
+  assert.equal(await board.locator('#local-create').textContent(), 'New project');
+  assert.equal(await board.locator('.encryption-tag').count(), 0, 'Encrypted projects have no tag');
+  await board.goto(`${origin}/projects/${release}`);
+  await board.locator('.ticket-card').first().waitFor();
+  await board.waitForFunction(() => document.getElementById('notification-count').textContent === '3');
+  await capture('board.png', {}, board);
+
+  await board.emulateMedia({ colorScheme: 'light' });
+  // Show all six columns beside the panel so clipping cannot look like an overlay.
+  await board.setViewportSize({ width: 2560, height: 1200 });
+  await board.locator(`[data-ticket-id="${detail}"] .ticket-title`).click();
+  await board.locator('#modal-comments .modal-comment').first().waitFor();
+  await board.waitForFunction(() => getComputedStyle(document.querySelector('.modal-ticket')).backgroundColor === 'rgb(255, 255, 255)');
+  const boardBounds = await board.locator('#board').boundingBox();
+  const panelBounds = await board.locator('#ticket-modal').boundingBox();
+  assert.ok(boardBounds.x + boardBounds.width <= panelBounds.x, 'Ticket panel must sit beside the board');
+  for (const column of await board.locator('#board .column').all()) {
+    const bounds = await column.boundingBox();
+    assert.ok(bounds.x >= boardBounds.x && bounds.x + bounds.width <= panelBounds.x,
+      'Every column must be fully visible in the split-view screenshot');
+  }
+  await capture('ticket-split-view.png', {}, board);
+  await board.emulateMedia({ colorScheme: 'dark' });
+  await board.waitForFunction(() => getComputedStyle(document.querySelector('.modal-ticket')).backgroundColor !== 'rgb(255, 255, 255)');
+  await capture('ticket-split-view-dark.png', {}, board);
+  await board.emulateMedia({ colorScheme: 'light' });
+  await board.locator('#ticket-modal .modal-close').click();
+  await board.locator('#ticket-modal').waitFor({ state: 'hidden' });
+  await board.setViewportSize({ width: 1600, height: 680 });
+  // Loaded again: after a change of the size, Chrome draws the fixed header twice
+  await board.goto(origin);
+  await board.locator('.overview-table tbody tr').first().waitFor();
+  await capture('overview.png', {}, board);
+
+  await board.locator('.overview-project-name', { hasText: RELEASE }).click();
+  await board.locator('.ticket-card').first().waitFor();
+  await board.setViewportSize({ width: 1600, height: 1000 });
+  await board.emulateMedia({ colorScheme: 'dark' });
+  await board.locator('#notifications-toggle').click();
+  await board.locator('.notification-item').first().waitFor();
+  await board.waitForFunction(() => document.getElementById('notifications-title').textContent === 'Notifications');
+  await capture('notifications.png', {}, board);
 } finally {
   if (browser) await browser.close();
+  await Promise.allSettled(agents.map(agent => agent.close()));
   for (const started of [client, setupServer, child]) {
     if (!started || started.exitCode !== null) continue;
     started.kill('SIGTERM');
