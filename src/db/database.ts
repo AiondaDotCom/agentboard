@@ -36,7 +36,7 @@ import type {
   WorkType,
   RuntimeReport,
 } from '../types.js';
-import { DEFAULT_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
+import { DEFAULT_COLUMNS, FALLBACK_COLUMNS, LEGACY_COLUMNS, DEFAULT_PRIORITY } from '../types.js';
 import { KEY_VARIABLES, MIN_KEY_LENGTH, generateKey, hashSecret, type ManagedKey } from '../credentials.js';
 
 // ---------------------------------------------------------------------------
@@ -470,13 +470,13 @@ export class AgentboardDB {
   }
 
   private mapProjectRow(row: ProjectRow): Project {
-    let columns: ColumnDef[] = DEFAULT_COLUMNS;
+    let columns: ColumnDef[] = FALLBACK_COLUMNS;
     if (row.columns !== null && row.columns !== '') {
       try {
         const parsed = JSON.parse(row.columns) as ColumnDef[];
         if (Array.isArray(parsed) && parsed.length > 0) columns = parsed;
       } catch {
-        // fall through to default
+        // keep the fallback
       }
     }
     return {
@@ -1363,7 +1363,7 @@ export class AgentboardDB {
   getRevisionsByTicket(ticketId: string): TicketRevision[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM ticket_revisions WHERE ticket_id = ? ORDER BY timestamp ASC',
+        'SELECT * FROM ticket_revisions WHERE ticket_id = ? ORDER BY timestamp ASC, rowid ASC',
       )
       .all(ticketId) as RevisionRow[];
 

@@ -3,8 +3,9 @@ import { DEFAULT_COLUMNS, LEGACY_COLUMNS, COLUMN_ID_RE } from '../../src/types.j
 
 describe('types', () => {
   describe('DEFAULT_COLUMNS', () => {
-    it('should contain the 6-column default set in order', () => {
+    it('should contain the 9-column default set with the concept phase first in order', () => {
       expect(DEFAULT_COLUMNS.map((c) => c.id)).toEqual([
+        'concept_backlog', 'concept_review', 'concept_rework',
         'backlog', 'blocked', 'in_progress', 'rework', 'in_review', 'done',
       ]);
     });

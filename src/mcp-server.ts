@@ -9,8 +9,8 @@ import { z } from 'zod';
 import { VISUAL_REVIEW_INSTRUCTIONS } from './services/html-drafts.js';
 import { PROCESS_DIAGRAM_INSTRUCTIONS, NODE_TYPES, LIMITS } from './services/process-diagrams.js';
 import type { BoardService } from './services/board.service.js';
-import { BATCH_OPS, MAX_BATCH_OPS } from './types.js';
-import type { Ticket } from './types.js';
+import { BATCH_OPS, DEFAULT_COLUMNS, MAX_BATCH_OPS, MAX_COLUMN_INSTRUCTION } from './types.js';
+import type { Project, Ticket } from './types.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 // ---------------------------------------------------------------------------
@@ -25,11 +25,19 @@ export const MCP_INSTRUCTIONS =
   '(e.g. creating several tickets, updating/moving multiple tickets, or any mix of operations), ' +
   'ALWAYS use the `batch` tool instead of individual calls. One batch call executes many ' +
   'operations in a single round-trip – dramatically faster and cheaper than sequential tool calls. ' +
-  'Use individual tools only for single, stand-alone operations. ' + VISUAL_REVIEW_INSTRUCTIONS + ' ' + PROCESS_DIAGRAM_INSTRUCTIONS;
+  'Use individual tools only for single, stand-alone operations. ' +
+  'COLUMN INSTRUCTIONS: every board column can carry an instruction for agents. Read it (`columnInstruction` when you read or move a ticket, ' +
+  '`columns[].instruction` in get_project) and follow it before you work on a ticket or move it on. ' +
+  'Create new tickets that need a process in the first column. ' + VISUAL_REVIEW_INSTRUCTIONS + ' ' + PROCESS_DIAGRAM_INSTRUCTIONS;
 
 // ---------------------------------------------------------------------------
 // Tool registration (shared between embedded + standalone)
 // ---------------------------------------------------------------------------
+
+/** Projects as listed: instructions of every column of every project would only cost tokens. */
+function withoutInstructions(projects: Project[]): Project[] {
+  return projects.map((p) => ({ ...p, columns: p.columns.map(({ id, title }) => ({ id, title })) }));
+}
 
 export function registerMcpTools(
   mcp: McpServer,
@@ -50,15 +58,16 @@ export function registerMcpTools(
   }
 
   // --- Batch (registered first so clients see it prominently) ---
-  mcp.registerTool('batch', { description: `PREFERRED whenever you have more than one operation to perform: executes up to ${MAX_BATCH_OPS} board operations in ONE call (one round-trip instead of N – much faster and saves tokens). Each entry is {"op": <tool name>, "args": {...}} with exactly the same semantics and argument names as the tool of the same name (supported: ${BATCH_OPS.join(', ')}). Operations run sequentially in array order and are reported individually as {op, ok, result|error} – a failed operation does NOT stop or roll back the others, so always check each result. Note: ids of tickets created earlier in the same batch are not referenceable by later operations.`, inputSchema: {
+  mcp.registerTool('batch', { description: `PREFERRED whenever you have more than one operation to perform: executes up to ${MAX_BATCH_OPS} board operations in ONE call (one round-trip instead of N – much faster and saves tokens). Each entry is {"op": <tool name>, "args": {...}} with exactly the same semantics and argument names as the tool of the same name (supported: ${BATCH_OPS.join(', ')}). Operations run sequentially in array order and are reported individually as {op, ok, result|error} – a failed operation does NOT stop or roll back the others, so always check each result. The same columnInstruction is returned only once per batch, at the first ticket of that project and column. Note: ids of tickets created earlier in the same batch are not referenceable by later operations.`, inputSchema: {
     operations: z.array(z.object({
       op: z.enum(BATCH_OPS).describe('Operation to execute – same name, semantics and args as the corresponding individual tool'),
       args: z.record(z.string(), z.unknown()).optional().describe('Arguments for the operation, exactly as for the tool of the same name (e.g. project_id, ticket_id, title, column, ...)'),
     })).min(1).max(MAX_BATCH_OPS).describe('Operations to execute sequentially in array order'),
   } }, ({ operations }) => wrap(() => {
     const results = service.executeBatch(operations, agentId);
-    // Same token-saving trim as the standalone list_tickets tool
+    // Same token-saving trims as the standalone list tools
     return results.map((r) => {
+      if (r.op === 'list_projects' && r.ok) return { ...r, result: withoutInstructions(r.result as Project[]) };
       if (r.op !== 'list_tickets' || !r.ok) return r;
       const page = r.result as { data: Ticket[] };
       return { ...r, result: { ...page, data: page.data.map(({ description, ...rest }) => rest) } };
@@ -99,17 +108,19 @@ export function registerMcpTools(
     a => wrap(() => service.processDiagrams.get(a.project_id, a.ticket_id, a.diagram_id, a.version)));
 
   // --- Projects ---
-  mcp.registerTool('list_projects', { description: 'List all projects on the board', inputSchema: {} },
-    () => ok(service.getAllProjects(agentId)));
+  mcp.registerTool('list_projects', { description: 'List all projects on the board with their columns (without the column instructions – use get_project for those)', inputSchema: {} },
+    () => ok(withoutInstructions(service.getAllProjects(agentId))));
 
-  mcp.registerTool('get_project', { description: 'Get details of a specific project, including its board column configuration (columns array; first column = where new tickets land, last column = finished/done)', inputSchema:
+  mcp.registerTool('get_project', { description: 'Get details of a specific project, including its board column configuration (columns array with the instruction for agents per column; first column = where new tickets land, last column = finished/done)', inputSchema:
     { project_id: z.string().describe('Project ID') } },
     ({ project_id }) => wrap(() => service.getProject(project_id, agentId)));
 
   const columnsParam = z.array(z.object({
     id: z.string().describe('Column id slug (lowercase, e.g. "in_progress")'),
     title: z.string().describe('Display name (e.g. "In Progress")'),
-  })).min(2).max(20).optional().describe('Board columns in order. Convention: FIRST column is where new tickets land, LAST column counts as finished (releases group claims, satisfies dependencies). Default: backlog, blocked, in_progress, rework, in_review, done.');
+    instruction: z.string().optional().describe(`What agents should do with tickets in this column (plain text, max ${MAX_COLUMN_INSTRUCTION} characters). Omit it to keep the stored instruction, pass an empty string to delete it.`),
+  })).min(2).max(20).optional().describe('Board columns in order. Convention: FIRST column is where new tickets land, LAST column counts as finished (releases group claims, satisfies dependencies). Default: '
+    + DEFAULT_COLUMNS.map((c) => c.id).join(', ') + '.');
 
   mcp.registerTool('create_project', { description: 'Create a new project (admin). Board columns are configurable per project via "columns".', inputSchema:
     {
@@ -119,7 +130,7 @@ export function registerMcpTools(
     } },
     ({ name, description, columns }) => wrap(() => service.createProject(name, description, agentId, columns)));
 
-  mcp.registerTool('update_project', { description: 'Update a project: rename, change description, or reconfigure the board columns. Columns that still contain tickets cannot be removed (move the tickets first).', inputSchema:
+  mcp.registerTool('update_project', { description: 'Update a project: rename, change description, or reconfigure the board columns and their instructions for agents. Columns that still contain tickets cannot be removed (move the tickets first).', inputSchema:
     {
       project_id: z.string().describe('Project ID'),
       name: z.string().optional().describe('New project name'),
@@ -139,7 +150,7 @@ export function registerMcpTools(
     ({ project_id }) => wrap(() => { service.deleteProject(project_id, agentId); return { deleted: true }; }));
 
   // --- Tickets ---
-  mcp.registerTool('list_tickets', { description: 'List all tickets in a project (returns summary without description – use get_ticket for full details). Use "work_type" to pull only the tickets that match a worker: mechanical work for a cheap deterministic model, judgment work for a reasoning model.', inputSchema:
+  mcp.registerTool('list_tickets', { description: 'List all tickets in a project (returns summary without description – use get_ticket for full details). Filtered by column, the response also carries that column\'s instruction once as "columnInstruction". Use "work_type" to pull only the tickets that match a worker: mechanical work for a cheap deterministic model, judgment work for a reasoning model.', inputSchema:
     {
       project_id: z.string().describe('Project ID'),
       column: z.string().optional().describe('Filter by column id – must be one of the project\'s configured columns (see get_project)'),
@@ -155,25 +166,25 @@ export function registerMcpTools(
       };
     }));
 
-  mcp.registerTool('get_ticket', { description: 'Get details of a specific ticket including description', inputSchema:
+  mcp.registerTool('get_ticket', { description: 'Get details of a specific ticket including description. "columnInstruction" says what to do with a ticket in its current column – follow it.', inputSchema:
     { project_id: z.string().describe('Project ID'), ticket_id: z.string().describe('Ticket ID') } },
     ({ project_id, ticket_id }) =>
       wrap(() => service.getTicket(project_id, ticket_id, agentId)));
 
-  mcp.registerTool('create_ticket', { description: 'Create a new ticket in a project. To create SEVERAL tickets, use the `batch` tool instead (much faster). Descriptions support Markdown formatting (bold, lists, headings, code blocks, etc.) – please use Markdown for better readability. Use "group" to bundle related tickets that must be handled by a single agent (assigning one ticket of a group claims the whole group). Use "depends_on" for tickets that must be finished first – a ticket with unfinished dependencies can only stay in the first column.', inputSchema: {
+  mcp.registerTool('create_ticket', { description: 'Create a new ticket in a project. To create SEVERAL tickets, use the `batch` tool instead (much faster). Descriptions support Markdown formatting (bold, lists, headings, code blocks, etc.) – please use Markdown for better readability. Use "group" to bundle related tickets that must be handled by a single agent (assigning one ticket of a group claims the whole group). Use "depends_on" for tickets that must be finished first – a ticket with unfinished dependencies can only be in the columns before "in_progress" (boards without it: the first column).', inputSchema: {
     project_id: z.string().describe('Project ID'),
     title: z.string().describe('Ticket title'),
     description: z.string().optional().describe('Ticket description (supports Markdown: **bold**, *italic*, - lists, ## headings, `code`, etc.)'),
     column: z.string().optional().describe('Initial column id – must be one of the project\'s configured columns, see get_project (default: the project\'s first column)'),
     group: z.string().optional().describe('Group name for related tickets that only one agent should work on (e.g. tickets touching the same files). Assigning any ticket of a group claims the whole group for that agent.'),
     blocked_reason: z.string().optional().describe('Why this ticket cannot proceed (external dependency, missing credentials, etc.). Shown prominently on the board.'),
-    depends_on: z.array(z.string()).optional().describe('Ticket ids this ticket depends on. While any of them is not in the last (done) column, this ticket cannot be moved out of the first column.'),
+    depends_on: z.array(z.string()).optional().describe('Ticket ids this ticket depends on. While any of them is not in the last (done) column, this ticket can only be in the columns before "in_progress" (boards without it: the first column).'),
     priority: z.enum(['low', 'medium', 'high', 'critical']).optional().describe('Ticket priority (default: medium). Shown as a colored badge on the board; tickets are ordered by priority within a column.'),
     work_type: z.enum(['mechanical', 'judgment']).optional().describe('What kind of work this is: "mechanical" = the shape of the solution is known and the diff is checkable against a hard done-criterion; "judgment" = design, root-cause analysis, weighing trade-offs. Decides which kind of worker can take the ticket – do NOT put model names here. Omit if you honestly cannot tell.'),
   } }, ({ project_id, title, description, column, group, blocked_reason, depends_on, priority, work_type }) =>
     wrap(() => service.createTicket(project_id, title, description, column, agentId, group, blocked_reason, depends_on, priority, work_type)));
 
-  mcp.registerTool('update_ticket', { description: 'Update a ticket (title, description, column, group, blocked_reason, depends_on, priority, or work_type). To update SEVERAL tickets, use the `batch` tool instead (much faster). Descriptions support Markdown formatting. Moving to a column other than the first is refused while the ticket has unfinished dependencies – the error explains which tickets must be finished first.', inputSchema: {
+  mcp.registerTool('update_ticket', { description: 'Update a ticket (title, description, column, group, blocked_reason, depends_on, priority, or work_type). To update SEVERAL tickets, use the `batch` tool instead (much faster). Descriptions support Markdown formatting. Moving to "in_progress" or any later column (boards without it: out of the first column) is refused while the ticket has unfinished dependencies – the error explains which tickets must be finished first. After a column change, "columnInstruction" says what to do in the new column.', inputSchema: {
     project_id: z.string().describe('Project ID'),
     ticket_id: z.string().describe('Ticket ID'),
     title: z.string().optional().describe('New title'),
@@ -200,14 +211,14 @@ export function registerMcpTools(
     return wrap(() => service.updateTicket(project_id, ticket_id, updates, agentId));
   });
 
-  mcp.registerTool('move_ticket', { description: 'Move a ticket to a different column. To move SEVERAL tickets, use the `batch` tool instead (much faster). Refused (with an explanation of which tickets must be finished first) while the ticket has unfinished dependencies and the target is not the first column.', inputSchema: {
+  mcp.registerTool('move_ticket', { description: 'Move a ticket to a different column. To move SEVERAL tickets, use the `batch` tool instead (much faster). Refused (with an explanation of which tickets must be finished first) while the ticket has unfinished dependencies and the target is "in_progress" or a later column (boards without it: any but the first). "columnInstruction" in the response says what to do in the new column – follow it.', inputSchema: {
     project_id: z.string().describe('Project ID'),
     ticket_id: z.string().describe('Ticket ID'),
     column: z.string().describe('Target column id – must be one of the project\'s configured columns (see get_project)'),
   } }, ({ project_id, ticket_id, column }) =>
     wrap(() => service.moveTicket(project_id, ticket_id, column, agentId)));
 
-  mcp.registerTool('move_ticket_to_project', { description: 'Move a ticket to a DIFFERENT project (it keeps its id, title, comments and history). Lands in the target project\'s first column unless "column" says otherwise. Dependencies never cross projects: the ticket\'s own dependencies are dropped, and the move is refused while other tickets still depend on it.', inputSchema: {
+  mcp.registerTool('move_ticket_to_project', { description: 'Move a ticket to a DIFFERENT project (it keeps its id, title, comments and history). Lands in the target project\'s first column unless "column" says otherwise. Dependencies never cross projects: the ticket\'s own dependencies are dropped, and the move is refused while other tickets still depend on it. "columnInstruction" in the response says what to do in the new column.', inputSchema: {
     project_id: z.string().describe('Current project ID of the ticket'),
     ticket_id: z.string().describe('Ticket ID'),
     target_project_id: z.string().describe('Project ID to move the ticket to'),

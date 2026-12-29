@@ -16,7 +16,7 @@ export function createProjectRoutes(service: BoardService): Router {
       const project = service.createProject(
         name as string,
         typeof description === 'string' ? description : undefined,
-        null,
+        agentIdOf(req as AuthenticatedRequest),
         columns,
       );
       res.status(201).json(project);
@@ -33,20 +33,30 @@ export function createProjectRoutes(service: BoardService): Router {
       if (name !== undefined) updates.name = name as string;
       if (description !== undefined) updates.description = description as string;
       if (columns !== undefined) updates.columns = columns;
-      const project = service.updateProject(routeParam(req, 'id'), updates);
+      const project = service.updateProject(routeParam(req, 'id'), updates, agentIdOf(req as AuthenticatedRequest));
       res.json(project);
     } catch (err) {
       handleServiceError(res, err);
     }
   });
 
-  // PUT /api/projects/:id/columns - Human action from the board UI (no auth,
-  // consistent with the other human routes like ticket open/close)
+  // PUT /api/projects/:id/columns - Used by the board UI, open to agents too
+  // (like the ticket open/close routes); an agent key is logged as that agent
   router.put('/:id/columns', (req: Request, res: Response): void => {
     try {
       const { columns } = req.body as { columns?: unknown };
-      const project = service.updateProject(routeParam(req, 'id'), { columns });
+      const project = service.updateProject(routeParam(req, 'id'), { columns }, agentIdOf(req as AuthenticatedRequest));
       res.json(project);
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  });
+
+  // PUT /api/projects/:id/name - Used by the board UI, open to agents too like the columns
+  router.put('/:id/name', (req: Request, res: Response): void => {
+    try {
+      const { name } = req.body as { name?: string };
+      res.json(service.updateProject(routeParam(req, 'id'), { name: name ?? '' }, agentIdOf(req as AuthenticatedRequest)));
     } catch (err) {
       handleServiceError(res, err);
     }

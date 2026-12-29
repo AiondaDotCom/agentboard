@@ -10,7 +10,8 @@ import { graphql } from 'graphql';
 import { useServer } from 'graphql-ws/lib/use/ws';
 import { WebSocketServer } from 'ws';
 import type { AgentboardDB } from '../../src/db/database.js';
-import { BoardRuleError, boundsOf } from '../../src/e2e/board.js';
+import { reopenColumn } from '../../src/columns.js';
+import { BoardRuleError, boundsOf, unfinishedDependencies, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
 import type { ChainEntry, ChainHead } from '../../src/e2e/chain.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { EVENTS, pubsub } from '../../src/graphql/pubsub.js';
@@ -19,6 +20,7 @@ import { typeDefs } from '../../src/graphql/schema.js';
 import { DEFAULT_COLUMNS, type AgentPublic, type BoardEvent } from '../../src/types.js';
 import { ValidationError } from '../../src/services/errors.js';
 import { ServerError } from './api.js';
+import { reasonOf } from './connection.js';
 import { attachmentRoutes } from './attachment-routes.js';
 import { attachmentTitles } from './attachment-view.js';
 import { OwnerChangedError } from '../../src/e2e/owner-change.js';
@@ -398,13 +400,14 @@ export class LocalUi {
     app.post(`${base}/tickets/:ticketId/comments`, this.answer((req) => { const [project, { id }] = ticket(req); return project.addComment(id, (req.body as { body?: string }).body ?? ''); }));
     app.get(`${base}/tickets/:ticketId/revisions`, this.answer((req) => revisionViews(...ticket(req))));
     attachmentRoutes(app, `${base}/tickets/:ticketId`, this.previews, (work) => this.answer(work), ticket);
-    const moveTo = (pick: 'first' | 'last'): express.RequestHandler => this.answer(async (req) => {
-      const [project, { id }] = ticket(req);
-      await project.updateTicket(id, { column: boundsOf(project.state)[pick] });
+    const moveTo = (pick: (state: BoardState, ticket: BoardTicket) => string): express.RequestHandler => this.answer(async (req) => {
+      const [project, found] = ticket(req);
+      const { id } = found;
+      await project.updateTicket(id, { column: pick(project.state, found) });
       return ticketView(project, project.requireTicket(id));
     });
-    app.post(`${base}/tickets/:ticketId/close`, moveTo('last'));
-    app.post(`${base}/tickets/:ticketId/open`, moveTo('first'));
+    app.post(`${base}/tickets/:ticketId/close`, moveTo((state) => boundsOf(state).last));
+    app.post(`${base}/tickets/:ticketId/open`, moveTo((state, found) => reopenColumn(state.columns, unfinishedDependencies(state, found).length > 0)));
 
     app.get(`${base}/trash`, this.answer((req) => deletedTicketViews(find(req))));
     app.get(`${base}/trash/:ticketId`, this.answer((req) => {
@@ -438,7 +441,7 @@ export class LocalUi {
   private doorRoutes(app: express.Express): void {
     const { door } = this;
     const enter = async (identity: Identity): Promise<{ open: true }> => { await this.open(identity); return { open: true }; };
-    app.get('/api/local/door', this.answer(() => door.state()));
+    app.get('/api/local/door', this.answer(async () => ({ ...await door.state(), start: START })));
     app.post('/api/local/door/protect', this.answer(async (req) => {
       const { password, phrase, passkeys } = req.body as Parameters<Door['protect']>[0];
       return enter(await door.protect({ password, phrase, passkeys }));
@@ -472,6 +475,8 @@ export class LocalUi {
       return [{ ...projectView(project), deletedAt: new Date(deletion.time).toISOString(), deletedBy, deletionId: `${String(deletion.seq)}:${deletion.hash}`, ticketCount: ticketViews(project).length }];
     })));
     app.post('/api/trash/:id/restore', this.answer((req) => deleted(req).restore()));
+    // Without the way that ends all sessions at once: it would end the one of this computer as well
+    app.post('/api/admin/key', this.answer((req) => this.workspace.api.request('POST', '/api/admin/key', { new_key: (req.body as { new_key?: unknown }).new_key }, { 'X-Admin-Key': String(req.headers['x-admin-key'] ?? '') })));
     app.delete('/api/trash/:id', this.answer((req) => purgeProject(this.workspace, deleted(req), deletionOf(req), (req.body as { accept_only_here?: string }).accept_only_here)));
 
     app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? null, outdated: this.workspace.outdated })));
@@ -511,10 +516,8 @@ export class LocalUi {
         if (error instanceof TamperError || error instanceof OwnerChangedError) this.report(error);
         const status = error instanceof BoardRuleError ? { not_found: 404, invalid: 400, forbidden: 403, group_claimed: 409, dependencies_open: 409, project_deleted: 409, changed: 409, takeover_running: 409, outdated: 409 }[error.code]
           : error instanceof ServerError ? error.status : error instanceof LockedError ? 423 : error instanceof MessageError ? 409 : error instanceof E2eError || error instanceof ValidationError ? 400 : 502;
-        // What `fetch` throws without any answer
-        const reason = error instanceof TypeError && error.message === 'fetch failed' ? 'The server cannot be reached. Check your connection and try again' : (error as Error).message;
         res.status(status).json({
-          error: error instanceof ConflictError ? error.summary : reason,
+          error: error instanceof ConflictError ? error.summary : reasonOf(error),
           ...(error instanceof ConflictError ? { present: error.present } : {}),
           ...(error instanceof BoardRuleError && error.code === 'outdated' ? { code: 'version_conflict' } : {}),
           ...(error instanceof MessageError ? { messages: error.messages } : {}),

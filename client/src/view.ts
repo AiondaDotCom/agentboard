@@ -1,12 +1,12 @@
 import { isAttachment } from '../../src/e2e/attachments.js';
-import { ticketIdOf, type BoardComment, type BoardTicket, type Revision } from '../../src/e2e/board.js';
+import { instructionField, ticketIdOf, titleField, type BoardComment, type BoardTicket, type Revision } from '../../src/e2e/board.js';
 import type { ChainEntry } from '../../src/e2e/chain.js';
 import type { Encodable } from '../../src/e2e/encoding.js';
 import type { Envelope } from '../../src/e2e/envelope.js';
-import type { Activity, ActivityAction, Comment, DeletedTicket, Priority, Project as ProjectView, Ticket, TicketRevision, WorkType } from '../../src/types.js';
+import type { Activity, ActivityAction, ColumnDef, Comment, DeletedTicket, Priority, Project as ProjectView, Ticket, TicketRevision, WithColumnInstruction, WorkType } from '../../src/types.js';
 import { attachmentDetail } from './attachment-view.js';
 import type { Project } from './project.js';
-import { describeOrigin, originOfComment, originOfTicket } from './take-over-plan.js';
+import { describeOrigin, historyOf, originOfComment, originOfTicket } from './take-over-plan.js';
 
 /** Turns the decrypted board into the same shapes as the REST API of plain projects. */
 
@@ -18,12 +18,24 @@ export function agentOf(project: Project, author: string): string | null {
   return found?.computer === true ? null : found?.agentId ?? null;
 }
 
+/** Without an instruction, the field is left out as on the server. */
+export function columnView(id: string, text: (field: string) => string): ColumnDef {
+  const instruction = text(instructionField(id));
+  return { id, title: text(titleField(id)), ...(instruction === '' ? {} : { instruction }) };
+}
+
+/** What an agent is told to do in this column, as a field of an answer. */
+export function instructionAt(project: Project, column: string): WithColumnInstruction {
+  const instruction = project.text(project.state.sealed[instructionField(column)], 'project', project.id, instructionField(column));
+  return instruction === '' ? {} : { columnInstruction: instruction };
+}
+
 /** `takenFrom`: the readable project this one was made from. */
 export function projectView(project: Project): ProjectView & { readonly takenFrom?: { readonly projectId: string; readonly status: string; readonly sourceDeleted: boolean } } {
   const { sealed, columns, createdAt, takeover } = project.state;
   const text = (field: string): string => project.text(sealed[field], 'project', project.id, field);
   return {
-    id: project.id, name: text('name'), description: text('description'), columns: columns.map((id) => ({ id, title: text(`column:${id}`) })), createdAt: iso(createdAt),
+    id: project.id, name: text('name'), description: text('description'), columns: columns.map((id) => columnView(id, text)), createdAt: iso(createdAt), encrypted: true,
     ...(takeover === null ? {} : { takenFrom: { projectId: takeover.source, status: takeover.status, sourceDeleted: takeover.sourceDeleted === true } }),
   };
 }
@@ -64,14 +76,21 @@ export function commentViews(project: Project, ticket: BoardTicket): CommentView
   }));
 }
 
-export function revisionViews(project: Project, ticket: BoardTicket): TicketRevision[] {
+/** `takenOver`: a change from before the takeover, as the owner stated it. */
+export type RevisionView = TicketRevision & { readonly takenOver?: { readonly author: string | null; readonly createdAt: string; readonly note: string } };
+
+export function revisionViews(project: Project, ticket: BoardTicket): RevisionView[] {
   const readable = (field: string, value: Revision['after']): string => {
     if (value === null) return '';
     if (typeof value === 'object' && 'ct' in value) return project.text(value as Envelope, 'ticket', ticket.id, field);
     return Array.isArray(value) ? value.join(', ') : String(value as Exclude<Encodable, object>);
   };
   const origin = originOfTicket(project, ticket);
-  const takenOver = origin === null ? [] : [{ id: 'origin', ticketId: ticket.id, agentId: null, field: 'origin', oldValue: '', newValue: describeOrigin(origin), timestamp: iso(ticket.createdAt) }];
+  const earlier = historyOf(project, ticket).map(({ author, time, field, before, after }, index): RevisionView => ({
+    id: `taken-${String(index)}`, ticketId: ticket.id, agentId: null, field, oldValue: before, newValue: after, timestamp: time,
+    takenOver: { author, createdAt: time, note: 'Taken over, not signed by the author' },
+  }));
+  const takenOver = origin === null ? [] : [...earlier, { id: 'origin', ticketId: ticket.id, agentId: null, field: 'origin', oldValue: '', newValue: describeOrigin(origin), timestamp: iso(ticket.createdAt) }];
   return [...takenOver, ...ticket.revisions.map(({ seq, time, author, field, before, after }) => ({
     id: `${String(seq)}-${field}`, ticketId: ticket.id, agentId: agentOf(project, author), field: field === 'assignee' ? 'assigneeId' : field,
     oldValue: readable(field, before), newValue: readable(field, after), timestamp: iso(time),

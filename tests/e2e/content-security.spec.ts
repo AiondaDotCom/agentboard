@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page } from './test.js';
 import { ADMIN_KEY } from './admin-key.js';
 
 const PAYLOADS = [
@@ -153,11 +153,11 @@ test('every button still works and nothing of the UI violates the policy', async
   await page.locator('[data-action="add-column"]').click();
   await titles.last().fill('Extra');
   await page.locator('.columns-editor-row').last().locator('[data-action="move-up"]').click();
-  await expect(titles.nth(5)).toHaveValue('Extra');
-  await page.locator('.columns-editor-row').nth(5).locator('[data-action="move-down"]').click();
+  await expect(titles.nth(8)).toHaveValue('Extra');
+  await page.locator('.columns-editor-row').nth(8).locator('[data-action="move-down"]').click();
   await expect(titles.last()).toHaveValue('Extra');
   await page.locator('.columns-editor-row').last().locator('[data-action="remove"]').click();
-  await expect(titles).toHaveCount(6);
+  await expect(titles).toHaveCount(9);
   await page.locator('[data-action="save-columns"]').click();
   await expect(page.locator('#columns-modal')).toBeHidden();
 

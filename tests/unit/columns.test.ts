@@ -32,7 +32,7 @@ describe('Project columns – DB layer', () => {
     db.close();
   });
 
-  it('new projects get the 6-column default set', () => {
+  it('new projects get the default set', () => {
     const p = db.createProject('p');
     expect(p.columns).toEqual(DEFAULT_COLUMNS);
   });
@@ -174,10 +174,11 @@ describe('Project columns – service layer', () => {
       const t = service.createTicket(p.id, 'in review', '', 'in_review');
       service.moveTicket(p.id, t.id, 'backlog');
       const cols = [
-        { id: 'backlog', title: 'Backlog' },
+        { id: 'todo', title: 'To do' },
         { id: 'done', title: 'Done' },
       ];
-      expect(service.updateProject(p.id, { columns: cols }).columns).toEqual(cols);
+      service.moveTicket(p.id, t.id, 'done');
+      expect(service.updateProject(p.id, { columns: cols }).columns.map((c) => c.id)).toEqual(['todo', 'done']);
     });
   });
 
@@ -207,6 +208,30 @@ describe('Project columns – service layer', () => {
       const t = service.createTicket(projectId, 'a');
       expect(service.closeTicket(projectId, t.id).column).toBe('finished');
       expect(service.openTicket(projectId, t.id).column).toBe('todo');
+    });
+
+    // Reopening resumes work, creating starts it: only the target differs.
+    it.each([
+      ['rework before backlog', ['concept_backlog', 'backlog', 'in_progress', 'rework', 'done'], 'rework'],
+      ['backlog without rework', ['concept_backlog', 'backlog', 'in_progress', 'done'], 'backlog'],
+      ['first column without both', ['idea', 'in_progress', 'done'], 'idea'],
+      ['never the finished column', ['idea', 'backlog', 'rework'], 'backlog'],
+    ])('reopen: %s', (_name, ids, target) => {
+      const board = service.createProject('b', '', null, ids.map((id) => ({ id, title: id }))).id;
+      const t = service.createTicket(board, 'a');
+      expect(t.column).toBe(ids[0]);
+      service.closeTicket(board, t.id);
+      expect(service.openTicket(board, t.id).column).toBe(target);
+    });
+
+    it('reopen: waits before in_progress while a dependency is unfinished', () => {
+      const board = service.createProject('b').id;
+      const dep = service.createTicket(board, 'dep', '', 'done');
+      const t = service.createTicket(board, 'a', '', 'done', null, null, null, [dep.id]);
+      expect(service.openTicket(board, t.id).column).toBe('rework');
+      service.closeTicket(board, t.id);
+      service.openTicket(board, dep.id);
+      expect(service.openTicket(board, t.id).column).toBe('backlog');
     });
 
     it('group claim is released when tickets reach the custom last column', () => {
@@ -329,6 +354,14 @@ describe('Project columns – REST', () => {
       .send({ columns: CUSTOM });
     expect(res.status).toBe(200);
     expect(res.body.columns).toEqual(CUSTOM);
+  });
+
+  it('PUT /api/projects/:id/name renames, and the answer says that the server can read the project', async () => {
+    const p = service.createProject('p');
+    expect((await request(app).put(`/api/projects/${p.id}/name`).send({ name: ' New ' })).body.name).toBe('New');
+    expect((await request(app).put(`/api/projects/${p.id}/name`).send({})).status).toBe(400);
+    expect((await request(app).get(`/api/projects/${p.id}`)).body).toMatchObject({ name: 'New', encrypted: false });
+    expect((await request(app).get('/api/projects')).body).toMatchObject([{ encrypted: false }]);
   });
 
   it('PUT /api/projects/:id/columns returns 400 when tickets would be stranded', async () => {

@@ -1,10 +1,10 @@
-import { applyEntry, emptyBoard, ORIGIN, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
+import { applyEntry, emptyBoard, HISTORY, ORIGIN, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
 import { message, MessageError, type Message } from './message.js';
 import type { Project, Workspace } from './project.js';
 import { begunCopy, seedOf } from './save-copy.js';
 import { isSameFile, originOfDiagram, originOfDraft, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
-import { blockers, describeOrigin, inParts, originOfProject, originOfTicket, TakeoverPlan, type TicketOrigin } from './take-over-plan.js';
+import { blockers, describeHistory, describeOrigin, historyOf, inParts, originOfProject, originOfTicket, isSameColumns, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
 
 /**
  * What the old project contains beyond the takeover. Its write protection can have been
@@ -58,11 +58,10 @@ function projectChanges(released: Project, plan: TakeoverPlan): Message[] {
   const { state } = released;
   const { name, description } = plan.source.project;
   const text = (field: string): string => released.text(state.sealed[field], 'project', released.id, field);
-  const columns = state.columns.map((id) => ({ id, title: text(`column:${id}`) }));
   return [
     ...(text('name') === name ? [] : [message('Changed: the name of the project, now "{name}"', { name })]),
     ...(text('description') === description ? [] : [message('Changed: the description of the project')]),
-    ...(JSON.stringify(columns) === JSON.stringify(plan.columns()) ? [] : [message('Changed: the columns, now {columns}', { columns: plan.source.project.columns.map(({ title }) => title).join(', ') })]),
+    ...(isSameColumns(state.columns, text, plan.columns()) ? [] : [message('Changed: the columns or their instructions, now {columns}', { columns: plan.source.project.columns.map(({ title }) => title).join(', ') })]),
   ];
 }
 
@@ -84,14 +83,20 @@ async function ticketChanges(released: Project, plan: TakeoverPlan, ticket: Sour
 
 function changedFields(released: Project, taken: BoardTicket, ticket: SourceTicket, { texts = {}, values = {} }: PlannedItem): string[] {
   const origin = originOfTicket(released, taken);
-  return [
+  const fields = [
     ...['title', 'description', 'blockedReason'].filter((field) => released.text(taken.sealed[field], 'ticket', taken.id, field) !== (texts[field] ?? '')),
     ...Object.entries(values).filter(([field, value]) => field !== 'assignee' && sorted(taken[field as keyof BoardTicket]) !== sorted(value)).map(([field]) => field),
     // The new project may have released it. What counts is who it was in the old one
     ...((origin?.assignee?.id ?? null) === ticket.assigneeId ? [] : ['assignee']),
     ...((taken.deleted !== null) === (ticket.deletion !== null) ? [] : ['deletion']),
   ];
+  // Every other change is in the history as well
+  return fields.length > 0 || withoutHistoryNames(historyOf(released, taken)) === withoutHistoryNames((parse(texts[HISTORY] ?? 'null') as EarlierChange[] | null) ?? []) ? fields : ['history'];
 }
+
+/** Agents and columns can have other names by now. */
+const withoutHistoryNames = (changes: readonly EarlierChange[]): string =>
+  JSON.stringify(changes.map(({ time, field, before, after }) => [time, field, ...(['column', 'assigneeId', 'agentId'].includes(field) ? [] : [before, after])]));
 
 /** What is new about a comment, draft, screenshot or process diagram. */
 async function itemChange(released: Project, taken: BoardTicket, { drafts }: SourceTicket, item: PlannedItem, files: Files): Promise<Message | null> {
@@ -137,7 +142,8 @@ export async function saveRest(workspace: Workspace, source: TakeoverSource, fil
   const plan = planOf(workspace, source);
   const problems = blockers(plan.source);
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
-  const target = await begunCopy(workspace, plan) ?? await workspace.create(source.project.name, source.project.description, plan.columns());
+  // Next to the project that was taken over, so not with the same name
+  const target = await begunCopy(workspace, plan) ?? await workspace.create(`${source.project.name} (2)`, source.project.description, plan.columns());
   const items = itemsOf(plan);
   const parts = inParts(items.filter(({ kind, objectId }) => kind === 'ticket.delete' || !target.state.usedIds.has(objectId)));
   for (const [index, part] of parts.entries()) {
@@ -180,12 +186,12 @@ function verdictsOn({ review, approvedAt }: DraftOrigin): string[] {
 /** Only a takeover can state an origin. Here the owner writes it down in comments. */
 function itemsOf(plan: TakeoverPlan): PlannedItem[] {
   return plan.items().flatMap((item): PlannedItem[] => {
-    const { [ORIGIN]: json, ...texts } = item.texts ?? {};
+    const { [ORIGIN]: json, [HISTORY]: history, ...texts } = item.texts ?? {};
     if (json === undefined) return [item];
     const origin = parse(json) as TicketOrigin;
     const about = (body: string): PlannedItem => ({ kind: 'comment.create', objectId: plan.newId('about', item.objectId), parentId: item.parentId ?? item.objectId, texts: { body } });
     const by = `${String(origin.author)}, ${origin.createdAt} UTC`;
-    if (item.kind === 'ticket.create') return [{ ...item, texts }, about(describeOrigin(origin))];
+    if (item.kind === 'ticket.create') return [{ ...item, texts }, about(describeOrigin(origin)), ...(history === undefined ? [] : [{ ...about(describeHistory(parse(history) as EarlierChange[])), objectId: plan.newId('history', item.objectId) }])];
     if (item.kind === 'comment.create') return [{ ...item, texts: { body: `${by}:\n\n${texts['body'] ?? ''}` } }];
     if (item.kind === 'draft.screenshot') return [{ ...item, texts }];
     return [{ ...item, texts }, about([`"${texts['title'] ?? ''}": ${by}`, ...(item.kind === 'draft.save' ? verdictsOn(parse(json) as DraftOrigin) : [])].join('\n\n'))];

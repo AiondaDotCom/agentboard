@@ -25,7 +25,8 @@
     create.textContent = t(parseRoute().projectId ? 'New ticket' : 'New project');
   }
   // The board changes its address without reloading the page
-  let address = '';
+  let address = location.pathname;
+  showCreateLabel();
   setInterval(() => { if (address !== location.pathname) { address = location.pathname; showCreateLabel(); } }, 200);
   window.addEventListener('app-languagechange', () => { showCreateLabel(); });
 
@@ -97,7 +98,8 @@
   let polling = null;
 
   async function openMembers() {
-    const [projects, existing] = await Promise.all([fetchJSON('/api/projects'), fetchJSON('/api/local/server-agents').catch(() => []), loadAgents()]);
+    const [projects, existing, door] = await Promise.all([fetchJSON('/api/projects'), fetchJSON('/api/local/server-agents').catch(() => []), fetchJSON('/api/local/door'), loadAgents()]);
+    start = door.start;
     const dialog = el(`<dialog class="language-welcome key-dialog" aria-label="${label('Members')}">
       <div class="settings-heading"><h2>${label('Members')}</h2><button type="button" class="btn-small" data-action="close" aria-label="${label('Close dialog')}">×</button></div>
       <div id="local-members" class="agents-list"></div>
@@ -143,6 +145,36 @@
     dialog.showModal();
   }
 
+  /** How this client is started. From the server of this page. */
+  let start = '';
+  /** Every agent has its own keys on its computer, kept under this name. The client checks the same form. */
+  const nameOption = (name) => `--as ${name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'agent'}`;
+  const mcpCommand = (name) => `${start} mcp ${nameOption(name)}`;
+
+  /** What an agent needs to add the MCP server on its own. The JSON is the form most programs understand. */
+  function mcpConfig(name) {
+    const [command, ...args] = mcpCommand(name).split(' ');
+    return JSON.stringify({ mcpServers: { 'agentboard-encrypted': { command, args } } }, null, 2);
+  }
+
+  const mcpPrompt = (name) => `${t('Add this MCP server permanently to your own configuration, for all projects:')}\n\n${mcpConfig(name)}\n\n${t('Then tell me to restart you. After the restart, check the connection with the tool “whoami”.')}`;
+
+  /** For everyone who sets up the MCP server later, by the agent or by hand. */
+  function connectHelp(name) {
+    const block = (title, text) => `<div class="local-command">${title ? `<strong>${title}</strong>` : ''}<code class="agent-row-key local-code">${escapeHtml(text)}</code><button type="button" class="btn-copy" data-action="copy-mcp">${label('Copy')}</button></div>`;
+    const help = el(`<details class="local-connect"><summary>${label('Set up the MCP server later')}</summary>
+      <p>${label('Copy this text into the prompt of the agent. It then sets up the MCP server on its own.')}</p>
+      ${block('', mcpPrompt(name))}
+      <details class="local-connect"><summary>${label('Set it up by hand')}</summary>
+        ${block('JSON', mcpConfig(name))}
+        ${block('Claude Code', `claude mcp add -s user agentboard-encrypted -- ${mcpCommand(name)}`)}
+        ${block('Codex', `codex mcp add agentboard-encrypted -- ${mcpCommand(name)}`)}
+      </details>
+    </details>`);
+    bindActions(help, { 'copy-mcp': (button) => { void navigator.clipboard.writeText(button.previousElementSibling.textContent); } });
+    return help;
+  }
+
   function renderMembers(dialog) {
     const list = dialog.querySelector('#local-members');
     const active = Object.values(agents).filter((agent) => !agent.deactivatedAt);
@@ -160,7 +192,7 @@
           });
         },
       });
-      list.append(row);
+      list.append(row, connectHelp(agent.name));
     }
   }
 
@@ -173,7 +205,7 @@
 
   function showInvitation(dialog, agent, { id, command, notes }) {
     const box = dialog.querySelector('#local-invitation');
-    const prompt = `${t('Set up Agentboard:')} ${command}`;
+    const prompt = `${t('Set up Agentboard for yourself.')}\n\n1. ${t('Run this command. Tell me the number it shows, and wait until I have allowed the access:')}\n\n${command} ${nameOption(agent.name)}\n\n2. ${mcpPrompt(agent.name)}`;
     box.hidden = false;
     box.innerHTML = `<p>${label('Copy this text into the prompt of the agent. The code works once, for ten minutes.')}</p>
       <code class="agent-row-key local-code" id="local-code">${escapeHtml(prompt)}</code>

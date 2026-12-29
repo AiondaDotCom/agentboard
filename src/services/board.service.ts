@@ -20,9 +20,10 @@ import { fingerprint, keyId } from '../e2e/keys.js';
 import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
 import type { ChainHead } from '../e2e/chain.js';
 import type { Takeover, TakeoverSource } from '../e2e/takeover.js';
+import { reopenColumn, waitingColumns, withoutShownInstruction } from '../columns.js';
 import type { AgentboardDB } from '../db/database.js';
 import { pubsub, EVENTS } from '../graphql/pubsub.js';
-import { BATCH_OPS, COLUMN_ID_RE, DEFAULT_COLUMNS, DEFAULT_PRIORITY, MAX_BATCH_OPS, MAX_SEARCH_RESULTS, PRIORITIES, WORK_TYPES, WORK_TYPE_FILTERS } from '../types.js';
+import { BATCH_OPS, COLUMN_ID_RE, DEFAULT_COLUMNS, DEFAULT_PRIORITY, MAX_BATCH_OPS, MAX_COLUMN_INSTRUCTION, MAX_SEARCH_RESULTS, PRIORITIES, WORK_TYPES, WORK_TYPE_FILTERS } from '../types.js';
 import type {
   Agent,
   AgentPublic,
@@ -49,6 +50,7 @@ import type {
   RuntimeReport,
   RuntimeStatus,
   TicketSearchResult,
+  WithColumnInstruction,
 } from '../types.js';
 import { NotFoundError, ValidationError, DuplicateError, ConflictError } from './errors.js';
 import { isNonEmpty } from '../strings.js';
@@ -67,6 +69,26 @@ function columnBounds(project: Project): { first: Column; last: Column } {
   const [last] = project.columns.slice(-1) as [ColumnDef];
   return { first: first.id, last: last.id };
 }
+
+const idsOf = (project: Project): Column[] => project.columns.map((c) => c.id);
+
+/**
+ * Old and new text of every instruction that differs, including those lost with
+ * a removed column, so that the audit log can restore an overwritten one.
+ */
+function changedInstructions(before: ColumnDef[], after: ColumnDef[]): { column: Column; oldValue: string; newValue: string }[] {
+  const textIn = (columns: ColumnDef[], id: Column): string => columns.find((c) => c.id === id)?.instruction ?? '';
+  return [...new Set([...before, ...after].map((c) => c.id))]
+    .map((column) => ({ column, oldValue: textIn(before, column), newValue: textIn(after, column) }))
+    .filter(({ oldValue, newValue }) => oldValue !== newValue);
+}
+
+/** The column's instruction as a response field; empty when it has none. */
+function instructionOf(project: Project, column: Column): WithColumnInstruction {
+  const instruction = project.columns.find((c) => c.id === column)?.instruction;
+  return isNonEmpty(instruction) ? { columnInstruction: instruction } : {};
+}
+
 const RUNTIME_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** Validates an optional runtime counter, defaulting an absent one to 0. */
@@ -443,7 +465,7 @@ export class BoardService {
    * Removes an agent: its key and connections stop working and its tickets
    * become free. Name, comments and authorship stay.
    */
-  deactivateAgent(id: string): void {
+  deactivateAgent(id: string, actorId: string | null = null): void {
     const agent = this.getAgentById(id);
     // A restore has only ended its access. Now it loses its tickets as well
     if (agent.deactivatedAt !== null && !this.db.restores.resume(id)) return;
@@ -458,8 +480,8 @@ export class BoardService {
       }
     }); });
     this.credentialsChanged();
-    this.boardEvent('agent_deleted', null, undefined, undefined, agent.name);
-    this.audit(null, 'DEACTIVATE', `agent '${agent.name}'`);
+    this.boardEvent('agent_deleted', actorId, undefined, undefined, agent.name);
+    this.audit(actorId, 'DEACTIVATE', `agent '${agent.name}'`, actorId === id ? 'by itself' : undefined);
     this.publishAgent(id);
   }
 
@@ -525,6 +547,8 @@ export class BoardService {
   /**
    * Update project metadata and/or its board columns.
    * Columns can only be removed while no ticket is still in them.
+   * A column sent without `instruction` keeps the stored one (clients that do
+   * not know the field must not delete it); an empty string clears it.
    */
   updateProject(
     id: string,
@@ -546,7 +570,7 @@ export class BoardService {
     if (typeof updates.description === 'string') cleanUpdates.description = updates.description;
 
     if (updates.columns !== undefined) {
-      const cols = this.validateColumnsInput(updates.columns);
+      const cols = this.validateColumnsInput(updates.columns, existing.columns);
       const newIds = new Set(cols.map((c) => c.id));
 
       // Tickets must never end up in a column that no longer exists.
@@ -574,6 +598,7 @@ export class BoardService {
     this.audit(actorId ?? null, 'UPDATE', `project '${project.name}'`, JSON.stringify({
       ...cleanUpdates,
       columns: cleanUpdates.columns?.map((c) => c.id),
+      changedInstructions: cleanUpdates.columns && changedInstructions(existing.columns, cleanUpdates.columns),
     }));
     return project;
   }
@@ -581,7 +606,7 @@ export class BoardService {
   getAllProjects(actorId?: string | null): Project[] {
     const projects = this.db.getAllProjects();
     if (isNonEmpty(actorId)) this.audit(actorId, 'LIST', 'projects', `${projects.length} projects`);
-    return projects.map((project) => this.withTakeover(project));
+    return projects.map((project) => this.withState(project));
   }
 
   getProject(id: string, actorId?: string | null): Project {
@@ -591,7 +616,7 @@ export class BoardService {
       this.audit(actorId, 'READ', `project '${project.name}'`);
       this.logAndPublishActivity(actorId, id, null, 'project_read', `Read project '${project.name}'`);
     }
-    return this.withTakeover(project);
+    return this.withState(project);
   }
 
   deleteProject(id: string, actorId?: string | null): void {
@@ -615,9 +640,9 @@ export class BoardService {
     if (takenOver !== undefined) throw new WriteProtectedError(takenOver);
   }
 
-  private withTakeover(project: Project): Project {
+  private withState(project: Project): Project {
     const takenOver = this.e2e.takeoverOf(project.id);
-    return takenOver === undefined ? project : { ...project, takenOver };
+    return { ...project, encrypted: false, ...(takenOver === undefined ? {} : { takenOver }) };
   }
 
   private takeoverChanged({ source, status }: Takeover): void {
@@ -895,7 +920,8 @@ export class BoardService {
     return ticket;
   }
 
-  getTicket(projectId: string, ticketId: string, viewerAgentId?: string | null): Ticket {
+  getTicket(projectId: string, ticketId: string, viewerAgentId?: string | null): Ticket & WithColumnInstruction {
+    const project = this.requireProject(projectId);
     const ticket = this.db.getTicket(projectId, ticketId);
     if (!ticket) throw new NotFoundError('Ticket not found');
     if (isNonEmpty(viewerAgentId)) {
@@ -903,7 +929,7 @@ export class BoardService {
       this.audit(viewerAgentId, 'READ', `ticket '${ticket.title}'`, `in project ${projectId}`, ticket.id);
       this.logAndPublishActivity(viewerAgentId, projectId, ticket.id, 'ticket_read', `Read ticket "${ticket.title}"`);
     }
-    return ticket;
+    return { ...ticket, ...instructionOf(project, ticket.column) };
   }
 
   /**
@@ -922,7 +948,7 @@ export class BoardService {
     });
   }
 
-  getTicketsByProject(projectId: string, actorId?: string | null, options?: TicketListOptions): PaginatedResult<Ticket> {
+  getTicketsByProject(projectId: string, actorId?: string | null, options?: TicketListOptions): PaginatedResult<Ticket> & WithColumnInstruction {
     const project = this.requireProject(projectId);
     if (isNonEmpty(options?.column)) {
       this.requireValidColumn(project, options.column);
@@ -944,7 +970,8 @@ export class BoardService {
       this.audit(actorId, 'LIST', `tickets in '${project?.name ?? projectId}'${filterInfo}`, `${result.total} total, page ${result.page}/${result.total_pages}`);
       this.logAndPublishActivity(actorId, projectId, null, 'tickets_listed', `Listed ${result.data.length} of ${result.total} tickets${filterInfo}`);
     }
-    return result;
+    // Once per response, and only when the list shows a single column.
+    return { ...result, ...(isNonEmpty(options?.column) ? instructionOf(project, options.column) : {}) };
   }
 
   updateTicket(
@@ -961,7 +988,7 @@ export class BoardService {
       workType?: unknown;
     },
     actorId?: string | null,
-  ): Ticket {
+  ): Ticket & WithColumnInstruction {
     this.requireWritable(projectId);
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
@@ -1011,8 +1038,8 @@ export class BoardService {
       cleanUpdates.workType = this.validateWorkType(updates.workType);
     }
 
-    // Dependency gate: moving to any column but the first requires all
-    // dependencies to be finished.
+    // Dependency gate: leaving the waiting columns requires all dependencies
+    // to be finished.
     if (cleanUpdates.column !== undefined && cleanUpdates.column !== resolved.column) {
       const effectiveDeps = cleanUpdates.dependsOn ?? resolved.dependsOn;
       this.assertDependenciesAllowColumn(project, effectiveDeps, cleanUpdates.column, resolved.title);
@@ -1047,7 +1074,7 @@ export class BoardService {
     this.boardEvent(ticket.column !== resolved.column ? 'ticket_moved' : 'ticket_updated', actorId ?? null, ticket);
     this.audit(actorId ?? null, 'UPDATE', `ticket '${ticket.title}'`, JSON.stringify(cleanUpdates), ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'update');
-    return ticket;
+    return { ...ticket, ...(ticket.column !== resolved.column ? instructionOf(project, ticket.column) : {}) };
   }
 
   moveTicket(
@@ -1055,7 +1082,7 @@ export class BoardService {
     ticketId: string,
     column: string,
     actorId?: string | null,
-  ): Ticket {
+  ): Ticket & WithColumnInstruction {
     this.requireWritable(projectId);
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
@@ -1078,7 +1105,7 @@ export class BoardService {
     this.boardEvent('ticket_moved', actorId ?? null, ticket);
     this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `→ ${column}`, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(projectId, ticket.id, actorId, 'move');
-    return ticket;
+    return { ...ticket, ...instructionOf(project, ticket.column) };
   }
 
   /**
@@ -1099,7 +1126,7 @@ export class BoardService {
     targetProjectId: unknown,
     column?: string,
     actorId?: string | null,
-  ): Ticket {
+  ): Ticket & WithColumnInstruction {
     this.requireWritable(projectId);
     const source = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
@@ -1163,7 +1190,7 @@ export class BoardService {
     this.boardEvent('ticket_transferred', actorId ?? null, ticket, target, source.name);
     this.audit(actorId ?? null, 'MOVE', `ticket '${ticket.title}'`, `project '${source.name}' → '${target.name}' (${targetColumn})`, ticket.id);
     if (actorId !== undefined && actorId !== null) this.notifyTicketAccess(target.id, ticket.id, actorId, 'move');
-    return ticket;
+    return { ...ticket, ...instructionOf(target, ticket.column) };
   }
 
   deleteTicket(projectId: string, ticketId: string, actorId: string | null = null): void {
@@ -1265,7 +1292,7 @@ export class BoardService {
     return ticket;
   }
 
-  closeTicket(projectId: string, ticketId: string): Ticket {
+  closeTicket(projectId: string, ticketId: string, actorId: string | null = null): Ticket {
     this.requireWritable(projectId);
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
@@ -1275,11 +1302,11 @@ export class BoardService {
       this.assertDependenciesAllowColumn(project, resolved.dependsOn, doneColumn, resolved.title);
     }
 
-    const ticket = this.db.moveTicket(projectId, resolved.id, doneColumn, null);
+    const ticket = this.db.moveTicket(projectId, resolved.id, doneColumn, actorId);
     if (!ticket) throw new NotFoundError('Ticket not found');
 
-    this.boardEvent('ticket_moved', null, ticket);
-    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human closed \u2192 ${doneColumn}`);
+    this.boardEvent('ticket_moved', actorId, ticket);
+    this.db.logActivity(actorId, ticket.id, 'ticket_moved', actorId === null ? `Human closed \u2192 ${doneColumn}` : `Moved to ${doneColumn}`);
 
     pubsub.publish(EVENTS.TICKET_MOVED, {
       ticketMoved: ticket,
@@ -1289,17 +1316,17 @@ export class BoardService {
     return ticket;
   }
 
-  openTicket(projectId: string, ticketId: string): Ticket {
+  openTicket(projectId: string, ticketId: string, actorId: string | null = null): Ticket {
     this.requireWritable(projectId);
     const project = this.requireProject(projectId);
     const resolved = this.requireTicket(projectId, ticketId);
-    const firstColumn = columnBounds(project).first;
+    const column = reopenColumn(idsOf(project), this.unfinishedDependencies(project, resolved.dependsOn).length > 0);
 
-    const ticket = this.db.moveTicket(projectId, resolved.id, firstColumn, null);
+    const ticket = this.db.moveTicket(projectId, resolved.id, column, actorId);
     if (!ticket) throw new NotFoundError('Ticket not found');
 
-    this.boardEvent('ticket_moved', null, ticket);
-    this.db.logActivity(null, ticket.id, 'ticket_moved', `Human reopened \u2192 ${firstColumn}`);
+    this.boardEvent('ticket_moved', actorId, ticket);
+    this.db.logActivity(actorId, ticket.id, 'ticket_moved', actorId === null ? `Human reopened \u2192 ${column}` : `Moved to ${column}`);
 
     pubsub.publish(EVENTS.TICKET_MOVED, {
       ticketMoved: ticket,
@@ -1415,10 +1442,12 @@ export class BoardService {
   executeBatch(operations: unknown, actorId?: string | null): BatchOperationResult[] {
     const ops = this.validateBatchInput(operations);
 
+    const lastShown = new Map<string, string>();
     const results: BatchOperationResult[] = ops.map((operation) => {
-      const { op } = operation;
+      const { op, args } = operation;
       try {
-        return this.operations.execute(operation, actorId ?? null);
+        const done = this.operations.execute(operation, actorId ?? null);
+        return done.ok ? { ...done, result: withoutShownInstruction(done.result, args, lastShown) } : done;
       } catch (e) {
         return { op, ok: false, error: e instanceof Error ? e.message : 'Failed' };
       }
@@ -1708,7 +1737,7 @@ export class BoardService {
    * Rules: 2-${MAX_COLUMNS} columns, ids are lowercase slugs, unique.
    * Convention: first column = inbox for new tickets, last = finished.
    */
-  private validateColumnsInput(value: unknown): ColumnDef[] {
+  private validateColumnsInput(value: unknown, existing: ColumnDef[] = []): ColumnDef[] {
     if (!Array.isArray(value) || value.length < 2 || value.length > MAX_COLUMNS) {
       throw new ValidationError(`"columns" must be an array of 2-${MAX_COLUMNS} entries like {"id": "in_progress", "title": "In Progress"}`);
     }
@@ -1718,7 +1747,7 @@ export class BoardService {
       if (typeof entry !== 'object' || entry === null) {
         throw new ValidationError('Each column must be an object with "id" and "title"');
       }
-      const { id, title } = entry as { id?: unknown; title?: unknown };
+      const { id, title, instruction } = entry as { id?: unknown; title?: unknown; instruction?: unknown };
       if (typeof id !== 'string' || !COLUMN_ID_RE.test(id)) {
         throw new ValidationError(`Invalid column id "${String(id)}" – use a lowercase slug (a-z, 0-9, _, -), max 32 chars`);
       }
@@ -1729,9 +1758,19 @@ export class BoardService {
         throw new ValidationError(`Duplicate column id "${id}"`);
       }
       seen.add(id);
-      result.push({ id, title: title.trim() });
+      const text = instruction === undefined
+        ? existing.find((c) => c.id === id)?.instruction
+        : this.validateColumnInstruction(id, instruction);
+      result.push({ id, title: title.trim(), ...(isNonEmpty(text) ? { instruction: text } : {}) });
     }
     return result;
+  }
+
+  private validateColumnInstruction(columnId: string, value: unknown): string {
+    if (typeof value !== 'string' || value.trim().length > MAX_COLUMN_INSTRUCTION) {
+      throw new ValidationError(`Invalid instruction for column "${columnId}" – must be text of at most ${MAX_COLUMN_INSTRUCTION} characters`);
+    }
+    return value.trim();
   }
 
   /**
@@ -1778,10 +1817,17 @@ export class BoardService {
     }
   }
 
+  private unfinishedDependencies(project: Project, dependsOn: string[]): Ticket[] {
+    const doneColumn = columnBounds(project).last;
+    return dependsOn
+      .map((id) => this.db.getTicket(project.id, id))
+      .filter((t): t is Ticket => t !== undefined && t.column !== doneColumn);
+  }
+
   /**
-   * Dependency gate: a ticket with unfinished dependencies may only live in
-   * the FIRST column of its board. Any move to another column is refused with
-   * an explanation of exactly which tickets are still open and where they are.
+   * Dependency gate: a ticket with unfinished dependencies may only live in the
+   * waiting columns of its board (see waitingColumns). Any other move is refused
+   * with an explanation of exactly which tickets are still open and where they are.
    */
   private assertDependenciesAllowColumn(
     project: Project,
@@ -1790,13 +1836,11 @@ export class BoardService {
     ticketTitle: string,
   ): void {
     if (dependsOn.length === 0) return;
-    const { first: firstColumn, last: doneColumn } = columnBounds(project);
-    if (targetColumn === firstColumn) return;
+    const doneColumn = columnBounds(project).last;
+    const waiting = waitingColumns(idsOf(project));
+    if (waiting.includes(targetColumn)) return;
 
-    const open = dependsOn
-      .map((id) => this.db.getTicket(project.id, id))
-      .filter((t): t is Ticket => t !== undefined && t.column !== doneColumn);
-
+    const open = this.unfinishedDependencies(project, dependsOn);
     if (open.length === 0) return;
 
     const list = open
@@ -1804,7 +1848,7 @@ export class BoardService {
       .join(', ');
     throw new ConflictError(
       `Cannot move ticket "${ticketTitle}" to "${targetColumn}": it depends on ${open.length} unfinished ticket${open.length !== 1 ? 's' : ''}: ${list}. ` +
-      `Finish those first (move them to "${doneColumn}"), or remove the dependency, or leave this ticket in "${firstColumn}".`,
+      `Finish those first (move them to "${doneColumn}"), or remove the dependency, or leave this ticket in ${waiting.map((c) => `"${c}"`).join(' or ')}.`,
     );
   }
 }

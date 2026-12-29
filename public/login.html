@@ -117,6 +117,11 @@
       cursor: default;
     }
 
+    .key-help { margin: 0 0 14px; font-size: 13px; line-height: 1.5; color: var(--text-secondary, var(--text)); }
+    .key-help summary { cursor: pointer; padding: 4px 0; }
+    .key-help p { margin: 8px 0 0; }
+    .key-help code { overflow-wrap: anywhere; user-select: all; }
+
     .btn-login {
       width: 100%;
       padding: 12px;
@@ -167,8 +172,15 @@
       </div>
       <div class="form-group">
         <label for="password" data-i18n="Admin Key">Admin Key</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required autofocus>
+        <input type="password" id="password" name="password" autocomplete="current-password" placeholder="admin-…" required autofocus>
       </div>
+      <details class="key-help">
+        <summary data-i18n="Which key is this?">Which key is this?</summary>
+        <p data-i18n="The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.">The admin key was shown in the terminal when the server was started for the first time. New ones begin with “admin-”.</p>
+        <p data-i18n="If you do not have it any more, create a new one on the server, in the folder of Agentboard:">If you do not have it any more, create a new one on the server, in the folder of Agentboard:</p>
+        <p><code>npm run keys -- reset admin</code></p>
+        <p data-i18n="It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui">It is not the password that protects your encryption keys. Encrypted projects open in the local board: agentboard-client ui</p>
+      </details>
       <button type="submit" class="btn-login" id="btn-login" data-i18n="Sign in">Sign in</button>
       <div id="error" class="error-msg"></div>
     </form>

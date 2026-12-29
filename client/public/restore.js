@@ -110,10 +110,10 @@
   };
   const FIELDS = {
     title: 'Title', description: 'Description', body: 'Comment', name: 'Name', column: 'Column', columns: 'Columns', priority: 'Priority', workType: 'Work type', group: 'Group',
-    assignee: 'Assignee', dependsOn: 'Depends on', blockedReason: 'Blocked because', file: 'File', review: 'Review', info: 'Screenshot', diagram: 'Process diagram', html: 'HTML draft', origin: 'Origin',
+    assignee: 'Assignee', dependsOn: 'Depends on', blockedReason: 'Blocked because', file: 'File', review: 'Review', info: 'Screenshot', diagram: 'Process diagram', html: 'HTML draft', origin: 'Origin', history: 'History',
   };
   const kindName = (kind) => t(KINDS[kind] ?? (kind.startsWith('takeover.') ? 'Takeover of another project' : kind));
-  const fieldName = (field) => (field.startsWith('column:') ? t('Column title') : t(FIELDS[field] ?? field));
+  const fieldName = (field) => (field.startsWith('column:') ? t('Column title') : field.startsWith('instruction:') ? t('Instruction for AI agents') : t(FIELDS[field] ?? field));
 
   /** Titles also of tickets that only another history has. */
   function titlesOf(project) {
@@ -259,7 +259,7 @@
   }
 
   function showCode(agent, place, id, command, warnings) {
-    const prompt = `${t('Set up Agentboard:')} ${command}`;
+    const prompt = `${t('Set up Agentboard:')} ${command} --as ${agent.name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'agent'}`;
     const waiting = make('p', { text: t('Waiting for the agent …') });
     waiting.setAttribute('role', 'status');
     const own = { timer: null };

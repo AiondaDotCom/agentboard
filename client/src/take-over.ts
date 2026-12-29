@@ -183,8 +183,8 @@ export class TakeOver {
     this.dialog.say(
       message('Make a backup of the server first, and check that it can be restored.'),
       message('The old project becomes read-only for everyone until you release or reject the takeover.'),
-      message('Its current state is encrypted on this computer and copied to a new project with new ids. Of drafts and process diagrams only the latest version is copied. The history is not copied.'),
-      message('Comments and drafts keep the name of their author and the time as information, but you sign them. Reviews and approvals of drafts are only mentioned. They do not count in the new project.'),
+      message('Its current state is encrypted on this computer and copied to a new project with new ids. The history of the tickets and the instructions of the columns are copied as well. Of drafts and process diagrams only the latest version is copied.'),
+      message('Comments, drafts and earlier changes keep the name of their author and the time as information, but you sign them. Reviews and approvals of drafts are only mentioned. They do not count in the new project.'),
       members.length === 0 ? message('Only you have access to the new project. You can invite agents later.') : message('Members of the new project: {names}. You can invite more later.', { names: members.map((member) => member.name).join(', ') }),
       ...this.listReleased(plan),
       message('Then everything is compared, and you decide about the release.'),

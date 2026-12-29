@@ -15,7 +15,7 @@ import { createAgentRoutes } from '../../src/api/routes/agents.js';
 import { createProjectRoutes } from '../../src/api/routes/projects.js';
 import { createTicketRoutes, createHumanTicketRoutes } from '../../src/api/routes/tickets.js';
 import { handleServiceError, routeParam, agentIdOf } from '../../src/api/routes/helpers.js';
-import { DEFAULT_COLUMNS } from '../../src/types.js';
+import { DEFAULT_COLUMNS, FALLBACK_COLUMNS } from '../../src/types.js';
 import { NotFoundError, ValidationError } from '../../src/services/errors.js';
 
 // ---------------------------------------------------------------------------
@@ -129,7 +129,7 @@ describe('BoardService – remaining paths', () => {
     const actor = db.createAgent('actor').id;
     const p = service.createProject('p');
     service.createTicket(p.id, 'a');
-    const result = service.getTicketsByProject(p.id, actor, { column: 'backlog' });
+    const result = service.getTicketsByProject(p.id, actor, { column: 'concept_backlog' });
     expect(result.total).toBe(1);
     expect(db.getAllAuditEntries().some((e) => e.method === 'LIST')).toBe(true);
   });
@@ -318,7 +318,7 @@ describe('AgentboardDB – remaining paths', () => {
     db.close();
   });
 
-  it('falls back to default columns when the stored JSON is corrupt', () => {
+  it('falls back to the previous default columns when the stored JSON is corrupt', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentboard-test-'));
     const dbPath = path.join(dir, 'corrupt.db');
 
@@ -333,9 +333,9 @@ describe('AgentboardDB – remaining paths', () => {
     raw.close();
 
     const reopened = new AgentboardDB(dbPath);
-    expect(reopened.getProject(p.id)?.columns).toEqual(DEFAULT_COLUMNS);
-    expect(reopened.getProject('p2')?.columns).toEqual(DEFAULT_COLUMNS);
-    expect(reopened.getProject('p3')?.columns).toEqual(DEFAULT_COLUMNS);
+    expect(reopened.getProject(p.id)?.columns).toEqual(FALLBACK_COLUMNS);
+    expect(reopened.getProject('p2')?.columns).toEqual(FALLBACK_COLUMNS);
+    expect(reopened.getProject('p3')?.columns).toEqual(FALLBACK_COLUMNS);
     reopened.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -776,7 +776,7 @@ describe('Routes – error branches', () => {
     service.createTicket(projectId, 'a');
     service.createTicket(projectId, 'b');
     const res = await request(app)
-      .get(`/api/projects/${projectId}/tickets?column=backlog&page=1&per_page=1`);
+      .get(`/api/projects/${projectId}/tickets?column=concept_backlog&page=1&per_page=1`);
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1);
     expect(res.body.total).toBe(2);

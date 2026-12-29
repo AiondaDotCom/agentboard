@@ -2,13 +2,13 @@
 
 ## Ticket Lifecycle
 
-1. **New tickets** are always created in the **backlog** column.
+1. **New tickets** that need a process are created in the **first** column. Clear bugs and purely visual changes with acceptance criteria may go straight to **backlog**. Every column can carry an instruction (`columnInstruction`) – read and follow it; it takes precedence over this file.
 2. **Before starting work**, assign the ticket to yourself so others know it is being worked on.
 3. Move the ticket to **in_progress** once you begin working on it.
 4. Post progress updates as **comments** on the ticket while you work.
 5. When finished, move the ticket to **in_review**.
 6. Write the review outcome as a **comment** on the ticket.
-7. If the review fails, move the ticket back to **ready**.
+7. If the review fails, move the ticket to **rework**.
 8. Only the **reviewer or project owner** may move a ticket to **done** — never the assignee.
 
 ## Assignment Rules

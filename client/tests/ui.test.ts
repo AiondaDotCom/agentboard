@@ -65,19 +65,32 @@ it('offers what the board needs', async () => {
   await call('POST', `${one}/comments`, { body: 'Hi' });
   expect((await call('GET', `${one}/comments`)).body).toMatchObject([{ body: 'Hi', agentId: null }]);
   expect((await call('POST', `${one}/close`)).body.column).toBe('done');
-  expect((await call('POST', `${one}/open`)).body.column).toBe('backlog');
+  expect((await call('POST', `${one}/open`)).body.column).toBe('rework');
   expect((await call('GET', `${one}/revisions`)).body).toHaveLength(2);
+  // With an unfinished dependency it waits in front of the work
+  const other = (await call('POST', `${base}/tickets`, { title: 'Needed', column: 'done' })).body;
+  const opened = await owner.open(String(project.id));
+  await opened.updateTicket(String(ticket.id), { column: 'done', dependsOn: [String(other.id)] });
+  await opened.updateTicket(String(other.id), { column: 'in_progress' });
+  expect((await call('POST', `${one}/open`)).body.column).toBe('backlog');
+  await opened.updateTicket(String(ticket.id), { dependsOn: [] });
   expect((await call('GET', `${one}/drafts`)).body).toEqual([]);
   expect((await call('GET', one)).body.title).toBe('One');
-  expect((await call('PUT', `${base}/columns`, { shown: project.columns, columns: [...project.columns, { id: 'later', title: 'Later' }] })).body.columns).toHaveLength(7);
+  expect((await call('PUT', `${base}/columns`, { shown: project.columns, columns: [...project.columns, { id: 'later', title: 'Later' }] })).body.columns).toHaveLength(project.columns.length + 1);
   const { columns } = (await call('GET', base)).body;
   expect((await call('PUT', `${base}/columns`, { shown: columns, columns: [] })).status).toBe(400);
   // Somebody else has added a column since
   for (const shown of [undefined, project.columns]) {
     expect(await call('PUT', `${base}/columns`, { shown, columns: project.columns })).toMatchObject({ status: 409, body: { code: 'version_conflict', present: { columns } } });
   }
-  expect((await call('GET', base)).body.name).toBe('Secret');
-  expect((await call('GET', '/api/search?q=one')).body).toMatchObject([{ id: ticket.id, projectName: 'Secret', columnTitle: 'Backlog' }]);
+  expect((await call('GET', base)).body).toMatchObject({ name: 'Secret', encrypted: true });
+  expect((await call('PUT', `${base}/name`, { name: ' New name ', shown: 'Secret' })).body.name).toBe('New name');
+  for (const shown of [undefined, 'Secret']) {
+    expect(await call('PUT', `${base}/name`, { name: 'Lost', shown })).toMatchObject({ status: 409, body: { code: 'version_conflict', present: { name: 'New name' } } });
+  }
+  expect((await call('PUT', `${base}/name`, { shown: 'New name' })).status).toBe(400);
+  await call('PUT', `${base}/name`, { name: 'Secret', shown: 'New name' });
+  expect((await call('GET', '/api/search?q=one')).body).toMatchObject([{ id: ticket.id, projectName: 'Secret', columnTitle: 'Technical Backlog' }]);
   expect((await call('GET', '/api/search')).body).toEqual([]);
   expect((await call('GET', `${base}/activity`)).body.map((activity: { action: string }) => activity.action)).toContain('comment_added');
   expect((await call('GET', '/api/notifications')).body.length).toBeGreaterThan(3);

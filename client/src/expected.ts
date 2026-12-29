@@ -171,8 +171,16 @@ export function changesSince(project: Project, ticket: BoardTicket, seq: number)
 export function checkColumns(project: Project, shown: readonly ColumnDef[] | undefined): () => void {
   return () => {
     const { columns } = projectView(project);
-    const textOf = (list: readonly ColumnDef[]): string => JSON.stringify(list.map(({ id, title }) => [id, title]));
+    const textOf = (list: readonly ColumnDef[]): string => JSON.stringify(list.map(({ id, title, instruction }) => [id, title, instruction ?? '']));
     if (shown === undefined || textOf(shown) !== textOf(columns)) throw new ConflictError(shown === undefined ? MISSING : CHANGED, { columns });
+  };
+}
+
+/** The same for the name. */
+export function checkName(project: Project, shown: string | undefined): () => void {
+  return () => {
+    const { name } = projectView(project);
+    if (shown !== name) throw new ConflictError(shown === undefined ? MISSING : CHANGED, { name });
   };
 }
 

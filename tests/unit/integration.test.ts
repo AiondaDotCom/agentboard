@@ -155,7 +155,7 @@ describe('Integration: Full API Workflow', () => {
 
     expect(res.status).toBe(201);
     expect(res.body.title).toBe('Design login form');
-    expect(res.body.column).toBe('backlog');
+    expect(res.body.column).toBe('concept_backlog');
     expect(res.body.projectId).toBe(projectId);
     expect(res.body.agentId).toBe(clawbotId);
 
@@ -170,7 +170,7 @@ describe('Integration: Full API Workflow', () => {
 
     expect(res.status).toBe(201);
     expect(res.body.title).toBe('Implement auth API');
-    expect(res.body.column).toBe('backlog');
+    expect(res.body.column).toBe('concept_backlog');
 
     ticketAuthId = res.body.id;
   });
@@ -213,7 +213,7 @@ describe('Integration: Full API Workflow', () => {
     expect(res.body.id).toBe(ticketLoginId);
     expect(res.body.title).toBe('Design login form');
     expect(res.body.description).toBe('Create the login UI');
-    expect(res.body.column).toBe('backlog');
+    expect(res.body.column).toBe('concept_backlog');
     expect(res.body.projectId).toBe(projectId);
   });
 
@@ -319,7 +319,7 @@ describe('Integration: Full API Workflow', () => {
       .post(`/api/projects/${projectId}/tickets/${ticketLoginId}/open`);
 
     expect(res.status).toBe(200);
-    expect(res.body.column).toBe('backlog');
+    expect(res.body.column).toBe('rework');
     expect(res.body.id).toBe(ticketLoginId);
   });
 

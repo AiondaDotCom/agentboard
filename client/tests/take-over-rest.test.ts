@@ -79,6 +79,15 @@ describe('deleting the old project', () => {
     expect(isThere()).toBe(false);
   });
 
+  it('names a change that only the history shows', async () => {
+    work(() => {
+      server.service.updateTicket(old.id, ids.two, { priority: 'low' });
+      server.service.updateTicket(old.id, ids.two, { priority: 'medium' });
+    });
+    await remove(['stop']);
+    expect(said()).toMatch(/Changed: ticket \S+ "Two": history/);
+  });
+
   it('names each new or changed thing, and deletes nothing before the owner has decided', async () => {
     const { service } = server;
     work(() => {
@@ -99,7 +108,7 @@ describe('deleting the old project', () => {
     for (const line of [
       /New: ticket \S+ "Three"/, /Changed: ticket \S+ "One!": title, description, priority, assignee/, /New: comment by Hermes of .* at ticket \S+ "One!"/, /HTML draft "Screen", version 2, at ticket \S+ "One!"/,
       /screenshot of the HTML draft "Screen" at ticket \S+ "One!"/, /process diagram "Flow 2", version 2/, /HTML draft "Another", version 1, at ticket \S+ "Two"/, /process diagram "Another flow"/, /"Two": deletion/,
-      /name of the project, now "New name"/, /Changed: the description/, /columns, now .*Late/,
+      /name of the project, now "New name"/, /Changed: the description/, /columns or their instructions, now .*Late/,
     ]) expect(text).toMatch(line);
     expect(text.match(/New: comment/g)).toHaveLength(1);
     expect(shown.at(-1)).toBe('Nothing was deleted.');
@@ -145,7 +154,7 @@ describe('deleting the old project', () => {
     await remove(['save'], /Delete the old project for good/);
     expect(isThere()).toBe(true);
     const project = await saved();
-    expect(projectView(project)).toMatchObject({ name: 'Old project', description: 'About' });
+    expect(projectView(project)).toMatchObject({ name: 'Old project (2)', description: 'About' });
     expect(said()).toContain(project.id);
     // Whoever was in the old or the new project gets no access by itself
     expect(project.state.list?.members).toEqual([]);
@@ -176,7 +185,7 @@ describe('deleting the old project', () => {
       const [c, b] = [service.createTicket(old.id, 'C', '', 'done').id, service.createTicket(old.id, 'B', '', 'done').id];
       service.updateTicket(old.id, b, { dependsOn: [c] });
       service.createTicket(old.id, 'A', '', 'in_progress', hermes, undefined, null, [b]);
-      service.moveTicket(old.id, c, 'backlog');
+      service.moveTicket(old.id, c, 'concept_backlog');
     });
     await remove(['save']);
     const first = projectView(await saved()).columns[0]?.id;
@@ -255,7 +264,7 @@ describe('content that is gone in the new project', () => {
     await remove(['save']);
     expect(said()).toMatch(/Not comparable any more.*"One"/);
     expect(said()).not.toContain('"Two"');
-    expect(ticketViews(await saved())).toMatchObject([{ title: 'One', commentCount: 4 }]);
+    expect(ticketViews(await saved())).toMatchObject([{ title: 'One', commentCount: 5 }]);
     expect(isThere()).toBe(false);
   });
 

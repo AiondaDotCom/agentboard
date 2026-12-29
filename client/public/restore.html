@@ -12,10 +12,13 @@
 </head>
 <body>
   <main class="door restore">
+    <div class="door-brand">
     <header>
-      <span class="door-logo">Agentboard</span>
+      <span class="door-logo"><img src="/aionda_logo.png" alt="Aionda">Agentboard</span>
       <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
     </header>
+    </div>
+    <div class="door-body">
     <h1 id="title" data-i18n="After a restore"></h1>
     <p><a href="/" data-i18n="Back to the board"></a></p>
     <p id="loading" role="status" data-i18n="Loading and checking everything. This can take a moment …"></p>
@@ -30,7 +33,12 @@
       <button type="button" id="back" class="plain" data-i18n="Back"></button>
       <button type="button" id="next" data-i18n="Continue"></button>
     </div>
+    </div>
   </main>
+  <footer class="door-footer">
+    <p data-i18n="Agentboard is an open source project by Aionda."></p>
+    <nav><a href="https://aionda.com" target="_blank" rel="noopener noreferrer">aionda.com</a><a href="https://github.com/AiondaDotCom/agentboard" target="_blank" rel="noopener noreferrer">GitHub</a></nav>
+  </footer>
   <script src="/restore.js"></script>
 </body>
 </html>

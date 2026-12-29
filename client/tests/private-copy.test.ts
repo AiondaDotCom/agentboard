@@ -30,7 +30,7 @@ afterEach(async () => { vi.restoreAllMocks(); await server.stop(); });
 /** The columns the new project is going to have. */
 const columnsOf = async (work: () => Promise<unknown>): Promise<readonly ColumnDef[]> => {
   let columns: readonly ColumnDef[] = [];
-  const create = vi.spyOn(Workspace.prototype, 'create').mockImplementation((_name, _description, given) => { columns = given; return Promise.reject(new Error('Stopped')); });
+  const create = vi.spyOn(Workspace.prototype, 'create').mockImplementation((_name, _description, given) => { columns = given as readonly ColumnDef[]; return Promise.reject(new Error('Stopped')); });
   await expect(work()).rejects.toThrow('Stopped');
   create.mockRestore();
   expect(columns.length).toBeGreaterThan(0);

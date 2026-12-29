@@ -101,6 +101,7 @@ describe('rules of a takeover', () => {
     refused(owner, [reject], /No takeover is running/);
     refused(owner, [copy('ticket-04')], /No takeover is running/);
     refused(owner, [{ kind: 'ticket.update', id: 'ticket-02', texts: { origin: 'Forged' } }], /have an origin/, {});
+    refused(owner, [{ kind: 'ticket.update', id: 'ticket-02', texts: { history: 'Forged' } }], /Unknown ticket field|unknown/i, {});
     refused(owner, [{ kind: 'project.update', texts: { origin: 'Forged' } }], /Unknown project field/, {});
   });
 
