@@ -280,6 +280,33 @@ document.getElementById('admin-key-dialog').addEventListener('close', () => {
   document.getElementById('admin-key-new').textContent = '';
 });
 
+// ---- Name of the project --------------------------------------------------
+
+function openRenameDialog() {
+  const input = document.getElementById('rename-name');
+  // What the person sees. If somebody else renames it meanwhile, nothing is overwritten unseen
+  let shown = currentProjectName;
+  const id = currentProjectId;
+  input.value = shown;
+  document.getElementById('rename-error').hidden = true;
+  document.getElementById('rename-form').onsubmit = (event) => {
+    event.preventDefault();
+    void runInDialog('rename-error', event.submitter, async () => {
+      try {
+        await sendJSON('PUT', `/api/projects/${id}/name`, { name: input.value.trim(), shown });
+      } catch (error) {
+        if (!error.present) throw error;
+        shown = error.present.name;
+        throw new Error(t('Not saved: someone else has renamed the project. It is now called “{name}”. Saving again replaces that.', { name: shown }));
+      }
+      document.getElementById('rename-dialog').close();
+    });
+  };
+  document.getElementById('rename-dialog').showModal();
+  input.select();
+}
+bindActions(document.getElementById('rename-dialog'), { 'cancel-rename': () => document.getElementById('rename-dialog').close() });
+
 bindActions(document.getElementById('agents-modal'), {
   'close-agents': () => closeAgentsModal(),
   'copy-new-key': (el) => copyApiKey(el, document.getElementById('new-agent-key-value').textContent),

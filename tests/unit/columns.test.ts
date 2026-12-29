@@ -356,6 +356,14 @@ describe('Project columns – REST', () => {
     expect(res.body.columns).toEqual(CUSTOM);
   });
 
+  it('PUT /api/projects/:id/name renames, and the answer says that the server can read the project', async () => {
+    const p = service.createProject('p');
+    expect((await request(app).put(`/api/projects/${p.id}/name`).send({ name: ' New ' })).body.name).toBe('New');
+    expect((await request(app).put(`/api/projects/${p.id}/name`).send({})).status).toBe(400);
+    expect((await request(app).get(`/api/projects/${p.id}`)).body).toMatchObject({ name: 'New', encrypted: false });
+    expect((await request(app).get('/api/projects')).body).toMatchObject([{ encrypted: false }]);
+  });
+
   it('PUT /api/projects/:id/columns returns 400 when tickets would be stranded', async () => {
     const p = service.createProject('p');
     service.createTicket(p.id, 'a', '', 'in_review');

@@ -307,6 +307,7 @@ export class Project {
   updateProject(update: { name?: string | undefined; description?: string | undefined; columns?: readonly ColumnUpdate[] | undefined }, check?: () => void): Promise<void> {
     return this.write((draft) => {
       check?.();
+      if (update.name?.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
       const texts: Record<string, string> = {};
       const set = (field: string, text: string | undefined): void => {
         if (text !== undefined && text !== this.text(this.current.sealed[field], 'project', this.id, field)) texts[field] = text;

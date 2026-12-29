@@ -35,7 +35,7 @@ export function projectView(project: Project): ProjectView & { readonly takenFro
   const { sealed, columns, createdAt, takeover } = project.state;
   const text = (field: string): string => project.text(sealed[field], 'project', project.id, field);
   return {
-    id: project.id, name: text('name'), description: text('description'), columns: columns.map((id) => columnView(id, text)), createdAt: iso(createdAt),
+    id: project.id, name: text('name'), description: text('description'), columns: columns.map((id) => columnView(id, text)), createdAt: iso(createdAt), encrypted: true,
     ...(takeover === null ? {} : { takenFrom: { projectId: takeover.source, status: takeover.status, sourceDeleted: takeover.sourceDeleted === true } }),
   };
 }

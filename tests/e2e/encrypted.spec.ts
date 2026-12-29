@@ -14,6 +14,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import Database from 'better-sqlite3';
 import { PNG } from 'pngjs';
 import WebSocket from 'ws';
+import { runKeysCommand } from '../../src/keys.js';
 import { replaceOwner } from '../../client/src/replace-owner.js';
 import { Store } from '../../client/src/store.js';
 import { ADMIN_KEY } from './admin-key.js';
@@ -579,6 +580,75 @@ test('the owner changes the owner keys after a theft, and everyone follows', asy
   await page.click('#passkey-only');
   await expect(page.locator('#local-create')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('a first setup on the computer of the server shows the admin key, and projects say that they are encrypted', async ({ page, browser }) => {
+  test.setTimeout(60_000);
+  const free = createServer().listen(0, '127.0.0.1');
+  await once(free, 'listening');
+  const address = `http://127.0.0.1:${String((free.address() as AddressInfo).port)}`;
+  free.close();
+  const { ADMIN_API_KEY: unused, AGENTBOARD_ADMIN_KEY: unusedToo, ...clean } = process.env;
+  const setup = path.join(directory, 'setup');
+  const env = { ...clean, PORT: new URL(address).port, HOST: '127.0.0.1', DB_PATH: path.join(directory, 'first.db'), AGENTBOARD_SETUP_DIR: setup, AGENTBOARD_CLIENT_HOME: path.join(directory, 'first') };
+  const key = /admin-\S+/.exec(runKeysCommand(['first-start'], env, true).join('\n'))?.[0] ?? '';
+  const print = /([0-9A-F]{4} ){9}[0-9A-F]{4}/.exec(runKeysCommand(['fingerprint'], env, false).join('\n'))?.[0] ?? '';
+  processes.push(spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], { env, stdio: 'ignore' }));
+  await expect.poll(() => fetch(`${address}/login.html`).then(() => true, () => false), { timeout: 15_000 }).toBe(true);
+
+  // Nobody types the admin key: standard input is closed
+  const client = spawn(process.execPath, [...CLI, 'init', address], { env: { ...env, AGENTBOARD_SERVER_FINGERPRINT: print }, stdio: ['ignore', 'pipe', 'pipe'] });
+  processes.push(client);
+  let output = '';
+  for (const stream of [client.stdout, client.stderr]) stream.on('data', (data: Buffer) => { output += data.toString(); });
+  await expect.poll(() => /http\S+token=\S+/.exec(output)?.[0] ?? output, { timeout: 15_000 }).toMatch(/^http/);
+  expect(output).not.toContain(key);
+  await addAuthenticator(page);
+  await page.goto(/http\S+token=\S+/.exec(output)?.[0] ?? '');
+  await expect(page.locator('#first-key')).toHaveText(key);
+  await page.fill('#new-password', PASSWORD);
+  await page.fill('#repeat-password', PASSWORD);
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const phrase = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', phrase);
+  // Not without having saved it
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#done')).toBeHidden();
+  await page.locator('#first-key-field').screenshot({ path: test.info().outputPath('first-key.png') });
+  await page.check('#first-key-saved');
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#done')).toBeVisible();
+  await expect(page.locator('#first-key')).toHaveText('');
+  expect(fs.readdirSync(setup)).toEqual([]);
+
+  // The state comes from the project, and the name only from the person
+  await page.click('#continue');
+  const { origin } = new URL(page.url());
+  const create = async (name: string): Promise<string> => page.evaluate(async (given) => {
+    const response = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: given }) });
+    return ((await response.json()) as { id: string }).id;
+  }, name);
+  const id = await create('Plans (not encrypted)');
+  await create('Second');
+  await page.goto(`${origin}/`);
+  await expect(page.locator('#overview-tbody .encryption-tag')).toHaveText(['Encrypted', 'Encrypted']);
+  await page.goto(`${origin}/projects/${id}`);
+  await expect(page.locator('.board-project-heading .encryption-tag')).toHaveText('Encrypted');
+  if (await page.locator('#language-welcome').isVisible()) await page.click('#language-continue');
+  await page.click('.board-project-rename');
+  // Somebody else is faster
+  await page.evaluate(async (project) => fetch(`/api/projects/${project}/name`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Faster', shown: 'Plans (not encrypted)' }) }), id);
+  await page.fill('#rename-name', 'Plans');
+  await page.click('#rename-form [type=submit]');
+  await expect(page.locator('#rename-error')).toContainText('“Faster”');
+  await page.click('#rename-form [type=submit]');
+  await expect(page.locator('.board-project-title')).toHaveText('Plans');
+  await expect(page.locator('#rename-dialog')).toBeHidden();
+  const other = await browser.newContext();
+  expect((await other.request.post(`${address}/api/auth/login`, { data: { key } })).status()).toBe(200);
+  await other.close();
 });
 
 test('the local board is closed to everyone without its address', async ({ page, request }) => {

@@ -52,6 +52,16 @@ export function createProjectRoutes(service: BoardService): Router {
     }
   });
 
+  // PUT /api/projects/:id/name - Used by the board UI, open to agents too like the columns
+  router.put('/:id/name', (req: Request, res: Response): void => {
+    try {
+      const { name } = req.body as { name?: string };
+      res.json(service.updateProject(routeParam(req, 'id'), { name: name ?? '' }, agentIdOf(req as AuthenticatedRequest)));
+    } catch (err) {
+      handleServiceError(res, err);
+    }
+  });
+
   // GET /api/projects - List all projects (no auth)
   router.get('/', (_req: Request, res: Response): void => {
     res.json(service.getAllProjects());

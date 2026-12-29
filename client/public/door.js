@@ -114,6 +114,10 @@
     $('sheet-server-fingerprint').textContent = sheet.serverFingerprint;
     $('sheet-owner-fingerprint').textContent = sheet.ownerFingerprint;
     $('sheet-date').textContent = sheet.date;
+    const firstKey = isChange ? undefined : state.firstAdminKey;
+    $('first-key-field').hidden = firstKey === undefined;
+    $('first-key-saved').required = firstKey !== undefined;
+    $('first-key').textContent = firstKey ?? '';
     $('known-passkeys').replaceChildren(...(isChange ? [] : state.passkeys).map((passkey) => {
       const button = Object.assign(document.createElement('button'), { type: 'button', className: 'plain' });
       write(button, () => t('Keep "{name}"', { name: passkey.name }));
@@ -130,6 +134,10 @@
     $('new-password').value = $('repeat-password').value = state.offer.password;
   });
   onClick('create-passkey', createPasskey);
+  onClick('copy-first-key', async () => {
+    await navigator.clipboard.writeText($('first-key').textContent);
+    write($('copy-first-key'), () => t('Copied to the clipboard'));
+  });
   onClick('print', () => { window.print(); });
   onClick('saved', () => { showWords(false); $('new-phrase').focus(); });
   onClick('show-again', () => { showWords(true); });
@@ -144,6 +152,7 @@
       else await send('POST', '/protect', factors);
       event.target.reset();
       $('words').replaceChildren();
+      $('first-key').textContent = '';
       show('done');
     });
   });

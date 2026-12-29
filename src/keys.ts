@@ -9,7 +9,8 @@
 import { existsSync } from 'node:fs';
 import { AgentboardDB } from './db/database.js';
 import { databasePath } from './config.js';
-import { fingerprint } from './e2e/keys.js';
+import { fingerprint, keyId } from './e2e/keys.js';
+import { keepFirstKey, removeFirstKey } from './first-key.js';
 import { BoardService } from './services/board.service.js';
 import { KEY_VARIABLES, readEnvironmentKeys, type EnvironmentKeys, type ManagedKey } from './credentials.js';
 
@@ -28,7 +29,12 @@ export function runKeysCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
   // Used by run.sh and npm start. Without a terminal the key could end up in a log file.
   if (command === 'first-start') {
     if (!isTerminal || fromEnvironment.admin !== undefined) return [];
-    return withService(dbPath, [], (service) => service.hasKey('admin') ? [] : show('admin', service.resetKey('admin')));
+    return withService(dbPath, [], (service) => {
+      if (service.hasKey('admin')) return [];
+      const key = service.resetKey('admin');
+      const isKept = keepFirstKey(keyId(service.e2e.serverKeys().publicKeys), key, env);
+      return [...show('admin', key), ...(isKept ? ['The setup with "agentboard-client init" on this computer finds the key by itself and shows it once more.', ''] : [])];
+    });
   }
 
   if (command === 'fingerprint') {
@@ -49,7 +55,11 @@ export function runKeysCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
     if (fromEnvironment[kind] === undefined) continue;
     throw new Error(`This key is set by ${KEY_VARIABLES[kind]}. Change ${KEY_VARIABLES[kind]} and restart the server.`);
   }
-  return withService(dbPath, kinds, (service) => kinds.flatMap((kind) => show(kind, service.resetKey(kind))));
+  return withService(dbPath, kinds, (service) => {
+    // The first one is not valid any more
+    if (kinds.includes('admin')) removeFirstKey(keyId(service.e2e.serverKeys().publicKeys), env);
+    return kinds.flatMap((kind) => show(kind, service.resetKey(kind)));
+  });
 }
 
 function afterRestore(dbPath: string, fromEnvironment: EnvironmentKeys): string[] {

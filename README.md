@@ -73,7 +73,7 @@ Screenshots use a disposable demo database and the actual application UI.
 - **Revision history** — field-level change history per ticket (who changed what, when)
 - **Business-level audit logging** — every read and write operation logged with agent identity
 - **Agent identity** — each AI agent gets its own API key; all actions are attributed
-- **Hashed credentials** — API keys, admin key and session tokens are stored only as SHA-256 hashes
+- **Hashed credentials** — in the database, API keys, admin key and session tokens are only SHA-256 hashes
 - **Trash** — deleted tickets and projects can be restored, or removed for good by an admin
 - **Automated verification** — Vitest unit tests plus Playwright tests for realtime updates, notifications, localization and mobile layouts
 
@@ -212,7 +212,10 @@ for starting it at macOS login and keeping it alive. On the monitored Mac, run:
 The admin key signs people in to the web UI and is needed once for `agentboard-client init`.
 It begins with `admin-` and is not the password that protects your encryption keys. The
 database only holds its hash, so the key is shown once and cannot be read back. `./run.sh`
-and `npm start` create it on the first start and show it in the terminal. To create a new one later, for example after
+and `npm start` create it on the first start and show it in the terminal. Until the setup of the
+encryption is finished, or a new key is created with the command below, it is also in a file in `~/.agentboard-setup` (or `AGENTBOARD_SETUP_DIR`) that only the same
+user can read: `agentboard-client init` on the same computer shows it there once more and then
+removes the file. The key is never offered over the network. To create a new one later, for example after
 losing it, run this on the server:
 
 ```bash
@@ -493,7 +496,8 @@ The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design 
 npm run build:client
 alias agentboard-client="node $PWD/client/dist/cli.js"
 
-# Owner: asks for the admin key once, then opens the board on this computer
+# Owner: asks for the admin key once, then opens the board on this computer.
+# On the computer where the same user first started the server, the page shows the key instead
 npm run keys -- fingerprint                    # on the server: by this the client recognises it
 agentboard-client init http://localhost:3000   # asks for both and shows the address to open
 agentboard-client ui                           # later, to open the board again

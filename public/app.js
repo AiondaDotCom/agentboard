@@ -268,12 +268,12 @@ async function loadProjectOverview() {
     cols.forEach(c => { counts[c.id] = 0; });
     p.tickets.forEach(t => { if (counts[t.column] !== undefined) counts[t.column]++; });
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    newStats[p.id] = JSON.stringify({ counts, total, badge: takeoverBadge(p), cols: cols.map(c => c.id) });
+    newStats[p.id] = JSON.stringify({ counts, total, name: p.name, description: p.description, badge: takeoverBadge(p), tag: encryptionTag(p), cols: cols.map(c => c.id) });
   });
 
   function buildRowHtml(p) {
     const cols = (p.columns && p.columns.length) ? p.columns : FALLBACK_COLUMNS;
-    const { counts, total, badge } = JSON.parse(newStats[p.id]);
+    const { counts, total, badge, tag } = JSON.parse(newStats[p.id]);
     const chips = cols.map(c => `
       <span class="stat-chip${counts[c.id] === 0 ? ' zero' : ''}" style="--chip-color:${columnColor(c)}">
         <span class="stat-chip-label">${escapeHtml(localizedColumnTitle(c))}</span>
@@ -282,7 +282,7 @@ async function loadProjectOverview() {
 
     return `
       <td>
-        <div class="overview-project-name">${escapeHtml(p.name)}</div>
+        <div class="overview-project-name"><span>${escapeHtml(p.name)}</span> ${tag}</div>
         <div class="overview-project-id" title="${t('Click to copy full ID')}" data-action="copy-id">${p.id}</div>
         ${p.description ? `<div class="overview-project-desc">${escapeHtml(p.description)}</div>` : ''}
         ${badge}
@@ -520,10 +520,18 @@ function renderBoardColumns() {
   const board = document.getElementById('board');
   board.innerHTML = '';
   board.style.setProperty('--column-count', currentProjectColumns.length);
-  const title = document.createElement('h1');
-  title.className = 'board-project-title';
-  title.textContent = currentProjectName || '';
-  board.appendChild(title);
+  const heading = document.createElement('div');
+  heading.className = 'board-project-heading';
+  heading.innerHTML = `<h1 class="board-project-title">${escapeHtml(currentProjectName || '')}</h1>${currentProject ? encryptionTag(currentProject) : ''}`;
+  if (currentProject && !takeoverText(currentProject)) {
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'btn-small board-project-rename';
+    rename.textContent = t('Rename');
+    rename.addEventListener('click', () => openRenameDialog());
+    heading.append(rename);
+  }
+  board.appendChild(heading);
   currentProjectColumns.forEach(col => {
     const div = document.createElement('div');
     div.className = 'column';
@@ -1845,6 +1853,8 @@ function handleSubscriptionEvent(subId, data) {
       }
       if (changed.name) {
         currentProjectName = changed.name;
+        const heading = document.querySelector('.board-project-title');
+        if (heading) heading.textContent = changed.name;
         updateDocumentTitle();
         document.getElementById('current-project-name').textContent = `← ${changed.name}`;
       }
@@ -2005,6 +2015,7 @@ function hideLoading() {
 }
 
 let currentProjectName = null;
+let currentProject = null;
 
 // Returns false if the project could not be opened (e.g. unknown id in the URL).
 async function selectProject(projectId, projectName, { fromRoute = false, replace = false } = {}) {
@@ -2026,6 +2037,7 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
   }
 
   currentProjectId = project.id;
+  currentProject = project;
   showTakeover(project);
   currentProjectName = project.name || projectName || null;
   doneTicketRenderLimit = DONE_TICKET_BATCH_SIZE;
@@ -2069,6 +2081,7 @@ async function selectProject(projectId, projectName, { fromRoute = false, replac
 async function showOverview({ fromRoute = false, replace = false } = {}) {
   isOverviewWanted = true;
   currentProjectId = null;
+  currentProject = null;
   showTakeover(null);
   currentProjectName = null;
   if (currentModalTicket) hideModal();

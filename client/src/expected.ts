@@ -176,6 +176,14 @@ export function checkColumns(project: Project, shown: readonly ColumnDef[] | und
   };
 }
 
+/** The same for the name. */
+export function checkName(project: Project, shown: string | undefined): () => void {
+  return () => {
+    const { name } = projectView(project);
+    if (shown !== name) throw new ConflictError(shown === undefined ? MISSING : CHANGED, { name });
+  };
+}
+
 interface Attachment { readonly id: string; readonly versions: readonly AttachmentVersion[]; readonly deleted?: unknown }
 
 /** Only process diagrams can be deleted. */

@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { keepFirstKey, readFirstKey } from '../../src/first-key.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { OwnerDoor, type DoorState, type NewPasskey } from '../src/owner.js';
 import type { Identity } from '../src/store.js';
@@ -324,6 +325,27 @@ describe('the recovery file', () => {
     // Nobody is known on a new computer, so the signature is checked with the opened keys
     const { vault } = door.recoveryFile();
     await expect((await connect('new')).unlock({ password: PASSWORD, phrase }, { vault, signature: old.signature })).rejects.toThrow(/not signed/);
+  });
+});
+
+describe('the first admin key', () => {
+  it('is shown during a setup on the computer of the server, and removed once that is finished', async () => {
+    expect(await (await connect('typed')).state()).not.toHaveProperty('firstAdminKey');
+    const setup = path.join(server.store('first').directory, 'setup');
+    vi.stubEnv('AGENTBOARD_SETUP_DIR', setup);
+    try {
+      const id = server.fingerprint.replaceAll(' ', '').toLowerCase();
+      keepFirstKey(id, ADMIN_KEY);
+      const door = await OwnerDoor.connect(server.store('first'), server.address, server.fingerprint, readFirstKey(id) as string, announce, true);
+      expect(await door.state()).toMatchObject({ mode: 'setup', firstAdminKey: ADMIN_KEY });
+      // Whoever stops here can start again
+      expect(readFirstKey(id)).toBe(ADMIN_KEY);
+      await protect(door);
+      expect(readFirstKey(id)).toBeUndefined();
+      expect(await door.state()).not.toHaveProperty('firstAdminKey');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

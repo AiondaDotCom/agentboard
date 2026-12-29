@@ -154,7 +154,7 @@ describe('key command', () => {
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentboard-keys-'));
-    env = { DB_PATH: path.join(dir, 'board.db') };
+    env = { DB_PATH: path.join(dir, 'board.db'), AGENTBOARD_SETUP_DIR: path.join(dir, 'setup') };
   });
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
@@ -162,10 +162,18 @@ describe('key command', () => {
     expect(runKeysCommand(['first-start'], env, false)).toEqual([]);
     expect(runKeysCommand(['first-start'], { ...env, ADMIN_API_KEY: NEW_KEY }, true)).toEqual([]);
     const told = runKeysCommand(['first-start'], env, true).join('\n');
+    const setup = env['AGENTBOARD_SETUP_DIR'] as string;
+    expect(told).toContain(fs.readFileSync(path.join(setup, fs.readdirSync(setup)[0] as string), 'utf8'));
+    expect(told).toContain('finds the key by itself');
     expect(told).toMatch(/^ {2}admin-[0-9a-f-]{36}$/m);
     // Whoever sees it for the first time knows what it is for and what to do without it
     expect(told).toMatch(/signing in to this server[^]*not the password that protects[^]*keys -- reset admin/);
     expect(runKeysCommand(['first-start'], env, true)).toEqual([]);
+    // Without the file the terminal alone shows it. A later key makes the file worthless
+    runKeysCommand(['reset', 'admin'], env, true);
+    expect(fs.readdirSync(setup)).toEqual([]);
+    const elsewhere = { DB_PATH: path.join(dir, 'other.db'), AGENTBOARD_SETUP_DIR: path.join(dir, 'board.db') };
+    expect(runKeysCommand(['first-start'], elsewhere, true).join('\n')).not.toContain('finds the key by itself');
     // What clients recognise the server by stays the same
     const shown = runKeysCommand(['fingerprint'], env, false);
     expect(shown.join('\n')).toMatch(/^ {2}([0-9A-F]{4} ){9}[0-9A-F]{4}$/m);

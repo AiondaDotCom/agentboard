@@ -9,6 +9,8 @@ import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
 import { askHidden, askPipe } from './hidden-input.js';
 import { AllowPlain } from './allow-plain.js';
 import { createMcpServer } from './mcp.js';
+import { parseFingerprint, ServerError } from './connection.js';
+import { readFirstKey } from '../../src/first-key.js';
 import { OwnerDoor } from './owner.js';
 import { START } from './package.js';
 import { pairAgent } from './pairing.js';
@@ -128,14 +130,29 @@ function printEvents(project: Project): void {
   });
 }
 
+/** For a server that was first started by the same user on this computer. */
+async function connectWithFirstKey(store: Store, address: string, server: string, announce: (text: string) => void): Promise<OwnerDoor | undefined> {
+  const key = process.env['AGENTBOARD_ADMIN_KEY'] === undefined ? readFirstKey(parseFingerprint(server)) : undefined;
+  if (key === undefined) return undefined;
+  try {
+    return await OwnerDoor.connect(store, address, server, key, announce, true);
+  } catch (error) {
+    // Somebody has changed it since, so the person has the new one
+    if (error instanceof ServerError && error.status === 401) return undefined;
+    throw error;
+  }
+}
+
 async function main([command, argument, option]: readonly string[]): Promise<void> {
   if (command === undefined || command === 'help' || command === '--help') { log(HELP); return; }
   const store = new Store();
   switch (command) {
     case 'init': {
       if (argument === undefined) throw new Error('Name the server: init https://board.example');
-      const door = await OwnerDoor.connect(store, argument, await ask('Fingerprint of the server', 'AGENTBOARD_SERVER_FINGERPRINT'), await askAdminKey(), log);
-      await openBoard(door);
+      const server = await ask('Fingerprint of the server', 'AGENTBOARD_SERVER_FINGERPRINT');
+      const door = await connectWithFirstKey(store, argument, server, log);
+      if (door !== undefined) log('The first admin key of this server was found on this computer. The page shows it, so that you can save it.');
+      await openBoard(door ?? await OwnerDoor.connect(store, argument, server, await askAdminKey(), log));
       return;
     }
     case 'pair': {

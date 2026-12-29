@@ -61,6 +61,12 @@
           <p data-i18n="With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin"></p>
           <label><span data-i18n="Admin key"></span><input id="admin-key" type="password" autocomplete="off"></label>
         </fieldset>
+        <fieldset id="first-key-field" hidden>
+          <legend data-i18n="4. Admin key"></legend>
+          <p data-i18n="The server created this key at its first start. With it you sign in to the server, for example in the browser or on another computer. It is not your password from above. Save it now, for example in your password manager: this page shows it only during the setup."></p>
+          <div class="door-row"><code id="first-key"></code><button type="button" id="copy-first-key" class="plain" data-i18n="Copy"></button></div>
+          <label class="door-check"><input id="first-key-saved" type="checkbox"><span data-i18n="I have saved the admin key"></span></label>
+        </fieldset>
         <button type="submit" id="setup-submit" data-i18n="Protect keys"></button>
       </form>
     </section>

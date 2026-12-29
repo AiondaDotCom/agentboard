@@ -282,6 +282,19 @@
     </form>
   </dialog>
 
+  <dialog id="rename-dialog" class="language-welcome key-dialog" aria-labelledby="rename-title">
+    <h2 id="rename-title" data-i18n="Rename project">Rename project</h2>
+    <form id="rename-form">
+      <label for="rename-name" data-i18n="Project name">Project name</label>
+      <input id="rename-name" class="dialog-input" required autocomplete="off">
+      <p id="rename-error" class="dialog-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-small" data-action="cancel-rename" data-i18n="Cancel">Cancel</button>
+        <button type="submit" class="btn-small btn-primary" data-i18n="Save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="admin-key-dialog" class="language-welcome key-dialog" aria-labelledby="admin-key-title">
     <h2 id="admin-key-title" data-i18n="Change admin key">Change admin key</h2>
     <p data-i18n="With the admin key you sign in to the server. It is not the password that protects your encryption keys.">With the admin key you sign in to the server. It is not the password that protects your encryption keys.</p>

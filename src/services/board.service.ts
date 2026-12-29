@@ -606,7 +606,7 @@ export class BoardService {
   getAllProjects(actorId?: string | null): Project[] {
     const projects = this.db.getAllProjects();
     if (isNonEmpty(actorId)) this.audit(actorId, 'LIST', 'projects', `${projects.length} projects`);
-    return projects.map((project) => this.withTakeover(project));
+    return projects.map((project) => this.withState(project));
   }
 
   getProject(id: string, actorId?: string | null): Project {
@@ -616,7 +616,7 @@ export class BoardService {
       this.audit(actorId, 'READ', `project '${project.name}'`);
       this.logAndPublishActivity(actorId, id, null, 'project_read', `Read project '${project.name}'`);
     }
-    return this.withTakeover(project);
+    return this.withState(project);
   }
 
   deleteProject(id: string, actorId?: string | null): void {
@@ -640,9 +640,9 @@ export class BoardService {
     if (takenOver !== undefined) throw new WriteProtectedError(takenOver);
   }
 
-  private withTakeover(project: Project): Project {
+  private withState(project: Project): Project {
     const takenOver = this.e2e.takeoverOf(project.id);
-    return takenOver === undefined ? project : { ...project, takenOver };
+    return { ...project, encrypted: false, ...(takenOver === undefined ? {} : { takenOver }) };
   }
 
   private takeoverChanged({ source, status }: Takeover): void {

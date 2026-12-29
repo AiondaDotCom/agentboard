@@ -83,7 +83,13 @@ it('offers what the board needs', async () => {
   for (const shown of [undefined, project.columns]) {
     expect(await call('PUT', `${base}/columns`, { shown, columns: project.columns })).toMatchObject({ status: 409, body: { code: 'version_conflict', present: { columns } } });
   }
-  expect((await call('GET', base)).body.name).toBe('Secret');
+  expect((await call('GET', base)).body).toMatchObject({ name: 'Secret', encrypted: true });
+  expect((await call('PUT', `${base}/name`, { name: ' New name ', shown: 'Secret' })).body.name).toBe('New name');
+  for (const shown of [undefined, 'Secret']) {
+    expect(await call('PUT', `${base}/name`, { name: 'Lost', shown })).toMatchObject({ status: 409, body: { code: 'version_conflict', present: { name: 'New name' } } });
+  }
+  expect((await call('PUT', `${base}/name`, { shown: 'New name' })).status).toBe(400);
+  await call('PUT', `${base}/name`, { name: 'Secret', shown: 'New name' });
   expect((await call('GET', '/api/search?q=one')).body).toMatchObject([{ id: ticket.id, projectName: 'Secret', columnTitle: 'Technical Backlog' }]);
   expect((await call('GET', '/api/search')).body).toEqual([]);
   expect((await call('GET', `${base}/activity`)).body.map((activity: { action: string }) => activity.action)).toContain('comment_added');

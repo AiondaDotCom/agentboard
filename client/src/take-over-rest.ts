@@ -142,7 +142,8 @@ export async function saveRest(workspace: Workspace, source: TakeoverSource, fil
   const plan = planOf(workspace, source);
   const problems = blockers(plan.source);
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
-  const target = await begunCopy(workspace, plan) ?? await workspace.create(source.project.name, source.project.description, plan.columns());
+  // Next to the project that was taken over, so not with the same name
+  const target = await begunCopy(workspace, plan) ?? await workspace.create(`${source.project.name} (2)`, source.project.description, plan.columns());
   const items = itemsOf(plan);
   const parts = inParts(items.filter(({ kind, objectId }) => kind === 'ticket.delete' || !target.state.usedIds.has(objectId)));
   for (const [index, part] of parts.entries()) {

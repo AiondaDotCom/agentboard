@@ -56,6 +56,15 @@
       'Digite as 24 palavras da sua folha',
     ],
     'Show the words again': ['Afficher de nouveau les mots', 'Mostrar las palabras otra vez', 'Mostrar novamente as palavras', 'Mostrar as palavras novamente'],
+    'The server created this key at its first start. With it you sign in to the server, for example in the browser or on another computer. It is not your password from above. Save it now, for example in your password manager: this page shows it only during the setup.': [
+      'Le serveur a créé cette clé à son premier démarrage. Avec elle, tu te connectes au serveur, par exemple dans le navigateur ou sur un autre ordinateur. Ce n’est pas ton mot de passe ci-dessus. Enregistre-la maintenant, par exemple dans ton gestionnaire de mots de passe : cette page ne l’affiche que pendant la configuration.',
+      'El servidor creó esta clave en su primer inicio. Con ella inicias sesión en el servidor, por ejemplo en el navegador o en otro ordenador. No es tu contraseña de arriba. Guárdala ahora, por ejemplo en tu gestor de contraseñas: esta página solo la muestra durante la configuración.',
+      'O servidor criou esta chave no primeiro arranque. Com ela inicias sessão no servidor, por exemplo no navegador ou noutro computador. Não é a tua palavra-passe de cima. Guarda-a agora, por exemplo no teu gestor de palavras-passe: esta página só a mostra durante a configuração.',
+      'O servidor criou esta chave na primeira inicialização. Com ela você entra no servidor, por exemplo no navegador ou em outro computador. Não é a sua senha acima. Salve-a agora, por exemplo no seu gerenciador de senhas: esta página só a mostra durante a configuração.',
+    ],
+    'I have saved the admin key': ['J’ai enregistré la clé admin', 'He guardado la clave de administrador', 'Guardei a chave de administrador', 'Salvei a chave de administrador'],
+    'Copied to the clipboard': ['Copié dans le presse-papiers', 'Copiado al portapapeles', 'Copiado para a área de transferência', 'Copiado para a área de transferência'],
+    'Copy': ['Copier', 'Copiar', 'Copiar', 'Copiar'],
     '4. Admin key': ['4. Clé admin', '4. Clave de administrador', '4. Chave de administrador', '4. Chave de administrador'],
     'Admin key': ['Clé admin', 'Clave de administrador', 'Chave de administrador', 'Chave de administrador'],
     'With this key you sign in to the server. It is not your password from above. It was shown in the terminal when the server was first started. If it is lost, or somebody else may know it, first create a new one on the server: npm run keys -- reset admin': [

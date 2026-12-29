@@ -42,3 +42,5 @@ summary { cursor: pointer; font-weight: 600; }
   #sheet, #sheet * { visibility: visible; color: #000; }
   #sheet { position: absolute; inset: 0 auto auto 0; }
 }
+.door-check { display: flex; align-items: center; gap: 8px; }
+.door-check input { width: auto; margin: 0; }

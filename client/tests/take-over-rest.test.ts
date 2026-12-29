@@ -154,7 +154,7 @@ describe('deleting the old project', () => {
     await remove(['save'], /Delete the old project for good/);
     expect(isThere()).toBe(true);
     const project = await saved();
-    expect(projectView(project)).toMatchObject({ name: 'Old project', description: 'About' });
+    expect(projectView(project)).toMatchObject({ name: 'Old project (2)', description: 'About' });
     expect(said()).toContain(project.id);
     // Whoever was in the old or the new project gets no access by itself
     expect(project.state.list?.members).toEqual([]);

@@ -9,6 +9,11 @@ function takeoverText({ takenOver, takenFrom }) {
   return null;
 }
 
+/** Whether the server can read the project. Known from how it is stored, not from its name. */
+function encryptionTag({ encrypted }) {
+  return encrypted === undefined ? '' : `<span class="encryption-tag${encrypted ? ' is-encrypted' : ''}">${t(encrypted ? 'Encrypted' : 'Not encrypted')}</span>`;
+}
+
 /** Short form for the list of projects. */
 function takeoverBadge({ takenOver, takenFrom }) {
   const status = takenOver?.status ?? (takenFrom?.status === 'running' ? 'running' : null);

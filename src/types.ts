@@ -280,6 +280,8 @@ export interface Project {
   /** Ordered board columns. First = inbox for new tickets, last = finished. */
   columns: ColumnDef[];
   createdAt: string;
+  /** Follows from how the project is stored, so it is never typed and never part of the name. */
+  encrypted?: boolean;
   /** Set while an encrypted project takes this one over, and afterwards. Then nothing here can be changed. */
   takenOver?: { readonly projectId: string; readonly status: 'running' | 'released'; readonly sourceDeleted?: true;
     /** After a restore, several projects were released for this one, and the owner has not chosen yet. */
