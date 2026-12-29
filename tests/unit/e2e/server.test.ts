@@ -10,7 +10,7 @@ import { createResolvers } from '../../../src/graphql/resolvers.js';
 import { BoardService } from '../../../src/services/board.service.js';
 import { E2eProjectService } from '../../../src/services/e2e-projects.js';
 import type { Agent } from '../../../src/types.js';
-import { signCard, type BlockRef } from '../../../src/e2e/entry.js';
+import { signCard, type BlockRef, type Entry } from '../../../src/e2e/entry.js';
 import { generateKeyPair, keyId, sign, type KeyPair } from '../../../src/e2e/keys.js';
 import { isPairingProof, newPairingNonce, newPairingSecret, pairingCommitment, pairingProof } from '../../../src/e2e/pairing.js';
 import { decodeBody } from '../../../src/e2e/wire.js';
@@ -350,6 +350,12 @@ describe('answers', () => {
     }
     expect(seen).toEqual(Array.from({ length: 10 }, (_, index) => index + 1));
     expect(answers).toBe(2);
+    // Without blocks far more fit, but not without end
+    const [entry] = db.e2e.signedPage(forge.projectId, 1);
+    expect(db.e2e.signedPage(forge.projectId, 0)).toHaveLength(10);
+    vi.spyOn(db.e2e, 'chain').mockImplementation(function* () { for (let count = 0; count < 3; count++) yield { ...(entry as Entry), operationId: 'x'.repeat(3_000_000) }; });
+    expect(db.e2e.signedPage(forge.projectId, 0)).toHaveLength(1);
+    vi.restoreAllMocks();
     // One that is larger comes alone
     const large = await write({ count: 512 });
     expect((await send('get', `${entries()}?after=10`, person)).body.entries).toEqual([{ entry: large.entry, blocks: large.blocks }]);

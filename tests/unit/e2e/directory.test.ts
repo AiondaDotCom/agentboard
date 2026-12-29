@@ -69,7 +69,8 @@ describe('project directory', () => {
     const { id } = service.createProject('Secret name');
     const named = { ...directory(1, { [id]: 'plain' }), names: { [id]: 'Secret name' } };
     expect((await put(signed(named))).status).toBe(200);
-    const gone = signed(directory(2, { [id]: 'deleted' }));
+    expect((await put(signed({ ...named, version: 2, names: { [id]: 'Other name' } }))).status).toBe(200);
+    const gone = signed(directory(3, { [id]: 'deleted' }));
     expect((await put(gone)).status).toBe(409);
     service.deleteProject(id, null);
     expect((await put(gone)).status).toBe(409);
@@ -77,10 +78,10 @@ describe('project directory', () => {
     const scrub = vi.spyOn(db, 'scrubIfPending');
     expect((await put(gone)).status).toBe(200);
     expect(scrub).toHaveReturnedWith(true);
-    expect(JSON.stringify((await get()).body)).not.toContain('Secret name');
+    expect(JSON.stringify((await get()).body)).not.toMatch(/name/);
     // It does not come back, neither readable nor encrypted
-    for (const projects of [{}, { [id]: 'plain' }, { [id]: 'encrypted' }] as Record<string, ProjectMode>[]) expect((await put(signed(directory(3, projects)))).status).toBe(400);
-    expect((await put(signed(directory(3, { [id]: 'deleted', 'project-a': 'plain' })))).status).toBe(200);
+    for (const projects of [{}, { [id]: 'plain' }, { [id]: 'encrypted' }] as Record<string, ProjectMode>[]) expect((await put(signed(directory(4, projects)))).status).toBe(400);
+    expect((await put(signed(directory(4, { [id]: 'deleted', 'project-a': 'plain' })))).status).toBe(200);
     expect(() => parseDirectory({ ...directory(1, { [id]: 'deleted' }), names: { [id]: 'Secret name' } })).toThrow(/invalid name/);
   });
 

@@ -575,14 +575,17 @@ describe('without a restore that is open', () => {
     const own = fork.do(hermes);
     const here = await write(hermes);
     // One block from before the fork, one of its own
+    const more = fork.do(hermes);
     const good = fork.removal([idsOf(shared)[1] as string, idsOf(own)[1] as string]);
     const wrong = fork.removal([idsOf(here)[1] as string]);
-    expect((await deliver([own, good, wrong], as(agents.hermes))).body).toMatchObject({ refused: 1 });
+    expect((await deliver([own, more, good, wrong], as(agents.hermes))).body).toMatchObject({ refused: 1 });
     // A block cannot be used twice in the same history either
     const reused = fork.signWith(hermes, own.entry.blocks, own.blocks as Buffer[]);
     expect((await deliver([reused], as(agents.hermes))).body).toMatchObject({ refused: 1 });
-    expect(await statusOf()).toMatchObject({ aside: 2 });
+    expect(await statusOf()).toMatchObject({ aside: 3 });
     expect(blocksAt(2)).toEqual(shared.blocks);
+    // Nor in the history that counts, as long as the other one is kept
+    expect((await post(forge.signWith(hermes, own.entry.blocks, own.blocks as Buffer[]), as(agents.hermes))).body.error).toMatch(/already used/);
   });
 });
 
