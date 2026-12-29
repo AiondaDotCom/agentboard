@@ -7,7 +7,7 @@ import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { addScreenshot, approveDraft, deleteDiagram, reviewDraft, saveDiagram, saveDraft } from '../src/attachments.js';
 import { Chain } from '../src/chain.js';
 import type { Project, Workspace } from '../src/project.js';
-import { changesIn, decisionsOf, isPurgedIn, openAny, readEntry, readHistory, titlesOf, withoutRepeated, type Keys } from '../src/reading.js';
+import { changesIn, decisionsOf, isPurgedIn, openAny, readEntry, readHistory, titlesOf, withoutRepeated, type Keys, type Read } from '../src/reading.js';
 import { Restore, type ReviewedHead } from '../src/restore.js';
 import { forged, keyOf } from './forge.js';
 import { storedIn } from './losing.js';
@@ -133,4 +133,16 @@ describe('an entry nobody has checked', () => {
     const { entry, blocks } = forged(owner, project, { changes: [{ head: { kind: 'state.project', objectId: project.id }, content: {} }, { head: { kind: 'state.ticket', objectId: ticket }, content: { nothing: 1 } }] });
     expect(kindsOf(readEntry({ entry, blocks }, keys()))).toEqual(['project.state']);
   });
+});
+
+it('a comment whose content is gone is read from the board that was written down later', async () => {
+  const ticket = await project.createTicket({ title: 'T' });
+  await project.addComment(ticket, 'Hello');
+  const comment = stored().at(-1) as StoredEntry;
+  await close();
+  const [gone, state] = [readEntry({ ...comment, blocks: comment.blocks.map((data, index) => (index === 0 ? data : null)) }, keys()), readEntry(stored().at(-1) as StoredEntry, keys())];
+  const comments = (all: readonly Read[]): Read[] => withoutRepeated(all).filter(({ change }) => change.kind === 'comment.create');
+  expect(comments(gone)).toMatchObject([{ unreadable: true }]);
+  expect(comments([...gone, ...state])).toMatchObject([{ unreadable: false, texts: { body: 'Hello' }, seq: comment.entry.seq, hash: entryHash(comment.entry) }]);
+  expect(comments([...state, ...gone])).toMatchObject([{ unreadable: false, texts: { body: 'Hello' } }]);
 });

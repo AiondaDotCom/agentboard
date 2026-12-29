@@ -7,20 +7,23 @@ import type { StoredEntry } from '../../src/e2e/wire.js';
 import { type Api, ServerError } from './api.js';
 import { Chain, parseStored } from './chain.js';
 import { TamperError } from './project.js';
-import { blocksOfTickets, changesIn, isPurgedIn, openAny, openKeys, readHistory, ticketOf, type ChangeView } from './reading.js';
+import { blocksOfTickets, isPurgedIn, openAny, openKeys, readHistory, type ChangeView } from './reading.js';
 import { route } from './route.js';
 import { projectPath, type Identity, type Store } from './store.js';
 
 /** What is known about a project besides its checked entries. */
 interface Known {
-  /** The server has named this entry, but it never arrived here. */
-  readonly named?: ChainHead;
+  /** The server has named these entries, but they never arrived here. */
+  readonly named?: readonly ChainHead[];
+  /** The closing entry for which this copy has given up its own history, until it is here. */
+  readonly awaited?: ChainHead & { readonly number: number };
   /** A person has compared this entry with the display of the owner. */
   readonly confirmed?: ChainHead;
   /** What was sent last, to do it once. */
   readonly delivered?: string;
 }
 
+const HOLDS_BACK = 'it holds back entries';
 const PART = 3 * 1024 * 1024;
 const same = (a: Entry | undefined, b: Entry | undefined): boolean => a !== undefined && b !== undefined && entryHash(a) === entryHash(b);
 
@@ -102,10 +105,12 @@ export async function serverEntries(api: Api, id: string): Promise<{ entries: St
   const entries: StoredEntry[] = [];
   const keys: WrappedKey[] = [];
   for (;;) {
-    const answer = await api.call<{ entries: unknown[]; keys: WrappedKey[] }>('GET', route`/projects/${id}/entries?after=${entries.length}`);
-    keys.push(...answer.keys);
-    if (answer.entries.length === 0) return { entries, keys };
-    entries.push(...answer.entries.map(parseStored));
+    const { entries: given, keys: more, head } = await api.call<{ entries: unknown[]; keys: WrappedKey[]; head: ChainHead }>('GET', route`/projects/${id}/entries?after=${entries.length}`);
+    keys.push(...more);
+    entries.push(...given.map(parseStored));
+    const last = entries.at(-1);
+    if (entries.length === head.seq && (last === undefined ? '' : entryHash(last.entry)) === head.hash) return { entries, keys };
+    if (given.length === 0 || entries.length >= head.seq) throw new TamperError(HOLDS_BACK);
   }
 }
 
@@ -146,7 +151,8 @@ export class Past {
 
   private name(kind: 'known' | 'keys' | 'aside'): string { return projectPath(this.id, `${kind}.json`); }
   private get known(): Known { return (this.store.read(this.name('known')) ?? {}) as Known; }
-  private note(change: Known): void { this.store.write(this.name('known'), { ...this.known, ...change }); }
+  /** Undefined removes. */
+  private note(change: (known: Known) => { readonly [K in keyof Known]: Known[K] | undefined }): void { this.store.update(this.id, this.name('known'), (known) => ({ ...known as Known | undefined, ...change((known ?? {}) as Known) })); }
 
   keys(): WrappedKey[] { return (this.store.read(this.name('keys')) ?? []) as WrappedKey[]; }
   /** Their blocks are where those of all entries are. */
@@ -155,11 +161,14 @@ export class Past {
   /** Keys that signed member lists name. After a restore of the server, only clients may have them. */
   addKeys(state: AccessState, given: readonly WrappedKey[]): void {
     if (given.length === 0) return;
-    const known = this.keys();
-    const hashes = new Set(known.map(wrappedKeyHash));
+    if (state.purged) return;
     const listed = new Set(state.wrappedKeys.values());
-    const added = given.filter((key) => { const hash = wrappedKeyHash(key); return listed.has(hash) && !hashes.has(hash); });
-    if (added.length > 0 && !state.purged) this.store.write(this.name('keys'), [...known, ...added]);
+    const missingIn = (known: readonly WrappedKey[]): WrappedKey[] => {
+      const hashes = new Set(known.map(wrappedKeyHash));
+      return given.filter((key) => { const hash = wrappedKeyHash(key); return listed.has(hash) && !hashes.has(hash); });
+    };
+    if (missingIn(this.keys()).length === 0) return;
+    this.store.update(this.id, this.name('keys'), (before) => { const known = (before ?? []) as WrappedKey[]; return [...known, ...missingIn(known)]; });
   }
 
   /** The project was deleted for good. */
@@ -173,12 +182,8 @@ export class Past {
     const aside = this.aside().filter(({ blocks }) => blocks.length > 0);
     if (aside.length === 0) return;
     const keys = openKeys(this.id, this.keys(), this.identity);
-    const gone = new Set(aside.flatMap((entry) => {
-      const opened = openAny({ entry, blocks: this.store.blocks(this.id, { entry }) }, keys);
-      if (opened.content === 'gone' || !('changes' in opened.content)) return [];
-      const places = opened.content.changes.map(({ blocks }) => blocks);
-      return changesIn(opened).flatMap((change, index) => (isPurgedIn(board, ticketOf(change) ?? board.projectId) ? places[index] ?? [] : []));
-    }));
+    const gone = new Set(aside.flatMap((entry) => blocksOfTickets(openAny({ entry, blocks: this.store.blocks(this.id, { entry }) }, keys))
+      .flatMap(([block, ticket]) => (isPurgedIn(board, ticket) ? [block] : []))));
     if (gone.size > 0) this.store.removeBlocks(this.id, aside, (id) => gone.has(id));
   }
 
@@ -199,25 +204,44 @@ export class Past {
 
   // ---- A state that was only named ----
 
-  get isNamed(): boolean { return this.known.named !== undefined; }
+  get isNamed(): boolean { return (this.known.named ?? []).length > 0; }
 
   /** Loading ended before this entry arrived. */
   named(head: ChainHead): void {
-    if (head.seq > (this.known.named?.seq ?? 0)) this.note({ named: { seq: head.seq, hash: head.hash } });
+    const isIn = ({ named = [] }: Known): boolean => named.some(({ seq, hash }) => seq === head.seq && hash === head.hash);
+    if (!isIn(this.known)) this.note((known) => ({ named: isIn(known) ? known.named : [...known.named ?? [], { seq: head.seq, hash: head.hash }] }));
   }
 
   /** The person has read number and hash from the display of the owner. */
-  confirm(head: ChainHead): void { this.note({ confirmed: head }); }
+  confirm(head: ChainHead): void { this.note(() => ({ confirmed: head })); }
 
   /** Throws if a history does not have what the server has named before. */
-  checkNamed({ states, entries }: Chain): void {
-    const { named, confirmed } = this.known;
-    if (named === undefined) return;
-    const last = entries.filter(({ admin }) => admin?.close !== undefined).at(-1);
-    if (states[named.seq - 1]?.head.hash !== named.hash && !(last !== undefined && confirmed?.seq === last.seq - 1 && confirmed.hash === last.prev)) {
-      throw new TamperError(`it named entry ${String(named.seq)} of project ${this.id} before and does not have it any more. If the owner has restored a backup, a person runs "agentboard-client confirm-restore ${this.id}" in a terminal and compares the accepted entry with the owner`);
+  checkNamed({ states, entries }: Pick<Chain, 'states' | 'entries'>): void {
+    const { named = [], awaited, confirmed } = this.known;
+    const closings = entries.filter(({ admin }) => admin?.close !== undefined);
+    const last = closings.at(-1);
+    const isHere = ({ seq, hash }: ChainHead): boolean => states[seq - 1]?.head.hash === hash;
+    // The owner may have decided again since
+    const isReplaced = ({ hash, number }: NonNullable<typeof awaited>): boolean => closings.some(({ admin }) => {
+      const close = admin?.close;
+      return close !== undefined && close.number > number && close.dropped.some((other) => other.hash === hash && other.number === number);
+    });
+    const missing = named.find((head) => !isHere(head)) ?? (awaited === undefined || isHere(awaited) || isReplaced(awaited) ? undefined : awaited);
+    if (missing !== undefined && !(last !== undefined && confirmed?.seq === last.seq - 1 && confirmed.hash === last.prev)) {
+      throw new TamperError(`it named entry ${String(missing.seq)} of project ${this.id} before and does not have it any more. If the owner has restored a backup, a person runs "agentboard-client confirm-restore ${this.id}" in a terminal and compares the accepted entry with the owner`);
     }
-    this.note({ named: undefined, confirmed: undefined } as unknown as Known);
+  }
+
+  /** Everything `checkNamed` has looked for is in the copy now. */
+  settleNamed(): void {
+    const { named, awaited, confirmed } = this.known;
+    if (named !== undefined || awaited !== undefined || confirmed !== undefined) this.note(() => ({ named: undefined, awaited: undefined, confirmed: undefined }));
+  }
+
+  /** This copy is about to give up its own history for the one of the server. If that never arrives, it still knows why. */
+  awaitDecision({ entries }: Chain): void {
+    const closing = entries.filter(({ admin }) => admin?.close !== undefined).at(-1);
+    if (closing !== undefined) this.note(() => ({ awaited: { seq: closing.seq, hash: entryHash(closing), number: closing.admin?.close?.number as number } }));
   }
 
   // ---- Another history on the server ----
@@ -228,7 +252,8 @@ export class Past {
     for (;;) {
       const { entries, head } = await this.api.call<{ entries: unknown[]; head: ChainHead }>('GET', route`/restore/projects/${this.id}/chain?after=${chain.head.seq}`);
       chain = chain.with(entries.map(parseEntry));
-      if (entries.length === 0 || chain.head.seq >= head.seq) break;
+      if (chain.head.seq === head.seq && chain.head.hash === head.hash) break;
+      if (entries.length === 0 || chain.head.seq >= head.seq) throw new TamperError(HOLDS_BACK);
     }
     // Entries of a former key count only up to the transition to the current one
     if (chain.isOutdated) throw new TamperError('it shows a history that still belongs to earlier keys of the owner');
@@ -258,11 +283,11 @@ export class Past {
     return surplus.length === 0 ? { kept: null, server } : null;
   }
 
-  /** Puts everything after `seq` aside. Nothing is lost, and nothing of it is sent again by itself. */
-  putAside(seq: number): Entry[] {
-    const removed = this.store.shorten(this.id, seq, (surplus) => { this.store.write(this.name('aside'), [...this.aside(), ...surplus]); });
-    const named = this.known.named?.hash;
-    if (removed.some((entry) => entryHash(entry) === named)) this.note({ named: undefined } as unknown as Known);
+  /** Puts everything after `seq` aside. Nothing is lost, and nothing of it is sent again by itself. `head` is the end of the own history as it was looked at. */
+  putAside(seq: number, head?: ChainHead): Entry[] {
+    const removed = this.store.shorten(this.id, seq, (surplus) => { this.store.write(this.name('aside'), [...this.aside(), ...surplus]); }, head);
+    const hashes = new Set(removed.map(entryHash));
+    if ((this.known.named ?? []).some(({ hash }) => hashes.has(hash))) this.note(({ named = [] }) => ({ named: named.filter(({ hash }) => !hashes.has(hash)) }));
     return removed;
   }
 
@@ -313,7 +338,7 @@ export class Past {
       after = last;
       answer = await send({ entries: [], wantedAfter: after });
     }
-    this.note({ delivered });
+    this.note(() => ({ delivered }));
   }
 
   private *withBlocks(entries: readonly Entry[], due: ReadonlySet<string>): Generator<StoredEntry> {

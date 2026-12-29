@@ -194,13 +194,16 @@ export function readEntry(stored: StoredEntry, keys: Keys): Read[] {
 
 /** The state after a loss repeats what was written before. Each comment, file and version counts once. */
 export function withoutRepeated(all: readonly Read[]): Read[] {
-  const seen = new Set<string>();
-  return all.filter(({ change: { kind, objectId, refers }, hash, time }) => {
-    if (kind.startsWith('ticket.') || kind.startsWith('project.')) return true;
+  const places = new Map<string, number>();
+  const kept: Read[] = [];
+  for (const each of all) {
+    const { change: { kind, objectId, refers }, hash, time } = each;
     const which = kind === 'comment.create' || kind === 'draft.screenshot' ? '' : refers === undefined ? hash : kind === 'draft.review' ? `${refers.hash}/${time}` : refers.hash;
     const name = `${kind}/${objectId}/${which}`;
-    if (seen.has(name)) return false;
-    seen.add(name);
-    return true;
-  });
+    const place = kind.startsWith('ticket.') || kind.startsWith('project.') ? undefined : places.get(name);
+    if (place === undefined) places.set(name, kept.push(each) - 1);
+    // What is gone in one entry can still be in another
+    else if (kept[place]?.unreadable === true && !each.unreadable) kept[place] = { ...each, seq: kept[place].seq, hash: kept[place].hash };
+  }
+  return kept;
 }

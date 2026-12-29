@@ -218,7 +218,10 @@ function ticketFrom(id: string, changes: readonly Read[], load: (file: FileRef |
     const name = saved.texts['title'] ?? draftId;
     if (!isThere(`${draftId}/${String(versions.length)}`, `HTML draft "${name}"`, saved.change.file, (content) => text(content.toString('utf8'), 'html', 512 * 1024))) continue;
     const screenshots: DraftScreenshot[] = [];
-    for (const shot of ofVersion('draft.screenshot').filter((each) => each.values['draft'] === undefined || each.values['draft'] === draftId)) {
+    const shots = changes.filter(({ change, values: { draft }, seq }) => change.kind === 'draft.screenshot' && (draft === undefined || draft === draftId)
+      // A takeover names only the draft: the version is the one it has brought
+      && (change.refers === undefined ? draft === draftId && versions.filter((version) => version.seq <= seq).at(-1) === saved : change.refers.hash === hash));
+    for (const shot of shots) {
       const { objectId } = shot.change;
       const view = attempt(() => checkViewport(JSON.parse(shot.texts['info'] ?? 'null') as DraftScreenshot | null));
       const check = (content: Buffer): unknown => checkScreenshot({ png_base64: content.toString('base64'), ...view as NonNullable<typeof view> });
@@ -234,6 +237,10 @@ function ticketFrom(id: string, changes: readonly Read[], load: (file: FileRef |
       review: review === undefined || verdict === null ? null : { status: verdict.status, findings: verdict.findings, agentId: review.author, createdAt: review.time, screenshotIds: [] },
       approvedAt: ofVersion('draft.approve').find(({ change }) => change.objectId === draftId)?.time ?? null,
     });
+  }
+  const versionsOf = new Map(changes.filter(({ change }) => change.kind === 'draft.save').flatMap((each) => [[each.hash, each] as const, [each.change.objectId, each] as const]));
+  for (const { change, values: { draft } } of changes) {
+    if (change.kind === 'draft.screenshot' && !versionsOf.has(change.refers?.hash ?? String(draft))) missing.add(`screenshot ${change.objectId} of an HTML draft that is not there`);
   }
   const diagrams: SourceDiagram[] = [];
   const removed = new Set(changes.filter(({ change }) => change.kind === 'diagram.delete').map(({ change }) => change.objectId));

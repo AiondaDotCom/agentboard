@@ -16,6 +16,7 @@ import { replaceOwner } from '../src/replace-owner.js';
 import type { Entry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
+import { saveDraft } from '../src/attachments.js';
 import type { Identity } from '../src/store.js';
 import { forged } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
@@ -873,4 +874,61 @@ it('Bestätigter Löschauftrag eines früheren Schlüssels: the rescue offers no
   expect(await offered()).toEqual(['Stays']);
   const rescuer = new Rescue(new Workspace(back.identity, office));
   await expect(rescuer.bring(await rescuer.view(id), 'Copy', [ticket, kept])).rejects.toThrow(/Choose tickets/);
+});
+
+it('Rechner der früheren Eigentümerschlüssel: is not offered, and does not come back with the closing entry', async () => {
+  const laptop = await setUp();
+  const { id } = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const office = await enter('office', laptop.factors);
+  await office.workspace.join([await office.workspace.open(id)]);
+  const key = keyId(office.identity.computer?.keys.publicKeys as never);
+  expect((await laptop.workspace.open(id)).state.members.map(({ keys }) => keyId(keys))).toContain(key);
+  const back = await newKeys(laptop);
+  server.db.restores.open(id);
+  const restore = new Restore(back.workspace);
+  const found = (await restore.view()).projects.find((each) => each.id === id);
+  expect(found).toMatchObject({ formerOwner: true, computers: [] });
+  // Whatever the page sends
+  const closed = await restore.close(id, { head: found?.head as ReviewedHead, confirmOwner: true, computers: [key] });
+  expect(closed.state.members.map(({ keys }) => keyId(keys))).toEqual([keyId(back.identity.computer?.keys.publicKeys as never)]);
+});
+
+it('Projektschlüssel im anderen Verlauf aufgegeben: removes what nobody can read there, but no ticket was deleted by that', async () => {
+  const laptop = await setUp();
+  const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
+  const { id } = project;
+  const ticket = await project.createTicket({ title: 'First epoch' });
+  await saveDraft(project, ticket, { title: 'Draft', html: '<p>x</p>' });
+  const own = project.state.members;
+  await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+  await project.setMembers(own);
+  await project.createTicket({ title: 'Second epoch' });
+  const back = await newKeys(laptop);
+  const { store } = back.workspace;
+  const backup = server.backup();
+  const whole = store.read(`projects/${id}.keys.json`) as { epoch: number }[];
+  (server.db as unknown as { db: Database.Database }).db.prepare('DELETE FROM sealed_keys WHERE epoch = 1').run();
+  store.write(`projects/${id}.keys.json`, whole.filter(({ epoch }) => epoch !== 1));
+  const first = new Restore(back.workspace);
+  const found = (await first.view()).projects.find((each) => each.id === id);
+  await first.close(id, { head: found?.head as ReviewedHead, confirmOwner: true, acceptLost: true });
+  const other = storedIn(store, id);
+
+  // The backup still has the key, and a computer without a copy looks at both
+  server.replaceAndRun(backup);
+  const again = await enter('new', back.factors);
+  await again.workspace.api.call('POST', `/restore/projects/${id}/entries`, { entries: other.slice(0, -2) });
+  const { head } = (await new Restore(again.workspace).status()).projects.find((each) => each.id === id) ?? {};
+  expect(head?.seq).toBe(other.length - 2);
+  const restore = new Restore(again.workspace);
+  await restore.close(id, { head: (await restore.view()).projects.find((each) => each.id === id)?.head as ReviewedHead, confirmOwner: true });
+  await again.workspace.api.call('POST', `/restore/projects/${id}/entries`, { entries: other });
+  const both = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+  expect(both.histories).toHaveLength(2);
+  expect(both.orders).toEqual([]);
+  // The removal stays in force. Texts go into the new board, but the file cannot. That has to be said
+  expect(both.missing).toMatchObject([{ ticketId: ticket, kind: 'draft.save' }]);
+  await expect(restore.close(id, { head: both.head as ReviewedHead })).rejects.toThrow(/Content is missing/);
+  const closed = await restore.close(id, { head: both.head as ReviewedHead, acceptLost: true });
+  expect([...closed.state.tickets.values()].map(({ texts }) => texts['title'])).toEqual(['First epoch', 'Second epoch']);
 });

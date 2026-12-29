@@ -8,7 +8,8 @@ import { Rescue } from '../src/rescue.js';
 import { Restore, type ProjectRestore } from '../src/restore.js';
 import { submit } from './forge.js';
 import { contentOf, damageEntry, loseBlocks, storedIn } from './losing.js';
-import type { Entry } from '../../src/e2e/entry.js';
+import { randomUUID } from 'node:crypto';
+import { entryHash, signEntry, type Admin, type Entry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { TestServer } from './server.js';
 
@@ -234,4 +235,61 @@ it('Neuer Rechner: says that it has no copy of its own from before the restore',
   await fresh.refresh();
   expect(fresh.store.projectIds()).toContain(id);
   expect((await new Restore(fresh).view()).withoutCopy).toBe(true);
+});
+
+describe('what changes between looking and signing', () => {
+  it('Inhalt erst beim letzten Lesen verschwiegen: nothing is signed, and the content is still there', async () => {
+    const ticket = await add('A');
+    owner = await server.restore(server.backup(), owner);
+    const project = await owner.open(id);
+    const blocks = new Set(contentOf(project, ({ objectId }) => objectId === ticket));
+    const view = await projectOf();
+    expect(view.missing).toEqual([]);
+    let reads = 0;
+    server.tamper = (req, answer): unknown => {
+      if (req.method !== 'GET' || !req.path.endsWith('/entries') || req.query['after'] !== '0' || ++reads === 1) return answer;
+      return { ...answer, entries: answer.entries.map((stored: StoredEntry) => ({ ...stored, blocks: stored.blocks.map((data, index) => (blocks.has(stored.entry.blocks[index]?.id as string) ? null : data)) })) };
+    };
+    await expect(closeAnyway(view)).rejects.toThrow(/holds back content/);
+    expect(reads).toBe(2);
+    server.tamper = undefined;
+    expect(server.db.e2e.entries(id, 0).some(({ entry }) => entry.admin?.close !== undefined)).toBe(false);
+    await closeAnyway(await projectOf());
+    expect((await owner.open(id)).state.tickets.get(ticket)?.texts['title']).toBe('A');
+  });
+
+  it('Anderer Verlauf gewählt, während sich etwas geändert hat: the choice is only for what was shown', async () => {
+    const backup = server.backup();
+    await add('Only here');
+    const other = storedIn(owner.store, id);
+    owner.store.shorten(id, 1, () => undefined);
+    owner = await server.restore(backup, owner);
+    owner = new Workspace(owner.identity, server.store('other'));
+    await submit(owner, await owner.open(id), { admin: { project: { step: 'delete' } } }).catch(() => undefined);
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: other });
+    const { set, projects } = await restore().view();
+    const [{ head, histories }] = projects as [ProjectRestore];
+    const hash = histories[0]?.hash as string;
+    const chosen = { set, head: head?.hash ?? '' };
+    await expect(restore().choose(id, hash, [], { ...chosen, set: 'another backup' })).rejects.toThrow(/was changed since/);
+    await expect(restore().choose(id, hash, [], { ...chosen, head: 'a'.repeat(64) })).rejects.toThrow(/was changed since/);
+    await restore().choose(id, hash, [], chosen);
+  });
+});
+
+it('Projekt ohne gewählten Anfang, Schlüssel verschwiegen: nothing can be chosen', async () => {
+  const backup = server.backup();
+  const made = await owner.create('After the backup', '', DEFAULT_COLUMNS);
+  const [stored] = storedIn(owner.store, made.id) as [StoredEntry];
+  const { projectId, epoch, time, blocks, admin } = stored.entry;
+  const twin = { entry: signEntry({ seq: 0, hash: '' }, { projectId, epoch, time, blocks, operationId: randomUUID(), admin: admin as Admin }, owner.identity.keys), blocks: stored.blocks };
+  owner = await server.restore(backup, owner);
+  await owner.api.call('POST', `/restore/projects/${made.id}/entries`, { entries: [stored, twin] });
+  const find = async (): Promise<ProjectRestore> => (await restore().view()).projects.find((each) => each.id === made.id) as ProjectRestore;
+  expect(await find()).toMatchObject({ head: null, withheld: false, histories: [{}, {}] });
+  answers('GET', '/aside', (answer) => ({ ...answer, keys: [] }));
+  expect(await find()).toMatchObject({ withheld: true, histories: [], stuck: null, problem: expect.stringMatching(WITHHELD) as unknown });
+  await expect(restore().choose(made.id, entryHash(twin.entry))).rejects.toThrow(WITHHELD);
+  server.tamper = undefined;
+  await restore().choose(made.id, entryHash(twin.entry));
 });

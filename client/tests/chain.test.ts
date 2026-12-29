@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { blockHash } from '../../src/e2e/block.js';
+import { signEntry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { generateKeyPair } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
@@ -91,4 +93,25 @@ it('opens the entries from one on, with the state after each', () => {
   const steps = chain.steps((entry) => owner.store.blocks(project.id, { entry }), new Map([[1, keyOf(project)]]), 1);
   expect(steps.map(({ entry, access, content }) => [entry.seq, access.head.seq, content !== 'gone' && 'changes' in content])).toEqual([[2, 2, true], [3, 3, true]]);
   expect(chain.steps(() => [], new Map()).map(({ content }) => content)).toEqual(['gone', 'gone', 'gone']);
+});
+
+it('refuses content that is no whole block, although it is the one that was signed', () => {
+  const head = { seq: 0, hash: '' };
+  const [first] = storedIn(owner.store, project.id) as [StoredEntry];
+  const blocks = [Buffer.from('a'), Buffer.from('b')];
+  const { projectId, epoch, time, operationId, admin } = first.entry;
+  const entry = signEntry(head, { projectId, epoch, time, operationId, blocks: blocks.map((data, index) => ({ id: String(index).repeat(64), hash: blockHash(data) })), ...(admin === undefined ? {} : { admin }) }, owner.identity.keys);
+  expect(() => parseStored({ entry, blocks })).toThrow(/not the ones that were signed/);
+  expect(parseStored({ entry, blocks: [null, null] }).blocks).toEqual([null, null]);
+});
+
+it('refuses the same operation twice, as the server does, also after going back', () => {
+  const chain = start().with(project.entries);
+  const next = forged(owner, project, { changes: [{ head: { kind: 'comment.create', objectId: randomUUID(), parentId: ticket }, content: { body: 'x' } }] }).entry;
+  const { projectId, epoch, time, blocks } = next;
+  const twice = signEntry(chain.head, { projectId, epoch, time, blocks, operationId: project.entries[2]?.operationId as string }, owner.identity.keys);
+  expect(chain.extended([twice])).toMatchObject({ problem: { error: expect.objectContaining({ message: 'An operation is there twice' }) as unknown } });
+  const before = chain.until(2);
+  const again = signEntry(before.head, { projectId, epoch, time, blocks, operationId: twice.operationId }, owner.identity.keys);
+  expect(before.extended([again]).problem).toBeUndefined();
 });

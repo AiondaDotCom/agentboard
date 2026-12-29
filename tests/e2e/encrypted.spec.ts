@@ -1252,10 +1252,11 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   ] };
   const sent: { route: string; body: any }[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
   let disputed: string[] = [];
+  let keyless: string[] = [];
   await page.route('**/api/local/owner/restore**', async (route) => {
     const request = route.request();
     const wanted = request.url().split('/restore')[1] ?? '';
-    if (request.method() === 'GET') { await route.fulfill({ json: wanted === '/status' ? { open: 2, agents: 2, targets: 1, unknown: 0, disputed, state: 'same' } : wanted.endsWith('/unchecked') ? unchecked : view }); return; }
+    if (request.method() === 'GET') { await route.fulfill({ json: wanted === '/status' ? { open: 2, agents: 2, targets: 1, unknown: 0, disputed, keyless, state: 'same' } : wanted.endsWith('/unchecked') ? unchecked : view }); return; }
     sent.push({ route: wanted, body: request.postDataJSON() });
     if (wanted.endsWith('/rescue')) await route.fulfill({ json: { id: 'n9' } });
     else if (wanted === '/finish') await route.fulfill({ json: { open: true } });
@@ -1380,7 +1381,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   expect(sent).toHaveLength(5);
   await content.getByRole('checkbox', { name: /^All changes after/ }).press('Space');
   await before.press('Enter');
-  await expect.poll(() => sent[5]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('0'), orders: [] } });
+  await expect.poll(() => sent[5]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('0'), orders: [], set: 'restored', head: hash('a') } });
 
   // Several deletions in a row: those before the first one that is not remembered can stay
   const single = view.projects;
@@ -1396,7 +1397,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await shoot(page, 'restore-7-steps', true);
   await steps.getByRole('checkbox', { name: 'All later changes no longer count.' }).press('Space');
   await steps.getByRole('button', { name: 'Go on from the state before' }).press('Enter');
-  await expect.poll(() => sent[6]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('7'), orders: [hash('e')] } });
+  await expect.poll(() => sent[6]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('7'), orders: [hash('e')], set: 'restored', head: hash('a') } });
   sent.pop();
   view.projects = single;
 
@@ -1448,6 +1449,25 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await decisions.last().press('Space');
   await submit.press('Enter');
   await expect.poll(() => changed).toEqual([{ confirmed: [], head: project.head, orders: [hash('f'), hash('e')] }]);
+
+  // Only a project key is gone, without a restore: the owner keys cannot be changed there before that is decided
+  const keyOnly = { ...project, open: false, disputed: false, histories: [{ ...project.histories[0], orders: [], disputed: [], changes: [] }], gaps: [], missing: [], orders: [], onlyHere: null, back: null };
+  view.projects = [keyOnly] as unknown as typeof view.projects;
+  [disputed, keyless] = [[], ['p1']];
+  await page.evaluate(() => { localStorage.clear(); });
+  await page.goto(`${board}/restore.html#1`);
+  await page.reload();
+  await expect(page.locator('#title')).toHaveText('Missing project key');
+  await expect(content).toContainText('A project key is gone on the server and on this computer');
+  await expect(content).not.toContainText('Something was deleted for good');
+  await expect(content).not.toContainText('what was deleted');
+  await shoot(page, 'restore-11-key', true);
+  await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
+  await expect(question).toHaveText('Is this your project?');
+  view.projects = [{ ...keyOnly, disputed: true, histories: [project.histories[0]] }] as unknown as typeof view.projects;
+  await page.reload();
+  await expect(question).toHaveText('Was this deleted for good by you?');
+  await expect(keys).toHaveCount(0);
 
   // The server keeps something back that this computer has: nothing can be finished
   const problem = 'The server does not show everything this computer has, although it was handed over. Do not finish anything: it would be lost, or what you have deleted would be back. Look again later, and check the server if this stays';

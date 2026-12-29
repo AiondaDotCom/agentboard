@@ -126,14 +126,19 @@ export interface Decision {
  */
 export type ReviewedHead = ChainHead & { readonly review: string };
 
+/** The data set, and the end of the history on the server, or empty: what the owner had in front of them. */
+export interface Shown { readonly set: string; readonly head: string }
+
 interface History { readonly tip: string; readonly chain: Chain; readonly board: BoardState; readonly changes: readonly ChangeView[] }
 /** `tickets`: what it deletes for good, as far as somebody can still read that. */
 interface Order { readonly entry: Entry; readonly certain: boolean; readonly tickets: ReadonlySet<string> }
 interface Loaded {
   /** Without anything this computer has. */
   readonly missing: RestoreProject['missing'];
-  /** Removed for good in any of the histories. Not lost, although it is missing. */
+  /** Removed in any of the histories. The server carries that out in all of them. */
   readonly gone: ReadonlySet<string>;
+  /** Of these, what was only given up in another history because its project key was missing there. Texts that are still here go into the new board, files are lost. */
+  readonly givenUp: ReadonlySet<string>;
   readonly withheld: boolean;
   readonly chain: Chain;
   readonly steps: readonly Step[];
@@ -162,6 +167,7 @@ const OUTDATED = 'This project still belongs to earlier owner keys. Change it fi
 const DISPUTED = 'This history contains deletions for good, or a finished restore, signed with a former owner key. They may be forged. Confirm each of them, or continue with another history';
 const WITHHELD = 'The server does not show everything this computer has, although it was handed over. Do not finish anything: it would be lost, or what you have deleted would be back. Look again later, and check the server if this stays';
 const CHANGED = 'The project was changed since you looked at it. Look at it again';
+const CONTENT_WITHHELD = 'The server holds back content and does not say so. Nothing was finished. Look at the project again, and check the server if this stays';
 const KEY_WITHHELD = 'The server holds back a project key and does not say so. Nothing was finished. Look at the project again, and check the server if this stays';
 
 /** Somebody with a former owner key can delete for good without any backup, too, and a project key can be gone. */
@@ -182,6 +188,8 @@ const recommended = (histories: readonly History[]): History => histories.reduce
   const [x, y] = [a, b].map((each) => each.board.closing?.number ?? 0) as [number, number];
   return y > x || (y === x && b.chain.entries.length > a.chain.entries.length) ? b : a;
 });
+/** The whole board comes with it, so its removals name what nobody can read any more, and not a ticket that was deleted. */
+const isWritten = ({ admin }: Entry): boolean => admin?.close !== undefined || admin?.owner === true;
 const closingOf = ({ admin }: Entry): NonNullable<Entry['admin']>['close'] => admin?.close;
 
 /**
@@ -262,7 +270,8 @@ export class Restore {
     if (status.head === null) {
       const stuck = await this.stuck(status.id);
       const withheld = !stuck.givenUp && await this.isWithheld(status.id);
-      const histories = withheld ? [] : await this.beginnings(status.id);
+      const { histories, isKeyLacking } = withheld ? { histories: [], isKeyLacking: false } : await this.beginnings(status.id);
+      if (isKeyLacking) return { view: { ...empty, problem: WITHHELD, withheld: true }, agents: [] };
       if (histories.length > 0) return { view: { ...empty, problem: null, name: histories[0]?.board.texts['name'] ?? status.id, histories: this.beginningViews(histories) }, agents: [] };
       return { view: { ...empty, problem: withheld ? WITHHELD : UNCHECKABLE, withheld, stuck: withheld ? null : stuck }, agents: [] };
     }
@@ -304,7 +313,8 @@ export class Restore {
         const split = Math.max(0, ...histories.filter(({ chain: { entries } }) => entries[entry.seq - 1] === entry).map(({ chain: { entries } }) => commonOf(entries, main)));
         return { hash: entryHash(entry), seq: entry.seq, project: entry.admin?.project?.step === 'purge', certain, tickets: [...tickets].map((id) => ({ id, title: nameOf(id), changedLater: later(id, split) })) };
       }),
-      computers: state.members.filter((member) => member.computer === true).map(({ keys, agentId, name }) => ({
+      // Those of former keys have to be set up again, see `Project.changeOwner`
+      computers: isOutdated ? [] : state.members.filter((member) => member.computer === true).map(({ keys, agentId, name }) => ({
         key: keyId(keys), id: agentId, name, fingerprint: fingerprint(keys), own: computer !== undefined && keyId(computer.keys.publicKeys) === keyId(keys),
       })),
       // Also who becomes a member without having been one
@@ -319,20 +329,22 @@ export class Restore {
   }
 
   /** Complete histories of a project of which none counts on the server. The backup does not have it, or only damaged. */
-  private async beginnings(id: string): Promise<History[]> {
+  private async beginnings(id: string): Promise<{ histories: History[]; isKeyLacking: boolean }> {
     const { api, workspace: { identity } } = this;
     const given = await serverAside(api, id);
-    const { others, keys } = new OwnCopy(this.workspace, id).fill([], given.entries, given.keys);
+    const own = new OwnCopy(this.workspace, id);
+    const { others, keys } = own.fill([], given.entries, given.keys);
     const known = new Map(others.map((stored) => [entryHash(stored.entry), stored]));
     const all = others.map(({ entry }) => entry);
     const parents = new Set(all.map(({ prev }) => prev));
     const checked = checkTips(all, Chain.start(id, identity));
-    return [...known.keys()].filter((hash) => !parents.has(hash)).flatMap((tip): History[] => {
+    const histories = [...known.keys()].filter((hash) => !parents.has(hash)).flatMap((tip): History[] => {
       const entries: Entry[] = [];
       for (let next = known.get(tip)?.entry; next !== undefined; next = known.get(next.prev)?.entry) entries.push(next);
       const chain = checked(entries.reverse());
       return chain.entries.length === entries.length ? [{ tip, ...readHistory(chain, (hash) => known.get(hash)?.blocks ?? [], keys, identity), chain }] : [];
     });
+    return { histories, isKeyLacking: own.isKeyLacking(histories.map(({ chain }) => chain), given.keys) };
   }
 
   private beginningViews(histories: readonly History[]): HistoryView[] {
@@ -361,6 +373,8 @@ export class Restore {
     const { entries: main, keys } = await serverEntries(api, id);
     const given = await serverAside(api, id);
     const chain = Chain.start(id, identity).with(main.map(({ entry }) => entry));
+    // What is missing and which histories there are was said about this one
+    if (status.head !== null && chain.states[status.head.seq - 1]?.head.hash !== status.head.hash) throw new BoardRuleError('changed', CHANGED);
     const { others, missing, withheld: isLacking } = own.combine(chain, main, given.entries, status.missing);
     const filled = own.fill(main, others, [...keys, ...given.keys]);
     const known = new Map([...filled.others, ...filled.counted].map((stored) => [entryHash(stored.entry), stored]));
@@ -389,6 +403,10 @@ export class Restore {
     const { board: state } = first;
     // The server carries out what any confirmed history has removed, whichever one goes on
     const gone = new Set(histories.filter((each) => !each.chain.isOutdated).flatMap((each) => [...each.chain.access.removed]));
+    const givenUp = new Set(histories.flatMap((each) => each.chain.entries.flatMap(({ admin }) => {
+      const epochs = new Set(admin?.lostEpochs);
+      return epochs.size === 0 ? [] : (admin?.remove?.blocks ?? []).filter((block) => !state.removed.has(block) && epochs.has(each.chain.entries[(each.chain.placeOf(block)?.seq ?? 0) - 1]?.epoch ?? 0));
+    })));
     const isGone = histories.some((each) => each.chain.access.purged && !each.chain.isOutdated);
     const withheld = isLacking || (!isGone && own.isKeyLacking(histories.slice(1).map((each) => each.chain), [...keys, ...given.keys]));
 
@@ -400,7 +418,7 @@ export class Restore {
       const found = opened.get(entryHash(entry));
       const named = found === undefined ? [] : changesIn(found).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId);
       // With them go entries that never counted. Only if nothing can be read, the blocks have to say it
-      return new Set(named.length > 0 ? named : entry.admin?.close !== undefined ? [] : (entry.admin?.remove?.blocks ?? []).flatMap((block) => ticketOfBlock.get(block) ?? []));
+      return new Set(named.length > 0 ? named : isWritten(entry) ? [] : (entry.admin?.remove?.blocks ?? []).flatMap((block) => ticketOfBlock.get(block) ?? []));
     };
     const orders = new Map<string, Order>();
     const add = (entry: Entry, certain: boolean): void => {
@@ -410,7 +428,7 @@ export class Restore {
       const tickets = ticketsOf(entry);
       const isProject = entry.admin?.project?.step === 'purge';
       const isOpen = (block: string): boolean => chain.placeOf(block) !== undefined && !state.removed.has(block);
-      if (!isProject && ![...tickets].some((ticket) => chain.isOutdated || !isPurgedIn(state, ticket)) && !(tickets.size === 0 && entry.admin?.close === undefined && entry.admin?.remove?.blocks.some(isOpen) === true)) return;
+      if (!isProject && ![...tickets].some((ticket) => chain.isOutdated || !isPurgedIn(state, ticket)) && !(tickets.size === 0 && !isWritten(entry) && entry.admin?.remove?.blocks.some(isOpen) === true)) return;
       orders.set(hash, { entry, tickets, certain: certain || orders.get(hash)?.certain === true });
     };
     // A former key counts only up to the transition, and the end of such a history shows the current one
@@ -422,7 +440,7 @@ export class Restore {
     const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
     const name = state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
     return {
-      missing, gone, withheld, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
+      missing, gone, givenUp, withheld, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
       nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
     };
   }
@@ -472,14 +490,17 @@ export class Restore {
     await this.workspace.directory.sign({}, {}, { [source]: { as: 'target', of: target } });
   }
 
-  /** Another history goes on, or the last entry before the first disputed decision the owner refuses, that is not in `confirmed`. It only counts for the clients with the closing entry. */
-  async choose(id: string, hash: string, confirmed: readonly string[] = []): Promise<void> {
+  /** Another history goes on, or the last entry before the first disputed decision the owner refuses, that is not in `confirmed`. It only counts for the clients with the closing entry. `shown`: refused if anything else is there by now. */
+  async choose(id: string, hash: string, confirmed: readonly string[] = [], shown?: Shown): Promise<void> {
     const { set, projects } = await this.status();
     const found = projects.find((project) => project.id === id);
     if (found === undefined) throw new BoardRuleError('not_found', 'Project not found');
+    if (shown !== undefined && (shown.set !== set || shown.head !== (found.head?.hash ?? ''))) throw new BoardRuleError('changed', CHANGED);
     if (found.head === null) {
       if (await this.isWithheld(id)) throw new BoardRuleError('invalid', WITHHELD);
-      const beginning = (await this.beginnings(id)).find(({ tip }) => tip === hash);
+      const { histories, isKeyLacking } = await this.beginnings(id);
+      if (isKeyLacking) throw new BoardRuleError('invalid', WITHHELD);
+      const beginning = histories.find(({ tip }) => tip === hash);
       if (beginning === undefined) throw new BoardRuleError('changed', 'This history is not there any more. Look at the project again');
       if (!this.disputed(beginning.chain.entries).every((entry) => confirmed.includes(entryHash(entry)))) throw new BoardRuleError('invalid', DISPUTED);
       await this.api.call('PUT', route`/restore/projects/${id}/choice`, { hash, set, head: '' });
@@ -549,12 +570,15 @@ export class Restore {
     // Also those that cannot be named, so that none of their clients follows by itself
     const closings = [...histories.flatMap((each) => each.chain.entries), ...pieces.flat().map(({ entry }) => entry).filter((entry) => this.isFromOwner(entry))];
     const number = closings.reduce((most, entry) => Math.max(most, closingOf(entry)?.number ?? 0), 0) + 1;
-    const members = state.purged ? [] : this.membersOf(state, agents, computers);
+    const members = state.purged ? [] : this.membersOf(state, agents, isFormer ? [] : computers);
     await this.workspace.readAgain(id, async (project) => {
       // Another answer of the server than the one before
       if (project.state.head.hash !== head.hash) throw new BoardRuleError('changed', CHANGED);
       // Named as missing or given: otherwise every other client would find out only after the signature
       if (!state.purged && !isGone && project.unopened().some((epoch) => !epochs.includes(epoch))) throw new BoardRuleError('invalid', KEY_WITHHELD);
+      // The same for content, which would be written down as gone without a word
+      const named = new Set([...missing.blocks.map((block) => block.id), ...gone]);
+      if (!state.purged && !isGone && project.unexplained.some((block) => !named.has(block))) throw new BoardRuleError('invalid', CONTENT_WITHHELD);
       // The change to the new keys comes first and names the lost ones already
       if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs);
       // Nothing but this change may have come in between
@@ -650,8 +674,10 @@ export class Restore {
  * yet, every other list without a former member has removed it on purpose.
  */
 export function forgottenAgents({ store }: Workspace, known: readonly { readonly id: string }[]): { id: string; name: string }[] {
-  const found = new Map<string, string>();
+  const all = new Map<string, string>();
   for (const id of store.projectIds()) {
+    // Removed from one project, it can still belong to another
+    const found = new Map<string, string>();
     let before: readonly Member[] = [];
     for (const { admin } of store.entries(id)) {
       const list = admin?.access;
@@ -660,9 +686,10 @@ export function forgottenAgents({ store }: Workspace, known: readonly { readonly
       for (const { agentId, name, computer } of list.members) if (computer !== true) found.set(agentId, name);
       before = list.members;
     }
+    for (const [agentId, name] of found) all.set(agentId, name);
   }
-  for (const { id } of known) found.delete(id);
-  return [...found].map(([id, name]) => ({ id, name }));
+  for (const { id } of known) all.delete(id);
+  return [...all].map(([id, name]) => ({ id, name }));
 }
 
 /** Projects that wait for the owner after a restore, also those the server does not know any more, whatever else is open. */
@@ -674,10 +701,11 @@ export async function waitingProjects(workspace: Workspace): Promise<Set<string>
 }
 
 /** What is known about the missing blocks, by change. Blocks without content do not matter to anybody. */
-function missingViews({ missing, gone, steps, nameOf }: Pick<Loaded, 'missing' | 'gone' | 'steps' | 'nameOf'>): MissingView[] {
+function missingViews({ missing, gone, givenUp, steps, nameOf }: Pick<Loaded, 'missing' | 'gone' | 'givenUp' | 'steps' | 'nameOf'>): MissingView[] {
   const found = new Map<string, MissingView>();
-  for (const { id, seq } of missing.blocks) {
-    if (gone.has(id)) continue;
+  const files = steps.flatMap(({ entry: { seq }, content }) => (content === 'gone' || !('changes' in content) ? [] : content.changes.flatMap(({ file }) => (file?.blocks ?? []).filter((id) => givenUp.has(id)).map((id) => ({ id, seq })))));
+  for (const { id, seq } of [...missing.blocks, ...files]) {
+    if (gone.has(id) && !givenUp.has(id)) continue;
     const step = steps[seq - 1];
     const about = { seq, time: new Date(step?.entry.time ?? 0).toISOString() };
     if (step === undefined || step.content === 'gone' || !('changes' in step.content)) {
