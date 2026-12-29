@@ -175,7 +175,9 @@ describe('behind a proxy that reads everything', () => {
     await expect.poll(() => titles(theirs), { timeout: 5000 }).toEqual(['Unique title', 'Second title']);
     stop();
     const everything = proxy.seen.join('\n');
-    for (const secret of [owner.identity.credential, project.id, '/api', 'graphql', 'encryptedEntryAdded', 'title']) expect(everything).not.toContain(secret);
+    // Long enough, or with characters that Base64 does not have: "/api" alone also turns up in ciphertext by chance
+    for (const secret of [owner.identity.credential, project.id, '/api/e2e', 'graphql', 'encryptedEntryAdded', 'Unique title', 'Second title']) expect(everything).not.toContain(secret);
+    expect(everything).not.toMatch(/title\\?"/);
   });
 
   it('is noticed when it answers itself', async () => {
