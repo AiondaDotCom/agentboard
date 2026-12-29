@@ -43,7 +43,8 @@ export class ProjectDirectoryService {
       // New keys of the owner start with new numbers
       if (current?.owner === directory.owner && directory.version <= current.version) throw new OutdatedDirectoryError('The project directory was changed in the meantime');
       if (current !== undefined && downgraded(current, directory).length > 0) throw new ValidationError('An encrypted project cannot become readable again, and a deleted one cannot come back');
-      if (current !== undefined && takenBack(current, directory).length > 0) throw new ValidationError('What was decided about a project after a restore stays decided');
+      // Whoever stole the earlier keys of the owner could have decided anything
+      if (current?.owner === directory.owner && takenBack(current, directory).length > 0) throw new ValidationError('What was decided about a project after a restore stays decided');
       const deleted = Object.keys(directory.projects).filter((id) => directory.projects[id] === 'deleted' && current?.projects[id] !== 'deleted');
       if (deleted.some((id) => this.db.getProject(id) !== undefined || this.db.getDeletedProject(id) !== undefined)) throw new ConflictError('This project is still there. It counts as deleted only once it was removed for good');
       for (const [id, decision] of Object.entries(directory.decided ?? {})) {

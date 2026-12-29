@@ -120,6 +120,17 @@ describe('decisions after a restore', () => {
     expect(Object.keys(parseDirectory(decided({ [b]: none, [a]: none, [c]: none })).decided ?? {})).toEqual([a, b, c]);
   });
 
+  it('end with the keys that signed them, unlike what is encrypted: a thief could have decided anything', async () => {
+    const none: Decided = { as: 'uncheckable', of: null };
+    const known = { [a]: 'encrypted' } as const;
+    expect((await put(signed({ ...directory(5, known), decided: { [b]: none } }))).status).toBe(200);
+    expect((await put(signed(directory(6, known)))).status).toBe(400);
+    vi.spyOn(service.e2e, 'requireOwner').mockReturnValue(stranger.publicKeys);
+    expect((await put(signed(directory(1, {}, stranger), stranger))).status).toBe(400);
+    expect((await put(signed(directory(1, known, stranger), stranger))).status).toBe(200);
+    vi.restoreAllMocks();
+  });
+
   it('stay, except that the owner can choose another target', () => {
     const uncheckable: Decided = { as: 'uncheckable', of: null };
     const givenUp = (of: string): Decided => ({ as: 'givenUp', of });

@@ -155,22 +155,29 @@ describe('a server that cheats with attachments', () => {
   };
   const first = ({ tickets }: TakeoverSource): SourceTicket => tickets.find(({ id }) => id === ticketId) as SourceTicket;
 
+  // Each file is read before the first entry, for the transfer and for the comparison
   it('is noticed when it exchanges the HTML of a draft', async () => {
-    during((answer) => { answer.html = '<p>other</p>'; }, (req) => isFile(req) && !req.originalUrl.includes('/screenshots/'), 1);
+    during((answer) => { answer.html = '<p>other</p>'; }, (req) => isFile(req) && req.originalUrl.includes(draftId) && !req.originalUrl.includes('/screenshots/'), 2);
     await notReleased(new RegExp(`HTML draft ${draftId} differs`));
   });
 
   it('is noticed when it exchanges the bytes of a screenshot', async () => {
     const other = new PNG({ width: 390, height: 200 });
     other.data.fill(200);
-    during((answer) => { answer.png_base64 = PNG.sync.write(other).toString('base64'); }, (req) => req.originalUrl.includes(shotId), 1);
+    during((answer) => { answer.png_base64 = PNG.sync.write(other).toString('base64'); }, (req) => req.originalUrl.includes(shotId), 2);
     await notReleased(new RegExp(`screenshot ${shotId} differs`));
   });
 
   it('is stopped before the owner signs something that is no image', async () => {
-    during((answer) => { answer.png_base64 = Buffer.from('<svg onload="alert(1)">').toString('base64'); }, (req) => req.originalUrl.includes(shotId), 1);
+    during((answer) => { answer.png_base64 = Buffer.from('<svg onload="alert(1)">').toString('base64'); }, (req) => req.originalUrl.includes(shotId), 2);
     await notReleased(/png/i);
     expect((await taken()).state.pending).toEqual([]);
+    // Or even before the old project is locked
+    await takeOver().reject();
+    during((answer) => { answer.png_base64 = 'AAAA'; }, (req) => req.originalUrl.includes(shotId), 1);
+    await expect(takeOver().run()).rejects.toThrow(/png/i);
+    server.tamper = undefined;
+    expect((await owner.refresh()).some(({ state }) => state.takeover?.status === 'running')).toBe(false);
   });
 
   it.each<[string, (source: TakeoverSource) => void, RegExp]>([

@@ -23,10 +23,18 @@ function sizeOf({ kind, texts, values, order, file }: PlannedItem): { blocks: nu
   return { blocks, head: HEAD_BYTES + POSITION_BYTES * blocks };
 }
 
-/** `all` are all items of the takeover, `open` those that are not written yet: after an interruption, the entries keep their size. */
-export function mixed(all: readonly PlannedItem[], open: readonly PlannedItem[], seed: string): Parts {
-  const largest = Math.max(TAKEOVER_BLOCKS, ...all.map((item) => { const { blocks, head } = sizeOf(item); return blocks + blocksFor(head); }));
-  const count = paddedCount(largest);
+/** Blocks of every entry, also of the first one with these texts. */
+export function countFor(all: readonly PlannedItem[], start: Readonly<Record<string, unknown>> = {}): number {
+  const first = blocksFor(Buffer.byteLength(JSON.stringify(start))) + 1;
+  return paddedCount(all.reduce((most, item) => { const { blocks, head } = sizeOf(item); return Math.max(most, blocks + blocksFor(head)); }, Math.max(TAKEOVER_BLOCKS, first)));
+}
+
+/**
+ * `all` are all items of the takeover, `open` those that are not written yet: after an interruption, the entries keep their size.
+ * `least` is the size of the first entry. Only what was added before the old project was locked can make the others larger.
+ */
+export function mixed(all: readonly PlannedItem[], open: readonly PlannedItem[], seed: string, least = 0): Parts {
+  const count = Math.max(countFor(all), least);
   const place = ({ kind, objectId }: PlannedItem): string => createHmac('sha256', Buffer.from(seed, 'hex')).update(`place:${kind}:${objectId}`).digest('hex');
   const shuffled = open.map((item) => ({ item, at: place(item) })).sort((a, b) => (a.at < b.at ? -1 : 1));
   const parts: PlannedItem[][] = [];

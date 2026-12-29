@@ -13,7 +13,7 @@ import { createProjectRoutes } from '../../../src/api/routes/projects.js';
 import { createHumanTicketRoutes, createTicketRoutes } from '../../../src/api/routes/tickets.js';
 import { createTicketTrashRoutes } from '../../../src/api/routes/trash.js';
 import { AgentboardDB } from '../../../src/db/database.js';
-import type { Admin, Entry } from '../../../src/e2e/entry.js';
+import { entryHash, type Admin, type Entry } from '../../../src/e2e/entry.js';
 import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
 import type { TakeoverSource } from '../../../src/e2e/takeover-source.js';
 import { EVENTS, pubsub } from '../../../src/graphql/pubsub.js';
@@ -313,7 +313,11 @@ describe('the old project', () => {
     expect(() => { service.createTicket(old.id, 'x'); }).toThrow(/read-only archive/);
     // In the trash as well
     db.deleteProject(old.id, null);
-    expect((await remove(person, { project_id: forge.projectId })).body).toEqual({ wiped: true, head: null });
+    // Only for the state that was compared: what was removed in the new one since could be left only here
+    const [, before, now] = db.e2e.entries(forge.projectId, 0).map(({ entry }) => entryHash(entry));
+    for (const head of [undefined, before]) expect((await remove(person, { project_id: forge.projectId, head })).status).toBe(409);
+    expect(db.getDeletedProject(old.id)).toBeDefined();
+    expect((await remove(person, { project_id: forge.projectId, head: now })).body).toEqual({ wiped: true, head: null });
     expect([db.getProject(old.id), db.getDeletedProject(old.id)]).toEqual([undefined, undefined]);
     expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(3);
   });

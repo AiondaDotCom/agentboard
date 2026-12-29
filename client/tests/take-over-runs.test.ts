@@ -27,8 +27,8 @@ const settled = async (): Promise<RunView> => {
 };
 const start = async (action: string): Promise<RunView> => { await call('POST', route, { action }); return settled(); };
 const answer = async (value: unknown): Promise<RunView> => {
-  const { question } = await settled();
-  expect((await call('POST', `${route}/answer`, { question: question?.number, value })).status).toBe(200);
+  const { id, question } = await settled();
+  expect((await call('POST', `${route}/answer`, { run: id, question: question?.number, value })).status).toBe(200);
   return settled();
 };
 const sources = async (): Promise<unknown> => (await call<unknown[]>('GET', '/api/local/takeovers')).body;
@@ -64,9 +64,9 @@ it('leads from the list to the deletion of the old project', async () => {
   // Another tab sees the same question, and an old answer does not count for the next one
   expect((await call('POST', route, { action: 'continue' })).body.question).toEqual(first.question);
   expect((await call('POST', route, { action: 'reject' })).status).toBe(409);
-  for (const value of ['x', ['unknown'], true]) expect((await call('POST', `${route}/answer`, { question: first.question?.number, value })).status).toBe(400);
+  for (const value of ['x', ['unknown'], true]) expect((await call('POST', `${route}/answer`, { run: first.id, question: first.question?.number, value })).status).toBe(400);
   const group = await answer(first.question?.options?.map(({ id }) => id));
-  expect((await call('POST', `${route}/answer`, { question: first.question?.number, value: [] })).status).toBe(409);
+  expect((await call('POST', `${route}/answer`, { run: first.id, question: first.question?.number, value: [] })).status).toBe(409);
   expect(group.question).toMatchObject({ kind: 'choose', text: { values: { group: 'web' } } });
   const begin = await answer(group.question?.options?.[0]?.id);
   expect(begin.question).toMatchObject({ kind: 'confirm', action: 'Start' });
@@ -82,7 +82,7 @@ it('leads from the list to the deletion of the old project', async () => {
   await start('delete');
   const secret = await answer(true);
   expect(secret.question).toMatchObject({ kind: 'secret' });
-  expect((await call('POST', `${route}/answer`, { question: secret.question?.number, value: '' })).status).toBe(400);
+  expect((await call('POST', `${route}/answer`, { run: secret.id, question: secret.question?.number, value: '' })).status).toBe(400);
   expect(await answer(null)).toMatchObject({ status: 'failed', messages: [{ text: 'Stopped. You can continue later.' }] });
   await start('delete');
   await answer(true);
@@ -90,6 +90,15 @@ it('leads from the list to the deletion of the old project', async () => {
   expect(done.messages.at(-1)?.text).toMatch(/^Deleted/);
   expect(JSON.stringify(done)).not.toContain(ADMIN_KEY);
   expect(await sources()).toEqual([]);
+});
+
+it('takes no answer to a question of an earlier run', async () => {
+  const first = await start('continue');
+  await answer(null);
+  const second = await start('continue');
+  expect(second.question).toEqual(first.question);
+  for (const run of [first.id, undefined]) expect((await call('POST', `${route}/answer`, { run, question: second.question?.number, value: [] })).status).toBe(409);
+  expect((await settled()).question).toEqual(second.question);
 });
 
 it('rejects, and knows what only the server claims', async () => {
@@ -121,12 +130,12 @@ it('ends when the board is locked, in a question and in the middle of the work',
 
   await start('continue');
   await answer([]);
-  const { question } = (await call('GET', route)).body;
+  const { id, question } = (await call('GET', route)).body;
   const append = server.service.e2e.append.bind(server.service.e2e);
   let entries = 0;
   vi.spyOn(server.service.e2e, 'append').mockImplementation((...args) => { entries++; return append(...args); });
   // Locked while the new project is being created
-  await call('POST', `${route}/answer`, { question: question?.number, value: true });
+  await call('POST', `${route}/answer`, { run: id, question: question?.number, value: true });
   await call('POST', '/api/local/door/lock');
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(entries).toBeLessThanOrEqual(1);

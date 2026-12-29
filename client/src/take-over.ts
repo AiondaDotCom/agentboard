@@ -1,18 +1,20 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { keyId } from '../../src/e2e/keys.js';
-import { BoardRuleError } from '../../src/e2e/board.js';
-import type { Member } from '../../src/e2e/entry.js';
+import { BoardRuleError, ORIGIN } from '../../src/e2e/board.js';
+import type { Decided } from '../../src/e2e/directory.js';
+import type { ChainHead, Member } from '../../src/e2e/entry.js';
 import { releaseTakeover } from '../../src/e2e/history.js';
 import { message, MessageError, type Message } from './message.js';
 import { readIfThere, readSource } from './only-there.js';
 import { listOf } from './owner-projects.js';
 import { ownValue } from './own-value.js';
-import type { Project, Workspace } from './project.js';
-import { attachmentIds, isSameFile, readFile, type PlannedItem, type SourceFile } from './take-over-attachments.js';
-import { mixed } from './take-over-parts.js';
-import { findRest, saveRest, type Files } from './take-over-rest.js';
-import { blockers, contestedGroups, holderOf, originOfProject, TakeoverPlan, type ProjectOrigin } from './take-over-plan.js';
+import { textOf, type Project, type Workspace } from './project.js';
+import { leftOut } from './save-copy.js';
+import { attachmentIds, filesIn, isSameFile, loadFiles, parse, readFile, type PlannedItem, type SourceFile } from './take-over-attachments.js';
+import { countFor, mixed } from './take-over-parts.js';
+import { findRest, saveRest, type Files, type Rest } from './take-over-rest.js';
+import { blockers, commentIds, contestedGroups, holderOf, newId, originOfProject, TakeoverPlan, type ProjectOrigin } from './take-over-plan.js';
 
 /** `label`: the name is a text of the program, which the board translates. */
 export interface Option { readonly id: string; readonly name: string; readonly label?: true }
@@ -49,6 +51,8 @@ function missingAgents({ state: { authors, members: present } }: Project): Messa
  */
 export class TakeOver {
   private projects: Project[] = [];
+  /** Checks what was saved from the old project once more, and adds what is missing. */
+  private saveAgain: (() => Promise<Project>) | undefined;
 
   constructor(private readonly workspace: Workspace, private readonly sourceId: string, private readonly dialog: Dialog) {}
 
@@ -91,8 +95,8 @@ export class TakeOver {
   /** Deletes the archive for good, with its history. */
   async deleteSource(askAdminKey: () => Promise<string>): Promise<void> {
     const project = await this.require('released');
-    const { deleted, purged } = project.state;
-    if (deleted !== null && !purged) throw new MessageError(message('The new project is in the trash. Restore it first, or its content would be gone'));
+    const { purged } = project.state;
+    requireVisible(project);
     // The last chance to notice that the server does not have everything
     const { hash } = await this.workspace.readAgain(project.id, ({ state }) => state.head);
     if (hash !== project.state.head.hash) throw new MessageError(message('The new project was changed in the meantime. Nothing was deleted. Start again.'));
@@ -100,21 +104,46 @@ export class TakeOver {
     this.dialog.say(message(purged ? 'This deletes the old project {old} for good, with its tickets, comments, drafts and its whole history. The new project {id} was already deleted for good, so nothing of it is left there.'
       : 'This deletes the old project {old} for good, with its tickets, comments, drafts and its whole history. Only the state at the takeover exists in the new project {id}.', { old: this.sourceId, id: project.id }), LEFT_BEHIND);
     // Always, also when it was decided before: a restored backup can have ended the write protection
-    const compared = await this.readIfThere();
-    if (compared !== null && !await this.settleRest(project, compared)) { this.dialog.say(message('Nothing was deleted.')); return; }
+    const compared = await this.compare(project);
+    if (!await this.settleRest(project, compared)) { this.dialog.say(message('Nothing was deleted.')); return; }
     if (!await this.dialog.confirm(message('Delete the old project for good? This cannot be undone'), 'Delete for good')) return;
     const adminKey = await askAdminKey();
-    if (JSON.stringify(await this.readIfThere()) !== JSON.stringify(compared)) throw new MessageError(message('The old project was changed since the comparison. Nothing was deleted. Start again to compare it once more.'));
-    const wiped = await project.deleteSource(adminKey);
+    const wiped = await this.deleteCompared(project, compared, adminKey);
     // If this does not work now, it is made up for with the next refresh
     await this.workspace.signDirectory();
     this.dialog.say(message(wiped ? 'Deleted for good.' : 'Deleted. The server was busy and removes the last traces from its database file later.'));
   }
 
+  /** Both projects as they are now, with every file of the old one. */
+  private async compare(project: Project): Promise<Compared> {
+    await project.sync();
+    const { head } = project.state;
+    const progress = (done: number, total: number): void => { this.dialog.progress(done, total); };
+    const source = await this.readIfThere();
+    const { read, digests } = await loadFiles(filesIn(source?.tickets ?? []), (file) => this.readFile(file), progress);
+    const files: Files = { read, progress };
+    const rest = source === null ? { project: [], tickets: [] } : await findRest(project, source, files);
+    return { head, source, files, rest, digest: createHash('sha256').update(JSON.stringify([source, digests, rest])).digest('hex') };
+  }
+
+  /** Compares once more. Work in the new project may go on meanwhile, as long as it takes nothing away. */
+  private async deleteCompared(project: Project, { digest }: Compared, adminKey: string): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      const now = await this.compare(project);
+      requireVisible(project);
+      if (now.digest !== digest) throw new MessageError(message('One of the two projects was changed since the comparison. Nothing was deleted. Start again to compare them once more.'));
+      await this.saveAgain?.();
+      try {
+        return await project.deleteSource(adminKey, now.head);
+      } catch (error) {
+        if (!(error instanceof BoardRuleError) || error.code !== 'changed' || attempt === 5) throw error;
+      }
+    }
+  }
+
   /** Names what the old project contains beyond the takeover, and lets the owner decide. False: nothing may be deleted. */
-  private async settleRest(project: Project, source: TakeoverSource): Promise<boolean> {
-    const files: Files = { read: (file) => this.readFile(file), progress: (done, total) => { this.dialog.progress(done, total); } };
-    const rest = await findRest(project, source, files);
+  private async settleRest(project: Project, { source, files, rest }: Compared): Promise<boolean> {
+    if (source === null) return true;
     if (rest.project.length + rest.tickets.length === 0) return true;
     this.dialog.say(
       message('The old project contains something the takeover does not have, or that cannot be compared. If it is new, a backup was probably restored and somebody has worked in the old project since:'),
@@ -130,13 +159,34 @@ export class TakeOver {
     if (choice === 'stop') return false;
     const kept = choice === 'save' ? all : choice === 'each' ? await this.chooseKept(all) : [];
     if (choice === 'save' || kept.length > 0) {
-      const saved = await saveRest(this.workspace, { ...source, tickets: kept }, files);
-      this.dialog.say(message('Saved in the new encrypted project {id}. Only you have access to it. Add the agents that are to work there', { id: saved.id }));
+      const { notes, pairs } = this.dependenciesOf(project, source, kept);
+      this.saveAgain = (): Promise<Project> => saveRest(this.workspace, { ...source, tickets: kept }, files, notes);
+      const saved = await this.saveAgain();
+      this.dialog.say(message('Saved in the new encrypted project {id}. Only you have access to it. Add the agents that are to work there', { id: saved.id }),
+        ...(pairs.length === 0 ? [] : [message('Some of these tickets depend on tickets that were not saved with them. A comment there names them: {pairs}', { pairs: pairs.join(', ') })]));
       if (kept.length === all.length) return true;
     }
     const lost = all.filter((ticket) => !kept.includes(ticket));
     if (lost.length > 0) this.dialog.say(message('You give up: {tickets}', { tickets: lost.map(({ id, title }) => `${id} "${title}"`).join(', ') }));
     return this.dialog.confirm(message('Give this up for good? It may exist nowhere else'), 'Give up');
+  }
+
+  /** What the saved tickets depend on and what stays behind. In the new project of the takeover it has another id. */
+  private dependenciesOf({ id: projectId, state }: Project, source: TakeoverSource, kept: readonly SourceTicket[]): { notes: Map<string, string>; pairs: string[] } {
+    const notes = new Map<string, string>();
+    const pairs: string[] = [];
+    const seed = (parse(textOf(state.texts[ORIGIN])) as ProjectOrigin | null)?.seed;
+    for (const ticket of kept) {
+      const others = leftOut({ ...source, tickets: kept }, ticket);
+      if (others.length === 0) continue;
+      const placeOf = (id: string): string => {
+        const taken = seed === undefined ? '' : newId(seed, 'ticket', id);
+        return state.tickets.has(taken) ? `${id} (${taken} in project ${projectId})` : id;
+      };
+      notes.set(ticket.id, `Depends on tickets that were not saved with it: ${others.map(placeOf).join(', ')}.`);
+      pairs.push(...others.map((id) => `${ticket.id} "${ticket.title}" → ${id} "${source.tickets.find((each) => each.id === id)?.title ?? ''}"`));
+    }
+    return { notes, pairs };
   }
 
   private async chooseKept(tickets: readonly SourceTicket[]): Promise<SourceTicket[]> {
@@ -154,7 +204,7 @@ export class TakeOver {
   private async find(isPurgedToo = false): Promise<Project | undefined> {
     if (this.workspace.identity.role !== 'owner') throw new BoardRuleError('forbidden', 'Only the owner can take over a project');
     this.projects = await this.workspace.refresh();
-    return [...this.projects, ...(isPurgedToo ? this.workspace.purged : [])].find(({ state: { takeover } }) => takeover?.source === this.sourceId && takeover.status !== 'rejected');
+    return targetOf([...this.projects, ...(isPurgedToo ? this.workspace.purged : [])], this.sourceId, this.workspace.directory.decided);
   }
 
   private async require(status: 'running' | 'released'): Promise<Project> {
@@ -183,7 +233,7 @@ export class TakeOver {
     this.dialog.say(message('"{name}" contains:', { name }), summary(source));
     const members = await this.chooseMembers(source);
     const ids = new Set(members.map((member) => member.agentId));
-    const plan = await this.plan(source, { id: this.sourceId, seed: randomBytes(32).toString('hex'), tickets: source.tickets.map((ticket) => ticket.id), attachments: source.tickets.flatMap(attachmentIds), groups: {} }, ids);
+    const plan = await this.plan(source, { id: this.sourceId, seed: randomBytes(32).toString('hex'), tickets: source.tickets.map((ticket) => ticket.id), attachments: source.tickets.flatMap(attachmentIds), comments: source.tickets.flatMap(commentIds), groups: {} }, ids);
     this.dialog.say(
       message('Make a backup of the server first, and check that it can be restored.'),
       message('The old project becomes read-only for everyone until you release or reject the takeover.'),
@@ -195,7 +245,21 @@ export class TakeOver {
       LEFT_BEHIND,
     );
     if (!await this.dialog.confirm(message('Make the old project read-only and start?'), 'Start')) { this.dialog.say(message('Nothing was changed.')); return null; }
-    return this.workspace.create(name, description, plan.columns(), members, { source: this.sourceId, origin: JSON.stringify(plan.origin) });
+    const items = await this.withFiles(plan.items(), 1);
+    if (plan.isTooLarge(plan.boardOf(items, this.workspace.identity.owner))) throw new MessageError(message('It has more than one encrypted project can hold. Delete old tickets for good first'));
+    // The first entry has the size of all others, so that it tells nothing either. The number itself needs a few characters more
+    const blocks = countFor(items, { ...plan.startTexts(), blocks: Number.MAX_SAFE_INTEGER });
+    return this.workspace.create(name, description, plan.columns(), members, { source: this.sourceId, origin: JSON.stringify({ ...plan.origin, blocks } satisfies ProjectOrigin), count: blocks });
+  }
+
+  /** `steps`: how many such rounds the progress is about. */
+  private async withFiles(items: readonly PlannedItem[], steps: number): Promise<PlannedItem[]> {
+    const all: PlannedItem[] = [];
+    for (const [index, item] of items.entries()) {
+      this.dialog.progress(index, steps * items.length);
+      all.push(item.source === undefined ? item : { ...item, file: await this.readFile(item.source) });
+    }
+    return all;
   }
 
   private async transfer(project: Project): Promise<void> {
@@ -205,12 +269,8 @@ export class TakeOver {
     if (project.notTaken(items).length === 0) return;
     this.dialog.say(message('Transferring. If this is interrupted, continue the takeover later. Nothing is copied twice.'));
     // Everything before the first entry, also what is there already: the time of a request could tell the server what an entry is about
-    const all: PlannedItem[] = [];
-    for (const [index, item] of items.entries()) {
-      this.dialog.progress(index, 2 * items.length);
-      all.push(item.source === undefined ? item : { ...item, file: await this.readFile(item.source) });
-    }
-    const { parts, count } = mixed(all, project.notTaken(all), plan.origin.seed);
+    const all = await this.withFiles(items, 2);
+    const { parts, count } = mixed(all, project.notTaken(all), plan.origin.seed, plan.origin.blocks);
     for (const [index, part] of parts.entries()) {
       this.dialog.progress(parts.length + index, 2 * parts.length);
       await project.addTakenOver(part, count);
@@ -222,7 +282,7 @@ export class TakeOver {
     const plan = await this.planFor(project);
     this.dialog.say(message('Comparing both projects, read from the server again.'));
     const files = plan.items().filter(({ source }) => source !== undefined);
-    const { differences, head } = await this.workspace.readAgain(project.id, async (running) => {
+    const { differences, head, isTooLarge = false } = await this.workspace.readAgain(project.id, async (running) => {
       const { head: last } = running.state;
       // The same calculation as on every other computer once it is released
       let copy: Project;
@@ -240,8 +300,9 @@ export class TakeOver {
           found.push(screenshot === undefined ? message('The content of the HTML draft {id} differs', { id: draftId }) : message('The image of the screenshot {id} differs', { id: screenshot.id }));
         }
       }
-      return { differences: found, head: last };
+      return { differences: found, head: last, isTooLarge: plan.isTooLarge(copy.state) };
     });
+    if (isTooLarge) throw new MessageError(message('The new project has more than one encrypted project can hold, so it cannot be released. Reject the takeover, delete old tickets for good and start again'));
     if (differences.length > 0) {
       const shown = differences.slice(0, MOST_SHOWN);
       throw new MessageError(
@@ -334,6 +395,22 @@ export class TakeOver {
     if (tickets.length === 0) return [];
     return [message('These tickets lose their assignee, because the agent is not a member or another one keeps the group: {tickets}', { tickets: tickets.map(({ id, title, assigneeId }) => `${id} "${title}" (${plan.nameOf(assigneeId as string)})`).join(', ') })];
   }
+}
+
+/** What the owner has seen of both projects before the deletion. */
+interface Compared { readonly head: ChainHead; readonly source: TakeoverSource | null; readonly files: Files; readonly rest: Rest; readonly digest: string }
+
+function requireVisible({ state: { deleted, purged } }: Project): void {
+  if (deleted !== null && !purged) throw new MessageError(message('The new project is in the trash. Restore it first, or its content would be gone'));
+}
+
+/** The takeover of an old project that counts, chosen as on the server: after a restore there can be several. */
+export function targetOf(projects: readonly Project[], source: string, decided: Readonly<Record<string, Decided>>): Project | undefined {
+  const isGivenUp = ({ id }: Project): boolean => { const each = ownValue(decided, id); return each?.as === 'givenUp' && each.of === source; };
+  const all = projects.filter((project) => project.state.takeover?.source === source && project.state.takeover.status !== 'rejected' && !isGivenUp(project));
+  const released = all.filter(({ state }) => state.takeover?.status === 'released');
+  const chosen = ownValue(decided, source);
+  return released.find(({ id }) => chosen?.as === 'target' && chosen.of === id) ?? released[0] ?? all[0];
 }
 
 /** The new project as it is going to be with the release. */

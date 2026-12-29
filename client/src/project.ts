@@ -78,6 +78,8 @@ type Values = Readonly<Record<string, Encodable>>;
 /** Who signs a change. Only the owner decides about members, restores, approves and deletes for good. */
 export type Writer = 'owner' | 'member' | 'new owner';
 
+/** `count`: blocks of its first entry, the same as of all others that follow. */
+export interface TakeoverStart { readonly source: string; readonly origin: string; readonly count?: number }
 /** One thing of a takeover, see take-over.ts. */
 export interface TakeoverItem {
   readonly kind: 'ticket.create' | 'comment.create' | 'draft.save' | 'draft.screenshot' | 'diagram.save' | 'ticket.delete';
@@ -304,7 +306,7 @@ export class Project {
   // ---- Changes ----
 
   /** With `takeover`, the project copies a readable one and only the takeover can write until it is released. */
-  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: { source: string; origin: string }, operationId?: string): Promise<void> {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: TakeoverStart, operationId?: string): Promise<void> {
     await this.writeOnce((draft) => {
       const key = newKey();
       const texts = { name, description, ...columnTexts(columns), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
@@ -312,7 +314,7 @@ export class Project {
       return {
         ...draft, key, changes: [{ head: { kind: 'project.create', objectId: this.id }, content: { ...texts, columns: columns.map((column) => column.id) } }],
         admin: { card: signCard(this.id, this.identity.keys), access, ...(takeover === undefined ? {} : { takeover: { step: 'start', source: takeover.source } }) },
-        ...(takeover === undefined ? {} : { count: TAKEOVER_BLOCKS }),
+        ...(takeover === undefined ? {} : { count: takeover.count ?? TAKEOVER_BLOCKS }),
       };
     }, operationId, 'owner');
   }
@@ -358,22 +360,28 @@ export class Project {
     }, 'owner');
   }
 
-  /** Deletes the readable project of the takeover for good. The entry is added once, also when this is repeated. */
-  async deleteSource(adminKey: string): Promise<boolean> {
+  /**
+   * Deletes the readable project of the takeover for good. The entry is added once, also when this is repeated.
+   * `head` is what the owner has compared: whatever came later could have removed the other copy.
+   */
+  async deleteSource(adminKey: string, head: ChainHead): Promise<boolean> {
     const source = this.current.takeover?.source as string;
-    const { purged } = this.current;
     let wiped: boolean | undefined;
-    const remove = async (submission?: unknown): Promise<ChainHead> => {
-      const answer = await this.api.call<{ wiped: boolean; head: ChainHead }>('DELETE', route`/takeovers/${source}`, { project_id: this.id, submission }, { 'X-Admin-Key': adminKey });
+    const remove = async (body: { submission?: unknown; head?: string }): Promise<ChainHead> => {
+      const answer = await this.api.call<{ wiped: boolean; head: ChainHead }>('DELETE', route`/takeovers/${source}`, { project_id: this.id, ...body }, { 'X-Admin-Key': adminKey });
       ({ wiped } = answer);
       return answer.head;
     };
+    let decided: ChainHead | undefined;
     await this.write((draft) => {
-      if (this.current.purged !== purged) throw new BoardRuleError('changed', 'The new project was deleted for good in the meantime, so the old one would be the last copy. Nothing was deleted');
-      return this.current.takeover?.sourceDeleted === true ? draft : { ...draft, admin: { takeover: { step: 'delete-source', source } } };
-    }, 'owner', remove);
-    // Decided earlier: only what is left, or what a backup has brought back
-    if (wiped === undefined) await remove();
+      if (head.hash !== this.chain.head.hash) throw new BoardRuleError('changed', 'The new project was changed since the comparison. Nothing was deleted');
+      if (this.current.takeover?.sourceDeleted === true) decided = head;
+      return decided !== undefined ? draft : { ...draft, admin: { takeover: { step: 'delete-source', source } } };
+    }, 'owner', (submission) => remove({ submission }));
+    if (wiped === undefined) {
+      // Decided earlier: only what is left, or what a backup has brought back. Or the answer was lost: then it is about the state with that entry
+      await remove({ head: (decided ?? this.chain.states.find((state) => state.takeover?.sourceDeleted === true)?.head ?? head).hash });
+    }
     return wiped === true;
   }
 
@@ -1192,7 +1200,7 @@ export class Workspace {
     }
   }
 
-  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[] = [], takeover?: { source: string; origin: string }, ids?: { readonly objectId: string; readonly operationId: string }): Promise<Project> {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[] = [], takeover?: TakeoverStart, ids?: { readonly objectId: string; readonly operationId: string }): Promise<Project> {
     if (this.identity.role !== 'owner') throw new BoardRuleError('forbidden', 'Only the owner can create encrypted projects');
     if (name.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
     const project = new Project(ids?.objectId ?? randomUUID(), this.identity, this.api, this.store);

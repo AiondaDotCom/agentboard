@@ -33,7 +33,7 @@
 
   let dialog = null;
   let content = null;
-  /** The open takeover: project id and the last question shown. */
+  /** The open takeover: project id, its run and the last question shown. */
   let open = null;
   let timer = null;
 
@@ -109,15 +109,15 @@
 
   async function start({ id, name }, action) {
     const view = await sendJSON('POST', route(id), { action });
-    open = { id, name, shown: null, question: null };
+    open = { id, name, run: null, shown: null, question: null };
     show(view);
   }
 
   async function answer(value) {
-    const { id, question } = open;
+    const { id, run, question } = open;
     open.question = null;
     try {
-      show(await sendJSON('POST', `${route(id)}/answer`, { question: question.number, value }));
+      show(await sendJSON('POST', `${route(id)}/answer`, { run, question: question.number, value }));
     } catch (error) {
       if (open) open.question = question;
       throw error;
@@ -147,6 +147,7 @@
     const state = JSON.stringify(view);
     if (state === open.shown) return;
     open.shown = state;
+    open.run = view.id;
     open.question = view.question;
     document.getElementById('take-over-error').hidden = true;
     const messages = el('div', undefined, `take-over-messages${view.status === 'failed' ? ' take-over-failed' : ''}`);

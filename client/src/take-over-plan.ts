@@ -1,11 +1,13 @@
 import { createHmac } from 'node:crypto';
-import { boundsOf, HISTORY, instructionField, ORIGIN, titleField, type BoardTicket } from '../../src/e2e/board.js';
+import { boundsOf, emptyBoard, HISTORY, instructionField, ORIGIN, titleField, type BoardState, type BoardTicket, type Change } from '../../src/e2e/board.js';
+import { releaseTakeover } from '../../src/e2e/history.js';
+import type { PublicKeys } from '../../src/e2e/keys.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { ColumnDef } from '../../src/types.js';
 import { ownValue } from './own-value.js';
 import { message, type Message } from './message.js';
 import { textOf, type Project } from './project.js';
-import { isTooMuch } from '../../src/e2e/size.js';
+import { blocksFor, isFull, isTooMuch } from '../../src/e2e/size.js';
 import { MAX_TEXT } from './size.js';
 import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, readOrigin, type Names, type PlannedItem } from './take-over-attachments.js';
 
@@ -20,6 +22,9 @@ export interface ProjectOrigin {
   readonly tickets: readonly string[];
   /** The same for drafts, screenshots and diagrams. */
   readonly attachments?: readonly string[];
+  readonly comments?: readonly string[];
+  /** Blocks of every entry with content, as calculated before the first one. */
+  readonly blocks?: number;
   /** Who keeps a group in which several agents had open tickets. */
   readonly groups: Readonly<Record<string, string>>;
 }
@@ -42,6 +47,8 @@ const MAX_GROUP = 200;
 const MAX_DEPENDENCIES = 100;
 const MAX_CHANGES = 10;
 const MAX_ENTRY = 1_000_000;
+/** Characters. */
+const BLOCK_ID = 64;
 
 /** Looks random to everyone without the seed. */
 export function newId(seed: string, kind: string, id: string): string {
@@ -90,6 +97,8 @@ export function blockers(source: TakeoverSource): Message[] {
   }
   return found;
 }
+
+export const commentIds = ({ comments }: SourceTicket): string[] => comments.map(({ id }) => id);
 
 /** Groups in which several members have open tickets. Reopening made that possible, encrypted projects refuse it. */
 export function contestedGroups(source: TakeoverSource, members: ReadonlySet<string>): Map<string, string[]> {
@@ -229,6 +238,31 @@ export class TakeoverPlan implements Names {
     ];
   }
 
+  /** What the first entry contains. */
+  startTexts(): Record<string, string> {
+    const { name, description } = this.source.project;
+    return {
+      name, description, [ORIGIN]: JSON.stringify(this.origin),
+      ...Object.fromEntries(this.columns().map(({ id, title }) => [titleField(id), title])),
+      ...Object.fromEntries(this.columns().map(({ id, instruction }) => [instructionField(id), instruction ?? ''])),
+    };
+  }
+
+  /** The board after the release. `items` with their files: the board names each block of them. */
+  boardOf(items: readonly PlannedItem[], owner: PublicKeys): BoardState {
+    const pending = items.map(({ kind, objectId, parentId, texts, values, file, order = 0 }): Change => ({
+      kind, objectId, ...(parentId === undefined ? {} : { parentId }), ...(kind === 'ticket.delete' ? {} : { content: { ...texts, ...values, order } }),
+      ...(file === undefined ? {} : { file: { seq: 1, epoch: 1, length: file.length, blocks: Array.from({ length: blocksFor(file.length) }, () => 'x'.repeat(BLOCK_ID)) } }),
+    }));
+    const mark = { seq: 1, hash: 'x'.repeat(64), time: Date.now(), author: 'x'.repeat(64) };
+    return releaseTakeover({ ...emptyBoard(this.source.project.id, owner), columns: this.columns().map(({ id }) => id), texts: this.startTexts(), pending }, mark);
+  }
+
+  /** After a restored backup the owner has to be able to write the whole board down. */
+  isTooLarge(board: BoardState): boolean {
+    return isFull({ ...board, tickets: new Map(), texts: {}, usedIds: new Set() }, board, [{ kind: 'ticket.create', objectId: '' }]);
+  }
+
   // ---- Comparison ----
 
   /** Everything in which the new project differs from what it should be, except the content of files. */
@@ -238,10 +272,12 @@ export class TakeoverPlan implements Names {
     const text = (field: string): string => textOf(state.texts[field]);
     const missing = this.origin.tickets.filter((id) => !this.known.has(id));
     const attachments = new Set(this.source.tickets.flatMap(attachmentIds));
+    const comments = new Set(this.source.tickets.flatMap(commentIds));
     const expected = new Set([...this.known].map((id) => this.ticketId(id)));
     return [
       ...missing.map((id) => message('The server no longer shows ticket {id}, which was there before the start', { id })),
       ...(this.origin.attachments ?? []).filter((id) => !attachments.has(id)).map((id) => message('The server no longer shows the draft, screenshot or process diagram {id}, which was there before the start', { id })),
+      ...(this.origin.comments ?? []).filter((id) => !comments.has(id)).map((id) => message('The server no longer shows the comment {id}, which was there before the start', { id })),
       ...(text('name') === name && text('description') === description ? [] : [message('Name or description of the project differs')]),
       ...(isSameColumns(state.columns, text, this.columns()) ? [] : [message('The columns or their instructions differ')]),
       ...[...state.tickets.keys()].filter((id) => !expected.has(id)).map((id) => message('The new project contains the additional ticket {id}', { id })),
