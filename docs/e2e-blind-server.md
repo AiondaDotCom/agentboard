@@ -1,6 +1,16 @@
 # Umbauplan: Der Server speichert nur noch Blöcke
 
-Stand: Entwurf nach vier Prüfrunden, noch nicht umgesetzt. Ausgangspunkt ist `main` (3740274) mit [`e2e-format.md`](e2e-format.md), hier „Format 1“ genannt.
+Stand: umgesetzt. Verbindlich ist die [Formatbeschreibung](e2e-format.md), dieser Plan hält die Überlegungen fest. „Heute“ und „Format 1“ meinen den Stand davor, `main` bei 3740274.
+
+**Abweichungen bei der Umsetzung:**
+
+- Blöcke haben 8 statt 16 KiB. Das ergab die Messung: Kleine Änderungen brauchen halb so viel Platz, Bilder nur wenig mehr. Aufgefüllt wird auf 2 bis 128 Blöcke, danach auf Vielfache von 128.
+- Füllblöcke sind leer und werden im Kopf nicht genannt. Was dort nicht vorkommt, ist Füllung.
+- Der festgestellte Stand enthält die Texte selbst. Nur Dateien bleiben in ihren vorhandenen Blöcken.
+- Eine Freigabe im festgestellten Stand gilt, weil der Eigentümer ihn unterschreibt.
+- Nach einem Verlust fragt der Client nicht nach neuen Werten. Er übernimmt den letzten bekannten oder den üblichen.
+- Eigentümer und Personen haben keine Mengengrenze, daher braucht es keine eigene Reserve.
+- Welche Blöcke gelöscht sind und welche fehlen, leitet der Server aus der Kette ab.
 
 **Vorgabe:** Noch nutzt kein Projekt die Verschlüsselung. Format 2 ersetzt Format 1 vollständig, ohne Umstellung und ohne Lesen alter Daten. Wichtig ist der Weg von unverschlüsselten Projekten zu Format 2.
 
@@ -290,7 +300,7 @@ Veröffentlicht wird erst alles zusammen.
 
 ## Entschiedene Fragen
 
-1. **Blockgröße:** 16 KiB als Annahme, endgültig nach der Messung.
+1. **Blockgröße:** 8 KiB nach der Messung.
 2. **Signierter Zwischenstand:** nur nach Datenverlust, mit eigenen Blöcken je Ticket. Nicht als Abkürzung für neue Rechner.
 3. **Zahl der Blöcke:** wird je Eintrag samt Kopf aufgefüllt, nicht je Inhalt.
 4. **Mischen bei der Übernahme:** reicht allein nicht, daher die sechs Maßnahmen oben und die genannte Restunsicherheit.

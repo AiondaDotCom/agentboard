@@ -317,3 +317,15 @@ describe('one entry more', () => {
     }
   });
 });
+
+describe('an entry before it is sent', () => {
+  it('tells its author why it would not count, instead of only being noted', () => {
+    const world = new World(owner).start(MEMBERS);
+    const before = world.board;
+    world.write(hermes, { changes: [ticket(T1, { column: 'x' })] });
+    const step = world.steps.at(-1);
+    if (step === undefined) throw new Error('No entry');
+    expect(() => applyEntry(before, step.access, step, true)).toThrow('Unknown column');
+    expect(applyEntry(before, step.access, step).refused.get(2)).toBe('Unknown column');
+  });
+});

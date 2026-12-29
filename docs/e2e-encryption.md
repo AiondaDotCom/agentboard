@@ -312,23 +312,11 @@ Die Kette beweist einen Verlust, stellt aber nichts wieder her. Der lokale Clien
 
 ## Was verschlüsselt wird
 
-| Daten | Prototyp | Ziel |
-|---|---|---|
-| Titel, Beschreibung, `blocked_reason` | Verschlüsselt | Verschlüsselt |
-| Kommentare | Verschlüsselt | Verschlüsselt |
-| Revisionen dieser Felder | Verschlüsselt | Verschlüsselt |
-| HTML-Entwürfe, Screenshots, Abläufe | Gesperrt | Verschlüsselt |
-| Spaltentitel | Verschlüsselt | Verschlüsselt |
-| Projektname, Projektbeschreibung | Klartext | Verschlüsselt |
-| Gruppenname | Klartext | Offen, siehe unten |
-| IDs, Spalten-ID, Position, Priorität, `work_type` | Klartext | Klartext |
-| Zuweisung, Abhängigkeiten, Zeitpunkte, Agentennamen | Klartext | Klartext |
+Seit Format 2 gilt für alles auf dem Board dasselbe: Es liegt in gleich großen, verschlüsselten Blöcken. Auch Gruppennamen, Spalten, Prioritäten, Zuweisungen und Abhängigkeiten sieht der Server nicht mehr. Was sichtbar bleibt, steht am Anfang der [Formatbeschreibung](e2e-format.md), die Überlegungen dazu im [Umbauplan](e2e-blind-server.md).
 
-Der Server braucht die Klartextfelder für Spaltenregeln, Gruppen-Claims, Abhängigkeiten und Sortierung. Auch die Länge von Texten bleibt ungefähr erkennbar.
+Die Board-Regeln prüfen deshalb nur noch die Clients. Ein signierter Eintrag, der eine Regel bricht, bleibt in der Kette und ändert nichts. Namen und Texte können trotzdem Anweisungen enthalten. Der MCP-Client übergibt sie Agenten daher als Daten und nicht als Anweisung. Gegen einen gekaperten, aber berechtigten Autor schützt das nicht.
 
-Spalten-IDs sind in verschlüsselten Projekten zufällig. Heute bildet die Oberfläche sie aus dem Titel, sie würden ihn also verraten. Bei der Übernahme eines Projekts werden auch die IDs ersetzt.
-
-Die Klartextfelder der Tickets, der Projektname und die Spaltenliste sind über die Änderungskette signiert. Erstellungs- und Änderungszeit ergeben sich aus dem Zeitpunkt im Eintrag, den der Client setzt. Der Server lehnt Zeitpunkte ab, die mehr als fünf Minuten abweichen. Nicht signiert ist die Position innerhalb einer Spalte, die der Server vergibt. Er könnte Tickets also umsortieren. Projektname und Gruppennamen können trotzdem Anweisungen enthalten. Der MCP-Client übergibt sie Agenten daher als Daten und nicht als Anweisung. Gegen einen gekaperten, aber berechtigten Autor schützt das nicht.
+Wo dieser Entwurf weiter unten von lesbaren Feldern, Umschlägen je Text oder einer getrennten Mitgliederliste spricht, gilt die Formatbeschreibung.
 
 ## Änderungen am Server
 
@@ -692,7 +680,7 @@ Für neuen Code gilt die bestehende Vorgabe von 100 % Testabdeckung. Die heutige
 ## Offene Entscheidungen
 
 1. **KEM:** X25519 + ML-KEM-1024 wie im Mail-Client (Vorschlag) oder X-Wing?
-2. **Gruppennamen:** Klartext lassen oder durch einen HMAC ersetzen? Der Server könnte Gruppen dann weiter vergleichen, ohne den Namen zu kennen.
+2. **Gruppennamen:** Entschieden. Sie sind verschlüsselt wie alles andere auf dem Board.
 3. **Mehrere Eigentümer:** Reicht zunächst eine Person, die Schlüssel freigibt?
 4. **Handy:** Genügt der Rechner, oder braucht es später einen eigenen mobilen Client?
 5. **Passkey-Anbindung:** Der Passkey selbst steht fest. Offen ist, ob der lokale Client ihn über den Browser oder über eine Schnittstelle des Betriebssystems anspricht. Die Wiederherstellung auf einem leeren Rechner muss in beiden Fällen funktionieren.
