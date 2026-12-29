@@ -303,6 +303,34 @@ describe('the old project', () => {
     expect(() => forge.accept(forge.sign(owner, { admin: deleteSource() }))).toThrow(/already deleted/);
   });
 
+  it('is deleted only together with the state of the copy in which the rest was saved', async () => {
+    send(start());
+    add(step('release'));
+    const copy = new SealedForge(owner);
+    const append = (submission: Submission): void => { service.e2e.append(copy.projectId, submission, 'person'); copy.accept(submission); };
+    const created = copy.creation([]);
+    service.e2e.create(created, 'person');
+    copy.accept(created);
+    const seen = copy.state.head.hash;
+    append(copy.sign(owner));
+    const body = signed(deleteSource());
+    for (const saved of [{ id: copy.projectId, head: seen }, { id: copy.projectId }, { id: 'elsewhere', head: seen }]) {
+      const answer = await remove(person, { ...body, saved });
+      expect([answer.status, (answer.body as { code: string }).code]).toEqual([409, 'saved_copy_changed']);
+    }
+    for (const saved of [null, 'x', { id: 1, head: seen }]) expect((await remove(person, { ...body, saved })).status).toBe(400);
+    expect(db.getProject(old.id)).toBeDefined();
+    expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(2);
+    const saved = { id: copy.projectId, head: copy.state.head.hash };
+    expect((await remove(person, { ...body, saved })).status).toBe(200);
+    forge.accept(body.submission);
+    expect(db.getProject(old.id)).toBeUndefined();
+    // The answer was lost, and work goes on in the copy
+    append(copy.sign(owner));
+    expect((await remove(person, { ...body, saved })).status).toBe(200);
+    expect((await remove(person, { project_id: forge.projectId, head: forge.state.head.hash, saved })).status).toBe(200);
+  });
+
   it('can be deleted again without a new entry when a backup brought it back', async () => {
     send(start());
     add(step('release'));
@@ -316,6 +344,7 @@ describe('the old project', () => {
     // Only for the state that was compared: what was removed in the new one since could be left only here
     const [, before, now] = db.e2e.entries(forge.projectId, 0).map(({ entry }) => entryHash(entry));
     for (const head of [undefined, before]) expect((await remove(person, { project_id: forge.projectId, head })).status).toBe(409);
+    expect((await remove(person, { project_id: forge.projectId, head: now, saved: { id: 'gone', head: now } })).status).toBe(409);
     expect(db.getDeletedProject(old.id)).toBeDefined();
     expect((await remove(person, { project_id: forge.projectId, head: now })).body).toEqual({ wiped: true, head: null });
     expect([db.getProject(old.id), db.getDeletedProject(old.id)]).toEqual([undefined, undefined]);

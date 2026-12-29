@@ -122,6 +122,9 @@ function columnTexts(columns: readonly ColumnUpdate[]): Record<string, string> {
   }));
 }
 
+/** What the first entry of a project says. */
+export const startOf = (name: string, description: string, columns: readonly ColumnUpdate[]): Record<string, unknown> => ({ name, description, ...columnTexts(columns), columns: columns.map(({ id }) => id) });
+
 /** What the owner decides about a restored project, see `restore.ts`. */
 export interface Ending extends Omit<NonNullable<Admin['close']>, 'number' | 'lost'> {
   readonly number: number;
@@ -322,10 +325,10 @@ export class Project {
   async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: TakeoverStart, operationId?: string): Promise<void> {
     await this.writeOnce((draft) => {
       const key = newKey();
-      const texts = { name, description, ...columnTexts(columns), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
+      const content = { ...startOf(name, description, columns), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
       const access = this.accessFor(draft, members, new Map([[1, key]]), []);
       return {
-        ...draft, key, changes: [{ head: { kind: 'project.create', objectId: this.id }, content: { ...texts, columns: columns.map((column) => column.id) } }],
+        ...draft, key, changes: [{ head: { kind: 'project.create', objectId: this.id }, content }],
         admin: { card: signCard(this.id, this.identity.keys), access, ...(takeover === undefined ? {} : { takeover: { step: 'start', source: takeover.source } }) },
         ...(takeover === undefined ? {} : { count: takeover.count ?? TAKEOVER_BLOCKS }),
       };
@@ -376,12 +379,13 @@ export class Project {
   /**
    * Deletes the readable project of the takeover for good. The entry is added once, also when this is repeated.
    * `head` is what the owner has compared: whatever came later could have removed the other copy.
+   * `saved` is the project with everything else, as it was checked.
    */
-  async deleteSource(adminKey: string, head: ChainHead): Promise<boolean> {
+  async deleteSource(adminKey: string, head: ChainHead, saved?: { readonly id: string; readonly head: ChainHead }): Promise<boolean> {
     const source = this.current.takeover?.source as string;
     let wiped: boolean | undefined;
     const remove = async (body: { submission?: unknown; head?: string }): Promise<ChainHead> => {
-      const answer = await this.api.call<{ wiped: boolean; head: ChainHead }>('DELETE', route`/takeovers/${source}`, { project_id: this.id, ...body }, { 'X-Admin-Key': adminKey });
+      const answer = await this.api.call<{ wiped: boolean; head: ChainHead }>('DELETE', route`/takeovers/${source}`, { project_id: this.id, ...(saved === undefined ? {} : { saved: { id: saved.id, head: saved.head.hash } }), ...body }, { 'X-Admin-Key': adminKey });
       ({ wiped } = answer);
       return answer.head;
     };

@@ -29,7 +29,7 @@ export interface ProjectOrigin {
   readonly groups: Readonly<Record<string, string>>;
 }
 /** A ticket that was taken over as well has its new id. Any other keeps the original ones. */
-type Reference = { readonly id: string } | { readonly project: string; readonly ticket: string };
+export type Reference = { readonly id: string } | { readonly project: string; readonly ticket: string };
 export interface TicketOrigin {
   readonly id: string;
   /** Null for a person. */

@@ -877,6 +877,12 @@ describe('takeovers', () => {
     expect(await put(directory(3))).toBe(400);
     expect(await put(directory(3, { [target]: { as: 'uncheckable', of: null } }))).toBe(400);
     expect(await put(directory(3, { [target]: givenUp }))).toBe(200);
+    // Whoever had stolen the earlier keys could have signed this. The owner decides again
+    const next = generateKeyPair();
+    const changed = vi.spyOn(service.e2e, 'getOwner').mockReturnValue(next.publicKeys);
+    expect(isLocked()).toBe(true);
+    changed.mockRestore();
+    expect(isLocked()).toBe(false);
     // A good copy turns up after all
     expect((await deliver([first])).body).toMatchObject({ head: { seq: 0 } });
     expect((await choose(entryHash(first.entry))).body).toMatchObject({ head: { seq: 1 } });
@@ -912,6 +918,16 @@ describe('takeovers', () => {
     expect(service.getProject(source).takenOver).toEqual({ projectId: second, status: 'released' });
     expect(await put(directory(2))).toBe(400);
     expect(isLocked()).toBe(true);
+    // With new keys of the owner both are open again, and the same decision is checked like any other
+    const next = generateKeyPair();
+    vi.spyOn(service.e2e, 'getOwner').mockReturnValue(next.publicKeys);
+    expect(service.getProject(source).takenOver?.candidates).toHaveLength(2);
+    expect(await put(directory(1, { [source]: { as: 'target', of: 'elsewhere' } }, next))).toBe(409);
+    const check = vi.spyOn(service.e2e, 'takeoverOf');
+    expect(await put(directory(1, { [source]: { as: 'target', of: second } }, next))).toBe(200);
+    expect(check).toHaveBeenCalled();
+    expect(service.getProject(source).takenOver).toEqual({ projectId: second, status: 'released' });
+    vi.restoreAllMocks();
   });
 
   it('Freigegebene Übernahme: cannot be given up', async () => {

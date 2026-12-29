@@ -2,6 +2,7 @@ import type { AgentboardDB } from '../db/database.js';
 import type { PairingRow, StoredProject } from '../db/e2e-store.js';
 import { AccessError, applyAccess, emptyAccess, type AccessState, type OwnerLine as OwnerKeys, type Takeover } from '../e2e/access.js';
 import { blockHash, FORMAT, SEALED_BLOCK_SIZE } from '../e2e/block.js';
+import type { Decided } from '../e2e/directory.js';
 import { E2eError, fromBase64 } from '../e2e/encoding.js';
 import { entryHash, isEntrySigned, NewerFormatError, parseEntry, type Admin, type ChainHead, type Closing, type Entry, type ProjectCard } from '../e2e/entry.js';
 import { wrappedKeyHash, type WrappedKey } from '../e2e/wrapped-key.js';
@@ -20,6 +21,11 @@ export type Actor = { readonly agentId: string } | 'person';
 /** Somebody else was faster. The client reads the new entries and tries again. */
 export class VersionConflictError extends ConflictError {
   override readonly code = 'version_conflict';
+}
+
+/** What was saved before the deletion of a readable project has to be checked again. */
+export class SavedCopyChangedError extends ConflictError {
+  override readonly code = 'saved_copy_changed';
 }
 
 /** The project still belongs to an earlier key of the owner. */
@@ -249,10 +255,11 @@ export class E2eProjectService {
   takeoverOf(sourceId: string): TakenOver | undefined {
     let running: TakenOver | undefined;
     const released: TakenOver[] = [];
-    const { restores } = this.db;
+    const owner = this.getOwner();
+    const decisionOn = (id: string): Decided | undefined => (owner === null ? undefined : this.db.restores.decided(id, keyId(owner)));
     // All of them together: rejecting one ends only its own protection. The released one is where work goes on
     for (const projectId of this.db.e2e.takeoversOf(sourceId)) {
-      const decided = restores.decided(projectId);
+      const decided = decisionOn(projectId);
       if (decided?.as === 'givenUp' && decided.of === sourceId) continue;
       let status: Takeover['status'] = 'running';
       let sourceDeleted: true | undefined;
@@ -266,7 +273,7 @@ export class E2eProjectService {
       if (status === 'released') released.push(found);
       else running ??= found;
     }
-    const chosen = restores.decided(sourceId);
+    const chosen = decisionOn(sourceId);
     const target = released.length < 2 ? released[0] : released.find(({ projectId }) => chosen?.as === 'target' && chosen.of === projectId);
     // Two of them after a restore: the owner says in the directory which one it is
     return target ?? (released[0] === undefined ? running : { projectId: released[0].projectId, status: 'released', candidates: released.map(({ projectId }) => projectId) });

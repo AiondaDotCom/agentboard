@@ -1,5 +1,4 @@
-import type { TakeoverSource } from '../../src/e2e/takeover-source.js';
-import type { EarlierChange } from './take-over-plan.js';
+import type { EarlierChange, Reference, TakeoverPlan, TicketOrigin } from './take-over-plan.js';
 
 /** Names of agents or columns that stand for ids: one can be renamed without a change of what mentions it. */
 class Renames {
@@ -23,7 +22,8 @@ export class FormerNames {
   private readonly agents: Renames;
   private readonly columns: Renames;
 
-  constructor({ agents, project }: TakeoverSource) {
+  constructor(private readonly plan: TakeoverPlan) {
+    const { agents, project } = plan.source;
     this.agents = new Renames(new Set(agents.map(({ name }) => name)));
     this.columns = new Renames(new Set(project.columns.map(({ title }) => title)));
   }
@@ -42,6 +42,19 @@ export class FormerNames {
     return before.rest === after.rest && before.authors.length === after.authors.length && before.authors.every((author, index) => this.agents.isSame(author, after.authors[index] ?? null));
   }
 
+  /** Who created a ticket, and when. Who it was assigned to and how it was deleted are compared on their own. */
+  isSameStart(then: TicketOrigin | null, now: TicketOrigin | null): boolean {
+    const start = (origin: TicketOrigin | null): unknown => (origin === null ? null : { author: origin.author, createdAt: origin.createdAt });
+    return this.isSameOrigin(start(then), start(now));
+  }
+
+  isSameDeletion(then: TicketOrigin['deletion'], now: TicketOrigin['deletion']): boolean {
+    // A ticket that is gone since is named with its original id. It is still the same one
+    const tickets = (references: readonly Reference[]): string[] => references.map((each) => ('id' in each ? each.id : this.plan.newId('ticket', each.ticket))).sort();
+    const comparable = (deletion: TicketOrigin['deletion']): unknown => (deletion === null ? null : { ...deletion, dependsOn: tickets(deletion.dependsOn), neededBy: tickets(deletion.neededBy) });
+    return this.isSameOrigin(comparable(then), comparable(now));
+  }
+
   /** Whether the old history begins with everything that was taken over. */
   isContinued(then: readonly EarlierChange[], now: readonly EarlierChange[]): boolean {
     return then.every((change, index) => { const other = now[index]; return other !== undefined && this.isSameChange(change, other); });
@@ -49,7 +62,9 @@ export class FormerNames {
 
   private isSameChange(then: EarlierChange, now: EarlierChange): boolean {
     const names = then.field === 'column' ? this.columns : then.field === 'assigneeId' || then.field === 'agentId' ? this.agents : undefined;
-    const isSame = (before: string, after: string): boolean => (names === undefined || before === '' || after === '' ? before === after : names.isSame(before, after));
+    const isSameTicket = (before: string, after: string | undefined): boolean => before === after || this.plan.newId('ticket', before) === after || (after !== undefined && before === this.plan.newId('ticket', after));
+    const isSameList = (before: readonly string[], after: readonly string[]): boolean => before.length === after.length && before.every((id, index) => isSameTicket(id, after[index]));
+    const isSame = (before: string, after: string): boolean => (then.field === 'depends_on' ? isSameList(before.split(', '), after.split(', ')) : names === undefined || before === '' || after === '' ? before === after : names.isSame(before, after));
     return then.time === now.time && then.field === now.field && this.agents.isSame(then.author, now.author) && isSame(then.before, now.before) && isSame(then.after, now.after);
   }
 }

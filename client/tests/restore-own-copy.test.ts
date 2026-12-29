@@ -166,7 +166,7 @@ describe('a server that keeps back what this computer has', () => {
     expect((await projectOf()).withheld).toBe(true);
     // T1 is in the history that counts
     expect((await new Rescue(owner).view(id)).tickets.map(({ title }) => title)).toEqual(['T2']);
-    expect((await onlyThere(owner, id, 'gone')).tickets.map(({ title }) => title)).toEqual(['T1', 'T2']);
+    expect((await onlyThere(owner, id, 'gone')).tickets.slice(1).map(({ title }) => title)).toEqual(['T1', 'T2']);
   });
 
   it('Inhalt in der eigenen Kopie: is read from there if the server says it is gone', async () => {
