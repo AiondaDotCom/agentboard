@@ -107,7 +107,7 @@ describe('unlocking', () => {
     const { identity, passkey } = await protect(await connect());
     const door = OwnerDoor.open(server.store('owner'), announce);
     server.tamper = (): null => null;
-    expect((await door.state()).warning).not.toBeNull();
+    expect((await door.state()).warning).toBe('The server cannot be reached. Check your connection and try again');
     expect(await door.unlock({ passkey })).toEqual(identity);
   });
 

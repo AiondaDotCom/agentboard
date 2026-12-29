@@ -422,6 +422,67 @@ test('the owner locks and unlocks, changes the factors and opens a new computer'
   expect(errors).toEqual([]);
 });
 
+test('the page of the owner keys speaks the language of the browser, or the chosen one', async ({ browser }) => {
+  const context = await browser.newContext({ locale: 'fr-CA' });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await addAuthenticator(page);
+  await page.goto(await addressOf(run('owner', 'init', server)));
+  const [title, language] = [page.locator('#setup-title'), page.locator('[data-language-select]')];
+  await expect(title).toHaveText('Protège tes clés');
+  await expect(language).toHaveValue('fr');
+
+  // Another language keeps what was typed and translates what is shown already
+  await page.fill('#new-password', 'short');
+  await page.fill('#repeat-password', 'short');
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const phrase = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', phrase);
+  await page.click('#setup-form [type=submit]');
+  await expect(page.locator('#error')).toHaveText('Le mot de passe doit avoir au moins 16 caractères');
+  await language.selectOption('pt-BR');
+  await expect(title).toHaveText('Proteja suas chaves');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'pt-BR');
+  await expect(page.locator('#error')).toHaveText('A senha precisa de pelo menos 16 caracteres');
+  await expect(page.locator('#new-password')).toHaveValue('short');
+  await expect(page.locator('#new-phrase')).toHaveValue(phrase);
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+
+  // The choice survives a reload. The board has English and German only, and is never half translated
+  await page.reload();
+  await expect(title).toHaveText('Proteja suas chaves');
+  await expect(language).toHaveValue('pt-BR');
+  await page.fill('#new-password', PASSWORD);
+  await page.fill('#repeat-password', PASSWORD);
+  await page.click('#create-passkey');
+  await expect(page.locator('#new-passkeys li')).toHaveCount(1);
+  const words = (await page.locator('#words li').allTextContents()).join(' ');
+  await page.click('#saved');
+  await page.fill('#new-phrase', words);
+  await page.click('#setup-form [type=submit]');
+  await page.click('#continue');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+  await page.click('#language-continue');
+  await page.click('#local-lock');
+  await expect(page.locator('#passkey-only')).toHaveText('Desbloquear com a passkey');
+
+  // Unlocking says it in the chosen language, and which word is wrong
+  await page.locator('#other-ways').evaluate((details) => { (details as HTMLDetailsElement).open = true; });
+  await page.fill('#password', PASSWORD);
+  await page.fill('#phrase', words.replace(/^\S+/, 'xyz'));
+  await page.click('#unlock-form [type=submit]');
+  await expect(page.locator('#error')).toHaveText(/^A palavra 1 da frase de recuperação está escrita errado$/);
+  await language.selectOption('es');
+  await expect(page.locator('#error')).toHaveText(/^La palabra 1 de la frase de recuperación está mal escrita$/);
+  await expect(page.locator('#needed')).toContainText('La passkey o la frase de recuperación');
+  await expect(page.locator('#password')).toHaveValue(PASSWORD);
+  await context.close();
+  expect(errors).toEqual([]);
+});
+
 test('the owner changes the owner keys after a theft, and everyone follows', async ({ page }) => {
   test.setTimeout(90_000);
   const errors: string[] = [];

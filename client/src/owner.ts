@@ -6,7 +6,7 @@ import { formerOwners, signOwnerChange, signOwnerLine } from '../../src/e2e/owne
 import { compareVaults, createVault, isPasswordOf, newPhrase, openVault, parseVault, splitsBefore, suggestPassword, type Factors, type OwnerKeys, type OwnerVault } from '../../src/e2e/vault.js';
 import { Api, ServerError } from './api.js';
 import { computerOf, forgetComputer } from './computer.js';
-import { parseFingerprint } from './connection.js';
+import { parseFingerprint, reasonOf } from './connection.js';
 import { ownerStatus } from './owner-projects.js';
 import { Workspace } from './project.js';
 import type { Identity, Store } from './store.js';
@@ -499,7 +499,7 @@ export class OwnerDoor {
       }
     } catch (error) {
       if (local === undefined) throw error;
-      return { current: local, warning: (error as Error).message };
+      return { current: local, warning: reasonOf(error) };
     }
     if (isChanged) return { current: remote, warning: OWNER_CHANGED };
     if (remote === undefined) return { current: local, warning: null };
