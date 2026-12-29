@@ -18,7 +18,7 @@ import { ProjectDirectoryService } from './project-directory.js';
 import { OwnerKeyService } from './owner-keys.js';
 import { fingerprint, keyId } from '../e2e/keys.js';
 import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
-import type { Takeover } from '../e2e/access.js';
+import type { AccessState, Takeover } from '../e2e/access.js';
 import type { ChainHead } from '../e2e/entry.js';
 import type { TakeoverSource } from '../e2e/takeover-source.js';
 import { reopenColumn, waitingColumns, withoutShownInstruction } from '../columns.js';
@@ -688,15 +688,19 @@ export class BoardService {
   /**
    * Deletes the archive for good. The decision is a signed entry of the encrypted project, stored
    * in the same transaction, so that it is still known after a backup was restored. Once it is
-   * there, the call needs no entry and only removes what is left or has come back.
+   * there, the call needs no entry and only removes what is left or has come back. Then `head` is
+   * the state of the encrypted project that was compared: the readable one could be the last copy
+   * of what was removed there since.
    */
   deleteTakenOverProject(id: string, input: unknown): { wiped: boolean; head: ChainHead | null } {
-    const { project_id: projectId, submission } = input as { project_id?: unknown; submission?: unknown };
+    const { project_id: projectId, submission, head: compared } = input as { project_id?: unknown; submission?: unknown; head?: unknown };
     const takenOver = this.e2e.takeoverOf(id);
     if (takenOver?.candidates !== undefined) throw new ConflictError('This project was released to several encrypted ones. Choose the one that counts first');
     if (takenOver?.status !== 'released' || takenOver.projectId !== projectId) throw new ConflictError('Only a project whose takeover was released can be deleted this way');
     if (submission === undefined && takenOver.sourceDeleted !== true) throw new ConflictError('The signed entry that deletes the old project is missing');
     const project = this.db.getProject(id);
+    const isThere = project !== undefined || this.db.getDeletedProject(id) !== undefined;
+    if (submission === undefined && isThere && (this.e2e.stateOf(takenOver.projectId) as AccessState).head.hash !== compared) throw new ConflictError('The encrypted project was changed since it was compared with the old one. Compare them again');
     // Nothing was added to it since the takeover, so marking and removing it is one step
     const remove = (): void => {
       this.db.deleteProject(id, null);

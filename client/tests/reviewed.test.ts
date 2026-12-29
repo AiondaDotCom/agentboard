@@ -232,7 +232,7 @@ describe('the takeover', () => {
     await new TakeOver(owner, source, answering([])).run();
     const other = await new Workspace(owner.identity, server.store('office')).open(target.id);
     const askAdminKey = async (): Promise<string> => { await other.delete(); await other.purge(other.state.deleted as never); return ADMIN_KEY; };
-    await expect(new TakeOver(owner, source, answering([])).deleteSource(askAdminKey)).rejects.toThrow(/deleted for good/);
+    await expect(new TakeOver(owner, source, answering([])).deleteSource(askAdminKey)).rejects.toThrow(/changed since the comparison/);
     expect(server.service.getProject(source).id).toBe(source);
   });
 });

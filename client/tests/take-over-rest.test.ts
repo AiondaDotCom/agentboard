@@ -143,7 +143,7 @@ describe('deleting the old project', () => {
 
   it('names content that no encrypted project could hold, which can only be given up', async () => {
     server.tamper = (req, answer): unknown => {
-      if (req.method === 'GET' && req.originalUrl.startsWith('/api/e2e/takeovers/')) Object.assign((answer as TakeoverSource).tickets[0] ?? {}, { description: 'Half a character: \ud800' });
+      if (req.method === 'GET' && req.originalUrl.startsWith('/api/e2e/takeovers/')) Object.assign((answer as Partial<TakeoverSource>).tickets?.[0] ?? {}, { description: 'Half a character: \ud800' });
       return answer;
     };
     await expect(remove(['save'])).rejects.toThrow(/cannot be saved in an encrypted project/);

@@ -1,9 +1,10 @@
 import { createHmac } from 'node:crypto';
-import { HISTORY, ORIGIN } from '../../src/e2e/board.js';
+import { HISTORY, ORIGIN, type Change, type FileRef } from '../../src/e2e/board.js';
+import { E2eError } from '../../src/e2e/encoding.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { message, MessageError } from './message.js';
 import type { Project, Workspace } from './project.js';
-import { parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
+import { filesIn, loadFiles, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { blockers, describeHistory, inParts, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
 
 /** Where the content comes from. */
@@ -17,10 +18,16 @@ export interface CopySource {
 /**
  * All new ids follow from this. Only the owner can calculate it: a member who knows an
  * id beforehand could use it in a shared project, and the server could connect old and new ids.
+ * `content` is everything that is going to be written, so that another file makes another copy.
  */
-export function seedOf({ identity }: Workspace, source: TakeoverSource): string {
-  return createHmac('sha256', Buffer.from(identity.keys.secretKeys.ed25519, 'base64')).update('saved-copy').update(JSON.stringify(source)).digest('hex');
+export function seedOf({ identity }: Workspace, source: TakeoverSource, content: readonly unknown[]): string {
+  return createHmac('sha256', Buffer.from(identity.keys.secretKeys.ed25519, 'base64')).update('saved-copy').update(JSON.stringify([source, content])).digest('hex');
 }
+/** For a look at the content before its seed is known. */
+export const NO_SEED = '00';
+
+/** Tickets it depends on that are not copied with it. */
+export const leftOut = ({ tickets }: TakeoverSource, { dependsOn }: SourceTicket): string[] => dependsOn.filter((id) => !tickets.some((ticket) => ticket.id === id));
 
 /** What an earlier attempt has begun. Never a project that somebody else can read. */
 export async function begunCopy(workspace: Workspace, plan: TakeoverPlan): Promise<Project | undefined> {
@@ -34,22 +41,43 @@ export async function begunCopy(workspace: Workspace, plan: TakeoverPlan): Promi
  * content, so a repeated attempt continues where it was interrupted.
  */
 export async function saveCopy(workspace: Workspace, from: CopySource): Promise<Project> {
-  const plan = planOf(workspace, from);
+  const { read, digests } = await loadFiles(filesIn(from.source.tickets), from.read);
+  const plan = planOf(from, seedOf(workspace, from.source, [itemsOf(planOf(from, NO_SEED), from), digests]));
   const problems = blockers(plan.source);
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
   const target = await begunCopy(workspace, plan) ?? await workspace.create(from.source.project.name, from.source.project.description, plan.columns());
   const items = itemsOf(plan, from);
   for (const part of inParts(target.notTaken(items))) {
-    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await from.read(item.source) }))));
+    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await read(item.source) }))));
   }
   // From the server and not from memory: this is what will be left
-  const isComplete = await workspace.readAgain(target.id, ({ state }) => items.every(({ objectId, parentId }) => state.usedIds.has(objectId) && state.tickets.get(parentId ?? objectId)?.incomplete === false));
-  if (!isComplete) throw new MessageError(message('Project {id} does not contain everything that was to be saved. Try again', { id: target.id }));
+  if (!await workspace.readAgain(target.id, (project) => isSaved(project, items, read))) throw new MessageError(message('Project {id} does not contain everything that was to be saved. Try again', { id: target.id }));
   return target;
 }
 
-function planOf(workspace: Workspace, { source }: CopySource): TakeoverPlan {
-  const seed = seedOf(workspace, source);
+/** Whether all of this was written, exactly so, and nothing of it was removed for good. Work since then may have changed it: the history still has it. */
+export async function isSaved(project: Project, items: readonly PlannedItem[], read: (file: SourceFile) => Promise<Buffer>): Promise<boolean> {
+  const nameOf = ({ kind, objectId }: Pick<Change, 'kind' | 'objectId'>): string => `${kind}/${objectId}`;
+  const written = new Map<string, Change>();
+  for (const { seq } of project.entries) for (const change of project.changesAt(seq)) if (!written.has(nameOf(change))) written.set(nameOf(change), change);
+  const inOrder = (content: object): string => JSON.stringify(Object.entries(content).sort(([a], [b]) => (a < b ? -1 : 1)));
+  for (const item of items) {
+    const { objectId, parentId = objectId, texts, values, source } = item;
+    const change = written.get(nameOf(item));
+    if (change === undefined || project.state.tickets.get(parentId)?.incomplete !== false) return false;
+    if (item.kind !== 'ticket.delete' && inOrder(change.content ?? {}) !== inOrder({ ...texts, ...values })) return false;
+    if (source === undefined) continue;
+    try {
+      if (!project.content(change.file as FileRef).equals(await read(source))) return false;
+    } catch (error) {
+      if (error instanceof E2eError) return false;
+      throw error;
+    }
+  }
+  return true;
+}
+
+function planOf({ source }: CopySource, seed: string): TakeoverPlan {
   const byId = new Map(source.tickets.map((ticket) => [ticket.id, ticket]));
   const [first = '', last = ''] = [source.project.columns[0]?.id, source.project.columns.at(-1)?.id];
   const copied = ({ dependsOn }: SourceTicket): SourceTicket[] => dependsOn.flatMap((id) => byId.get(id) ?? []);
@@ -76,14 +104,18 @@ function verdictsOn({ review, approvedAt }: DraftOrigin): string[] {
 }
 
 /** Only a takeover can state an origin. Here the owner writes it down in comments. */
-function itemsOf(plan: TakeoverPlan, { about }: CopySource): PlannedItem[] {
+function itemsOf(plan: TakeoverPlan, { source, about }: CopySource): PlannedItem[] {
+  const described = (origin: TicketOrigin): string => {
+    const others = leftOut(source, source.tickets.find(({ id }) => id === origin.id) as SourceTicket);
+    return [about(origin), ...(others.length === 0 ? [] : [`Depends on tickets that were not copied with it: ${others.join(', ')}.`])].join('\n\n');
+  };
   return plan.items().flatMap((item): PlannedItem[] => {
     const { [ORIGIN]: json, [HISTORY]: history, ...texts } = item.texts ?? {};
     if (json === undefined) return [item];
     const origin = parse(json) as TicketOrigin;
     const note = (body: string): PlannedItem => ({ kind: 'comment.create', objectId: plan.newId('about', item.objectId), parentId: item.parentId ?? item.objectId, texts: { body } });
     const by = `${String(origin.author)}, ${origin.createdAt} UTC`;
-    if (item.kind === 'ticket.create') return [{ ...item, texts }, note(about(origin)), ...(history === undefined ? [] : [{ ...note(describeHistory(parse(history) as EarlierChange[])), objectId: plan.newId('history', item.objectId) }])];
+    if (item.kind === 'ticket.create') return [{ ...item, texts }, note(described(origin)), ...(history === undefined ? [] : [{ ...note(describeHistory(parse(history) as EarlierChange[])), objectId: plan.newId('history', item.objectId) }])];
     if (item.kind === 'comment.create') return [{ ...item, texts: { body: `${by}:\n\n${texts['body'] ?? ''}` } }];
     if (item.kind === 'draft.screenshot') return [{ ...item, texts }];
     return [{ ...item, texts }, note([`"${texts['title'] ?? ''}": ${by}`, ...(item.kind === 'draft.save' ? verdictsOn(parse(json) as DraftOrigin) : [])].join('\n\n'))];

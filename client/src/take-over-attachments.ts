@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { BoardDiagram, BoardDraft, BoardScreenshot, DraftVersion } from '../../src/e2e/attachments.js';
 import { ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
 import type { SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover-source.js';
@@ -120,6 +121,25 @@ export async function readFile(api: Api, projectId: string, { draftId, version, 
   return checkScreenshot({ png_base64, width, height, theme }).png;
 }
 
+/** Every file at these tickets. */
+export const filesIn = (tickets: readonly SourceTicket[]): SourceFile[] => tickets.flatMap(({ drafts }) => drafts.flatMap(
+  ({ id: draftId, version, screenshots }) => [{ draftId, version }, ...screenshots.map((screenshot) => ({ draftId, version, screenshot }))]));
+
+export interface LoadedFiles { readonly read: (source: SourceFile) => Promise<Buffer>; readonly digests: readonly string[] }
+/** Reads each of them once, so that everything that follows is about the same bytes. */
+export async function loadFiles(files: readonly SourceFile[], read: (source: SourceFile) => Promise<Buffer>, progress: (done: number, total: number) => void = (): void => undefined): Promise<LoadedFiles> {
+  const nameOf = ({ draftId, version, screenshot }: SourceFile): string => JSON.stringify([draftId, version, screenshot?.id ?? null]);
+  const contents = new Map<string, Buffer>();
+  const digests: string[] = [];
+  for (const [index, file] of files.entries()) {
+    progress(index, files.length);
+    const content = await read(file);
+    contents.set(nameOf(file), content);
+    digests.push(createHash('sha256').update(content).digest('hex'));
+  }
+  return { digests, read: (file) => Promise.resolve(contents.get(nameOf(file)) as Buffer) };
+}
+
 // ---- Comparison ----
 
 /** Names what differs, except the content of files. */
@@ -140,15 +160,17 @@ export function attachmentDifferences(taken: BoardTicket, items: readonly Planne
   ];
 }
 
-/** Whether one file of the new project has exactly the bytes the old one shows now. */
-export async function isSameFile(project: Project, { objectId, parentId = '', values, source }: PlannedItem, read: (source: SourceFile) => Promise<Buffer>): Promise<boolean> {
+/** One file as the new project has it. Throws an `E2eError` if it is gone. */
+export function takenFile(project: Project, { objectId, parentId = '', values }: PlannedItem): Buffer {
   const draftId = values?.['draft'] ?? objectId;
   const version = project.state.tickets.get(parentId)?.drafts.find(({ id }) => id === draftId)?.versions[0] as DraftVersion;
-  const isDraft = draftId === objectId;
-  const { file } = isDraft ? version : version.screenshots.find(({ id }) => id === objectId) as BoardScreenshot;
-  const content = await read(source as SourceFile);
-  return project.content(file).equals(content);
+  const { file } = draftId === objectId ? version : version.screenshots.find(({ id }) => id === objectId) as BoardScreenshot;
+  return project.content(file);
 }
+
+/** Whether it has exactly the bytes the old one shows now. */
+export const isSameFile = async (project: Project, item: PlannedItem, read: (source: SourceFile) => Promise<Buffer>): Promise<boolean> =>
+  takenFile(project, item).equals(await read(item.source as SourceFile));
 
 // ---- Reading what is written next to taken over attachments ----
 

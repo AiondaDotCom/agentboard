@@ -304,7 +304,7 @@ describe('a rejected takeover deleted for good', () => {
     const { found, message } = await refusal();
     expect(message).toMatch(/Unknown work/);
     expect(found.tickets).toHaveLength(1);
-    expect([...found.tickets[0]?.parts ?? []].sort()).toEqual(['comments', 'drafts', 'fields', 'process diagrams']);
+    expect([...found.tickets[0]?.parts ?? []].sort()).toEqual(['comments', 'drafts', 'fields', 'history', 'process diagrams']);
     const saved = await new Rescue(owner).bring(await new Rescue(owner).view(id), 'Saved', found.tickets.map((each) => each.id));
     expect(ticketViews(saved)).toMatchObject([{ title: 'Readable' }]);
     await refusal('something else');

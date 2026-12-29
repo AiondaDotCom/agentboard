@@ -100,6 +100,12 @@ export class Rescue {
   /** Every change of all histories that was not deleted for good, the oldest first. */
   async changes(id: string): Promise<Read[]> { return (await this.read(id)).changes; }
 
+  /** The same, and what reads the files in them. That throws if a file is not there. */
+  async changesWithFiles(id: string): Promise<{ changes: Read[]; load: (file: FileRef | undefined) => Buffer }> {
+    const { all, keys, changes } = await this.read(id);
+    return { changes, load: loaderOf(id, all, keys) };
+  }
+
   private async read(id: string): Promise<{ all: readonly StoredEntry[]; counted: readonly StoredEntry[]; others: readonly StoredEntry[]; keys: Keys; changes: Read[] }> {
     const { counted, others, keys: wrapped } = await this.entries(id);
     const all = [...counted, ...others].sort((a, b) => a.entry.seq - b.entry.seq);
@@ -153,14 +159,7 @@ export class Rescue {
     const isHidden = has(counted, 'reject') || (has(others, 'release') && !has(counted, 'release'));
     const elsewhere = new Set(others.flatMap((stored) => readEntry(stored, keys)).flatMap(({ ticketId }) => ticketId ?? []));
     const ofTickets = new Set(changes.flatMap(({ ticketId }) => (ticketId !== null && (isHidden || elsewhere.has(ticketId)) ? [ticketId] : [])));
-    const blocks = new Map(all.flatMap(({ entry, blocks: given }) => entry.blocks.map((block, index) => [block.id, given[index] ?? null] as const)));
-    const load = (file: FileRef | undefined): Buffer => {
-      for (const key of file === undefined ? [] : keys.get(file.epoch) ?? []) {
-        const content = attempt(() => openFile(file as FileRef, (block) => blocks.get(block) ?? null, { projectId: id, epoch: (file as FileRef).epoch }, key));
-        if (content !== null) return content;
-      }
-      throw new Error('It cannot be decrypted');
-    };
+    const load = loaderOf(id, all, keys);
     const found = [...ofTickets].map((ticketId) => ticketFrom(ticketId, changes.filter((each) => each.ticketId === ticketId), load, files));
     // The entries name the blocks of the files by their hash
     const digest = createHash('sha256').update(JSON.stringify([all.map(({ entry }) => entryHash(entry)), projectTexts, columns, agents, found])).digest('hex');
@@ -185,6 +184,17 @@ export class Rescue {
   }
 
   private owners(): Workspace['identity']['owner'][] { return [this.workspace.identity.owner, ...this.workspace.identity.former ?? []]; }
+}
+
+function loaderOf(id: string, all: readonly StoredEntry[], keys: Keys): (file: FileRef | undefined) => Buffer {
+  const blocks = new Map(all.flatMap(({ entry, blocks: given }) => entry.blocks.map((block, index) => [block.id, given[index] ?? null] as const)));
+  return (file) => {
+    for (const key of file === undefined ? [] : keys.get(file.epoch) ?? []) {
+      const content = attempt(() => openFile(file as FileRef, (block) => blocks.get(block) ?? null, { projectId: id, epoch: (file as FileRef).epoch }, key));
+      if (content !== null) return content;
+    }
+    throw new Error('It cannot be decrypted');
+  };
 }
 
 /** One ticket put together from everything that could be read of it. */

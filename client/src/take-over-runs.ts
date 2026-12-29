@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type { Express, Request, RequestHandler } from 'express';
 import { BoardRuleError } from '../../src/e2e/board.js';
 import { message, MessageError, type Message } from './message.js';
 import type { Workspace } from './project.js';
-import { TakeOver, type Dialog, type Option } from './take-over.js';
+import { TakeOver, targetOf, type Dialog, type Option } from './take-over.js';
 
 /** Takeovers from the local board. The steps are those of the command line, only the questions appear in the browser. */
 
@@ -19,6 +20,8 @@ interface Question {
   readonly options?: readonly Option[];
 }
 export interface RunView {
+  /** Goes back with every answer. Questions of all runs have the same numbers. */
+  readonly id: string;
   readonly action: Action;
   readonly status: 'working' | 'asking' | 'done' | 'failed';
   /** Everything said since the last answer. */
@@ -41,6 +44,7 @@ function fits(value: unknown, { kind, options = [] }: Question): value is Answer
 
 /** One takeover in progress. Waits for the browser as long as needed. */
 class Run implements Dialog {
+  readonly id = randomUUID();
   readonly finished: Promise<void>;
   private status: 'working' | 'done' | 'failed' = 'working';
   private messages: Message[] = [];
@@ -64,11 +68,11 @@ class Run implements Dialog {
 
   view(): RunView {
     const question = this.open?.question ?? null;
-    return { action: this.action, status: question === null ? this.status : 'asking', messages: this.messages, question, progress: this.steps };
+    return { id: this.id, action: this.action, status: question === null ? this.status : 'asking', messages: this.messages, question, progress: this.steps };
   }
 
-  answer(number: unknown, value: unknown): void {
-    if (this.open === undefined || this.open.question.number !== number) throw new BoardRuleError('changed', 'This question was already answered');
+  answer(run: unknown, number: unknown, value: unknown): void {
+    if (run !== this.id || this.open === undefined || this.open.question.number !== number) throw new BoardRuleError('changed', 'This question was already answered');
     const { question, resolve, reject } = this.open;
     if (value !== CANCELLED && !fits(value, question)) throw new BoardRuleError('invalid', 'This is not an answer to the question');
     this.open = undefined;
@@ -158,10 +162,10 @@ export class TakeOverRuns {
     return this.runs.get(sourceId)?.view() ?? null;
   }
 
-  answer(sourceId: string, number: unknown, value: unknown): RunView {
+  answer(sourceId: string, id: unknown, number: unknown, value: unknown): RunView {
     const run = this.runs.get(sourceId);
     if (run === undefined) throw new BoardRuleError('not_found', 'This takeover is not open here. Start it again');
-    run.answer(number, value);
+    run.answer(id, number, value);
     return run.view();
   }
 
@@ -172,11 +176,11 @@ export class TakeOverRuns {
 }
 
 /** Names come from the server. How far a takeover is follows from the signed chains. */
-async function listSources(workspace: Workspace): Promise<SourceView[]> {
+export async function listSources(workspace: Workspace): Promise<SourceView[]> {
   const known = await workspace.refresh();
   const sources = await workspace.api.call<{ id: string; name: string; takenOver?: unknown }[]>('GET', '/takeovers');
   return sources.map(({ id, name, takenOver }) => {
-    const project = [...known, ...workspace.purged].find(({ state: { takeover } }) => takeover?.source === id && takeover.status !== 'rejected');
+    const project = targetOf([...known, ...workspace.purged], id, workspace.directory.decided);
     // The archive can outlive the new project
     const status = project?.state.purged === true ? 'purged' : project?.state.takeover?.status as 'running' | 'released' | undefined;
     return { id, name, status: status ?? (takenOver === undefined ? 'readable' : 'unknown'), projectId: project?.id ?? null };
@@ -189,7 +193,7 @@ export function takeOverRoutes(app: Express, runs: TakeOverRuns, workspace: () =
   app.get('/api/local/takeovers/:id', answer((req) => runs.view(source(req))));
   app.post('/api/local/takeovers/:id', answer((req) => runs.start(workspace(), source(req), (req.body as { action?: unknown }).action)));
   app.post('/api/local/takeovers/:id/answer', answer((req) => {
-    const { question, value } = req.body as { question?: unknown; value?: unknown };
-    return runs.answer(source(req), question, value);
+    const { run, question, value } = req.body as { run?: unknown; question?: unknown; value?: unknown };
+    return runs.answer(source(req), run, question, value);
   }));
 }

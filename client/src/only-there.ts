@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
-import { ORIGIN } from '../../src/e2e/board.js';
+import { HISTORY, ORIGIN } from '../../src/e2e/board.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
+import { ValidationError } from '../../src/services/errors.js';
 import { ServerError, type Api } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import type { Project, Workspace } from './project.js';
 import type { Read } from './reading.js';
 import { Rescue } from './rescue.js';
 import { route } from './route.js';
-import { parse, type PlannedItem } from './take-over-attachments.js';
-import { TakeoverPlan, type ProjectOrigin, type TicketOrigin } from './take-over-plan.js';
+import { parse, readFile, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
+import { FormerNames } from './take-over-names.js';
+import { isSameColumns, TakeoverPlan, type EarlierChange, type ProjectOrigin, type TicketOrigin } from './take-over-plan.js';
 
 /**
  * What only the new project of a takeover has. Rejecting hides it and deleting for good
@@ -39,10 +41,14 @@ export const readIfThere = (api: Api, id: string): Promise<TakeoverSource | null
   throw error;
 });
 
+/** One thing the old project lacks. `what` is what exactly, so that the confirmation covers it. */
+interface Loss { readonly part: string; readonly what: unknown }
+const contentOf = ({ hash, change: { kind, objectId, file }, texts, values, unreadable }: Read): unknown => [hash, kind, objectId, texts, values, file?.blocks ?? null, unreadable];
+
 /** In all histories the server has, also in those that do not count. `source` is the old project. */
 export async function onlyThere(workspace: Workspace, projectId: string, source: string): Promise<OnlyThere> {
   const old = await readIfThere(workspace.api, source);
-  const changes = await new Rescue(workspace).changes(projectId);
+  const { changes, load } = await new Rescue(workspace).changesWithFiles(projectId);
   const start = changes.find(({ change }) => change.kind === 'project.create');
   const origin = parse(start?.texts[ORIGIN] ?? 'null') as ProjectOrigin | null;
   // Without the start nobody knows which ids belong together. Then everything counts as new
@@ -50,51 +56,132 @@ export async function onlyThere(workspace: Workspace, projectId: string, source:
   const known = new Map((plan === null ? [] : plan.source.tickets).map((ticket) => [plan?.newId('ticket', ticket.id), ticket]));
   const byTicket = new Map<string, Read[]>();
   for (const each of changes) if (each.ticketId !== null) byTicket.set(each.ticketId, [...byTicket.get(each.ticketId) ?? [], each]);
-  const tickets = [...byTicket].flatMap(([id, all]) => {
+  /** Files of the copy that cannot be read. Nothing more can be lost of them, but the owner confirms the list as it is. */
+  const unavailable: string[] = [];
+  const isSameContent = async (item: PlannedItem, { change }: Read): Promise<boolean> => {
+    let content: Buffer;
+    try {
+      content = load(change.file);
+    } catch {
+      unavailable.push(change.objectId);
+      return true;
+    }
+    try {
+      return content.equals(await readFile(workspace.api, source, item.source as SourceFile));
+    } catch (error) {
+      // Not there, or not what it should be
+      if (error instanceof ValidationError || (error instanceof ServerError && error.status === 404)) return false;
+      throw error;
+    }
+  };
+  const names = plan === null ? null : new FormerNames(plan.source);
+  const losses: [id: string, what: unknown][] = [];
+  const tickets: OnlyThere['tickets'][number][] = [];
+  for (const [id, all] of byTicket) {
     const ticket = known.get(id);
-    const parts = plan === null || ticket === undefined ? ['the whole ticket'] : partsOf(all, plan, ticket);
+    const lost = plan === null || names === null || ticket === undefined ? all.map((each): Loss => ({ part: 'the whole ticket', what: contentOf(each) })) : await lossesOf(all, plan, ticket, names, isSameContent);
+    if (lost.length === 0) continue;
     const title = all.filter(({ change, texts }) => change.objectId === id && texts['title'] !== undefined).at(-1)?.texts['title'] ?? id;
-    return parts.length === 0 ? [] : [{ id, title, parts }];
-  });
+    tickets.push({ id, title, parts: [...new Set(lost.map(({ part }) => part))] });
+    losses.push(...lost.map(({ what }): [string, unknown] => [id, what]));
+  }
   // The end of a restore writes everything down again, also what nobody has changed
   const stateOf = ({ texts, values }: Pick<Read, 'texts' | 'values'>): string => JSON.stringify([Object.entries(texts).filter(([field]) => field !== ORIGIN).sort(([a], [b]) => (a < b ? -1 : 1)), values['columns']]);
-  const isChanged = (each: Read): boolean => each.change.kind === 'project.update' || (each.change.kind === 'project.state' && (start === undefined || stateOf(each) !== stateOf(start)));
-  const project = changes.some(isChanged);
-  const all = project ? [{ id: projectId, title: changes.filter(({ change, texts }) => change.objectId === projectId && texts['name'] !== undefined).at(-1)?.texts['name'] ?? projectId, parts: ['name, description or columns of the project'] }, ...tickets] : tickets;
-  return { digest: createHash('sha256').update(JSON.stringify([old !== null, all, changes.length])).digest('hex'), isOldThere: old !== null, tickets: all };
+  const isChanged = (each: Read): boolean => each.change.kind === 'project.update' || (each.change.kind === 'project.state' && (start === undefined || stateOf(each) !== stateOf(start)))
+    || (each === start && plan !== null && !isSameProject(start, plan));
+  const ofProject = changes.filter(isChanged);
+  const project = { id: projectId, title: changes.filter(({ change, texts }) => change.objectId === projectId && texts['name'] !== undefined).at(-1)?.texts['name'] ?? projectId, parts: ['name, description or columns of the project'] };
+  const all = ofProject.length > 0 ? [project, ...tickets] : tickets;
+  const digest = createHash('sha256').update(JSON.stringify([old !== null, all, losses, ofProject.map(contentOf), unavailable])).digest('hex');
+  return { digest, isOldThere: old !== null, tickets: all };
+}
+
+function isSameProject({ texts, values }: Read, plan: TakeoverPlan): boolean {
+  const { name, description } = plan.source.project;
+  const columns = Array.isArray(values['columns']) ? values['columns'] as string[] : [];
+  return (texts['name'] ?? '') === name && (texts['description'] ?? '') === description && isSameColumns(columns, (field) => texts[field] ?? '', plan.columns());
 }
 
 const sorted = (value: unknown): string => JSON.stringify(Array.isArray(value) ? [...value as string[]].sort() : value);
 
 /** What the old ticket lacks. If it is newer than the copy, it is no loss. */
-function partsOf(changes: readonly Read[], plan: TakeoverPlan, ticket: SourceTicket): string[] {
-  const planned = new Map(plan.itemsOf(ticket).filter(({ kind }) => kind !== 'ticket.delete').map((item) => [item.objectId, item]));
-  const parts = new Set<string>();
-  /** Copies of an earlier version than the old project has now. */
+async function lossesOf(changes: readonly Read[], plan: TakeoverPlan, ticket: SourceTicket, names: FormerNames, isSameContent: (item: PlannedItem, copy: Read) => Promise<boolean>): Promise<Loss[]> {
+  const items = plan.itemsOf(ticket).filter(({ kind }) => kind !== 'ticket.delete');
+  const planned = new Map(items.map((item) => [item.objectId, item]));
+  const created = items[0] as PlannedItem;
+  const losses: Loss[] = [];
+  /** Copies of an earlier version than the old project has now. The parts of a takeover are in any order. */
   const superseded = new Set<string>();
-  const drafts = new Map(changes.filter(({ change }) => change.kind === 'draft.save').map(({ hash, change }) => [hash, change.objectId]));
-  for (const { change: { kind, objectId, refers }, texts, values } of changes) {
-    const item = planned.get(objectId);
-    if (kind === 'ticket.create' && isOlder(item as PlannedItem, ticket, texts, values)) parts.add('fields');
-    if (kind === 'ticket.update' && Object.keys({ ...texts, ...values }).some((field) => field !== 'assignee')) parts.add('fields');
-    if (kind === 'comment.create' && item === undefined) parts.add('comments');
-    if (kind === 'draft.save' || kind === 'diagram.save') {
-      const [copy, now] = [texts[ORIGIN], item?.texts?.[ORIGIN]].map((json) => parse(json ?? 'null') as { version: number; createdAt: string } | null);
-      if (copy && now && now.version > copy.version) superseded.add(objectId);
-      else if (!copy || !now || now.version < copy.version || now.createdAt !== copy.createdAt) parts.add(kind === 'draft.save' ? 'drafts' : 'process diagrams');
-    }
-    if (kind === 'draft.review' || kind === 'draft.approve') parts.add('reviews of drafts');
-    if (kind === 'draft.screenshot' && item === undefined && !superseded.has(drafts.get(refers?.hash ?? '') ?? '')) parts.add('screenshots');
+  const versions = ({ change, texts }: Read): ({ version: number; createdAt: string } | null)[] => [texts[ORIGIN], planned.get(change.objectId)?.texts?.[ORIGIN]].map((json) => parse(json ?? 'null') as { version: number; createdAt: string } | null);
+  for (const each of changes) {
+    const [copy, now] = each.change.kind === 'draft.save' || each.change.kind === 'diagram.save' ? versions(each) : [];
+    if (copy && now && now.version > copy.version) superseded.add(each.change.objectId);
   }
-  return [...parts];
+  const drafts = new Map(changes.filter(({ change }) => change.kind === 'draft.save').map(({ hash, change }) => [hash, change.objectId]));
+  const isSuperseded = ({ change: { refers }, values }: Read): boolean => superseded.has(refers === undefined ? String(values['draft']) : drafts.get(refers.hash) ?? '');
+
+  for (const each of changes) {
+    const { change: { kind, objectId }, texts, values } = each;
+    const item = planned.get(objectId);
+    const lose = (part: string): void => { losses.push({ part, what: contentOf(each) }); };
+    const isSameItem = (fields: readonly string[]): boolean => fields.every((field) => (texts[field] ?? '') === (item?.texts?.[field] ?? '')) && names.isSameOrigin(parse(texts[ORIGIN] ?? 'null'), parse(item?.texts?.[ORIGIN] ?? 'null'));
+    switch (kind) {
+      case 'ticket.create': for (const part of olderParts(created, ticket, texts, values, names)) lose(part); break;
+      case 'ticket.update': if (Object.keys({ ...texts, ...values }).length > 0) lose('fields'); break;
+      case 'ticket.delete': if (ticket.deletion === null && !isContinued(created, ticket, changes, names)) lose('deletion'); break;
+      case 'ticket.restore': if (ticket.deletion !== null) lose('deletion'); break;
+      case 'comment.create': if (item === undefined || !isSameItem(['body'])) lose('comments'); break;
+      case 'draft.save': case 'diagram.save': {
+        if (superseded.has(objectId)) break;
+        const [copy, now] = versions(each);
+        const isDraft = kind === 'draft.save';
+        const { review: before = null, approvedAt: approvedBefore = null, ...rest } = { ...copy } as Partial<DraftOrigin>;
+        const { review = null, approvedAt = null, ...present } = { ...now } as Partial<DraftOrigin>;
+        const isSame = Boolean(copy) && Boolean(now) && names.isSameOrigin(rest, present) && ['title', 'diagram'].every((field) => (texts[field] ?? '') === (item?.texts?.[field] ?? ''));
+        if (!isSame || (isDraft && !await isSameContent(item as PlannedItem, each))) lose(isDraft ? 'drafts' : 'process diagrams');
+        // A later one takes its place
+        const isReviewLost = before !== null && !names.isSameOrigin(before, review) && !(review !== null && review.createdAt > before.createdAt);
+        if (isReviewLost || (approvedBefore !== null && (approvedAt === null || approvedAt < approvedBefore))) lose('reviews of drafts');
+        break;
+      }
+      case 'diagram.delete': if (item !== undefined) lose('process diagrams'); break;
+      case 'draft.review': case 'draft.approve': lose('reviews of drafts'); break;
+      case 'draft.screenshot': if (!isSuperseded(each) && (item === undefined || !isSameItem(['info']) || !await isSameContent(item, each))) lose('screenshots'); break;
+      default:
+    }
+  }
+  return losses;
 }
 
-/** The old ticket was set back to a state before the copy. */
-function isOlder({ texts: wanted = {}, values: planned = {} }: PlannedItem, { updatedAt }: SourceTicket, texts: Read['texts'], values: Read['values']): boolean {
+const historyIn = (json: string | undefined): EarlierChange[] => (parse(json ?? 'null') as EarlierChange[] | null) ?? [];
+
+/** Whether the old ticket has everything that had happened before the copy, and more since. */
+function isNewer({ texts: wanted = {} }: PlannedItem, { updatedAt }: SourceTicket, texts: Read['texts'], names: FormerNames): boolean {
   const origin = parse(texts[ORIGIN] ?? 'null') as TicketOrigin | null;
-  if (origin !== null && updatedAt > origin.updatedAt) return false;
-  return ['title', 'description', 'blockedReason'].some((field) => (texts[field] ?? '') !== (wanted[field] ?? ''))
-    || Object.entries(planned).some(([field, value]) => field !== 'assignee' && sorted(values[field] ?? null) !== sorted(value));
+  const [then, now] = [historyIn(texts[HISTORY]), historyIn(wanted[HISTORY])];
+  return origin !== null && names.isContinued(then, now) && (now.length > then.length || updatedAt > origin.updatedAt);
+}
+const isContinued = (created: PlannedItem, ticket: SourceTicket, changes: readonly Read[], names: FormerNames): boolean => {
+  const copy = changes.find(({ change }) => change.kind === 'ticket.create');
+  return copy !== undefined && isNewer(created, ticket, copy.texts, names);
+};
+
+/** The old ticket was set back to a state before the copy, or has gone on from there. */
+function olderParts(created: PlannedItem, ticket: SourceTicket, texts: Read['texts'], values: Read['values'], names: FormerNames): string[] {
+  const { texts: wanted = {}, values: planned = {} } = created;
+  if (isNewer(created, ticket, texts, names)) return [];
+  const origin = parse(texts[ORIGIN] ?? 'null') as TicketOrigin | null;
+  const { deletion = null } = (parse(wanted[ORIGIN] ?? 'null') as TicketOrigin | null) ?? {};
+  const isField = ['title', 'description', 'blockedReason'].some((field) => (texts[field] ?? '') !== (wanted[field] ?? ''))
+    || Object.entries(planned).some(([field, value]) => field !== 'assignee' && sorted(values[field] ?? null) !== sorted(value))
+    || (origin?.assignee?.id ?? ticket.assigneeId) !== ticket.assigneeId;
+  // The tickets around it are compared on their own
+  const about = (each: TicketOrigin['deletion']): unknown => (each === null ? null : { time: each.time, author: each.author, column: each.column });
+  return [
+    ...(isField ? ['fields'] : []),
+    ...(names.isContinued(historyIn(texts[HISTORY]), historyIn(wanted[HISTORY])) ? [] : ['history']),
+    ...(!origin?.deletion || names.isSameOrigin(about(origin.deletion), about(deletion)) ? [] : ['deletion']),
+  ];
 }
 
 /** The answer names the list, so that the next attempt can confirm it. */

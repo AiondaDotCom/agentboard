@@ -42,11 +42,11 @@ export class Directory {
   constructor(private readonly api: Api, private readonly store: Store, private readonly identity: Identity) {}
 
   private get known(): Signed | undefined { return this.store.read(DIRECTORY_FILE) as Signed | undefined; }
-  /** As far as it counts. Whoever stole earlier keys of the owner could have allowed anything, but encrypted stays encrypted, and deleted deleted. */
+  /** As far as it counts. Whoever stole earlier keys of the owner could have allowed or decided anything, but encrypted stays encrypted, and deleted deleted. */
   private get trusted(): ProjectDirectory | undefined {
     const directory = this.known?.directory;
     if (directory === undefined || directory.owner === keyId(this.identity.owner)) return directory;
-    return { ...directory, version: 0, projects: Object.fromEntries(Object.entries(directory.projects).filter(([, mode]) => mode !== 'plain')), names: {} };
+    return { v: 1, owner: directory.owner, version: 0, projects: Object.fromEntries(Object.entries(directory.projects).filter(([, mode]) => mode !== 'plain')), names: {} };
   }
   private get local(): Local { return this.store.read(LOCAL_FILE) as Local | undefined ?? { created: [], allowed: [] }; }
 
@@ -64,7 +64,7 @@ export class Directory {
   }
 
   /** What the owner has decided outside of the projects, see `Decided`. */
-  get decided(): Readonly<Record<string, Decided>> { return this.known?.directory.decided ?? {}; }
+  get decided(): Readonly<Record<string, Decided>> { return this.trusted?.decided ?? {}; }
   /** Nothing waits for this project. Only counts as long as it cannot be checked. */
   isGivenUp(id: string): boolean { return ['uncheckable', 'givenUp'].includes(ownValue(this.decided, id)?.as ?? ''); }
 
@@ -147,9 +147,13 @@ export class Directory {
     return this.changeLocal((local) => ({ ...agreed(local, id), created: without(local.created), allowed: without(local.allowed) }));
   }
 
-  /** This agent has renamed the project itself. Other names it has sent can still arrive. */
+  /** This agent has renamed the project itself. Other names it has sent can still arrive. A name nobody has chosen still needs a person. */
   renamed({ id, name }: Named): Promise<void> {
-    return this.changeLocal((local) => ({ ...agreed(local, id, name), chosen: withoutChosen(local, { id, name }) }));
+    return this.changeLocal((local) => {
+      const shown = ownValue(local.renamed, id);
+      const next = { ...agreed(local, id, name), chosen: withoutChosen(local, { id, name }) };
+      return shown === undefined || shown === name ? next : { ...next, renamed: { ...next.renamed, [id]: shown } };
+    });
   }
 
   /** This agent is about to rename the project. */
@@ -217,9 +221,21 @@ export class Directory {
         if (!(error instanceof ServerError) || error.code !== 'directory_outdated' || attempt === 5) throw error;
         continue;
       }
+      // It counts from now on, whatever the server shows next
+      await this.keep(signed);
       await this.load();
+      if (this.isOutdated) throw new TamperError('it confirms a project directory and does not show it');
       return;
     }
+  }
+
+  private keep(signed: Signed): Promise<void> {
+    return this.store.exclusively(DIRECTORY_FILE, () => {
+      const known = this.known?.directory;
+      // Another computer may have been faster
+      if (known?.owner !== signed.directory.owner || known.version < signed.directory.version) this.store.write(DIRECTORY_FILE, signed);
+      return Promise.resolve();
+    });
   }
 
   /** The server has less than this computer. The owner replaces it, for everyone else it is a warning. */
@@ -231,15 +247,15 @@ export class Directory {
   /**
    * After a change of the owner's keys, until it is signed again. A thief may have
    * signed it with the old keys, also before the change: encrypted projects stay
-   * encrypted, but what may be readable needs a new decision.
+   * encrypted, but what may be readable needs a new decision, and so does what was decided after a restore.
    */
   private async fromFormerOwner(found: ProjectDirectory): Promise<ProjectDirectory> {
     this.isOutdated = true;
     await this.keepFormer(found);
     const { trusted } = this;
     const settled = Object.fromEntries(Object.entries(found.projects).filter(([, mode]) => mode !== 'plain'));
-    const decided = { ...found.decided, ...this.known?.directory.decided };
-    return { v: 1, owner: found.owner, version: trusted?.version ?? 0, projects: { ...trusted?.projects, ...settled }, names: trusted?.names ?? {}, ...(Object.keys(decided).length === 0 ? {} : { decided }) };
+    const { decided } = trusted ?? {};
+    return { v: 1, owner: found.owner, version: trusted?.version ?? 0, projects: { ...trusted?.projects, ...settled }, names: trusted?.names ?? {}, ...(decided === undefined ? {} : { decided }) };
   }
 
   /** What earlier keys had allowed, with every name, until the person has decided. The new directory no longer contains it. */
@@ -300,6 +316,7 @@ export class Directory {
 function requireAll(before: ProjectDirectory, after: ProjectDirectory): void {
   const readable = downgraded(before, after);
   if (readable.length > 0) throw new TamperError(`the project directory no longer names these projects as encrypted or deleted: ${readable.join(', ')}`);
-  const back = takenBack(before, after);
+  // What earlier keys had decided needs a new decision
+  const back = before.owner === after.owner ? takenBack(before, after) : [];
   if (back.length > 0) throw new TamperError(`the project directory no longer has what was decided about these projects: ${back.join(', ')}`);
 }
