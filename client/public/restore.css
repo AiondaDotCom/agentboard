@@ -53,8 +53,6 @@
 .restore .restore-waiting { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 
 @media (max-width: 600px) {
-  body { padding: 0; }
-  .restore { padding: 18px 16px; border: 0; border-radius: 0; min-height: 100dvh; }
   #steps li { flex-basis: 40%; }
 }
 .restore form + .restore-card { margin-top: 16px; }

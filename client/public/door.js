@@ -107,6 +107,22 @@
 
   // ---- Setup, or new factors for the same keys ----
 
+  /** Once, the ticket turns into what the server gets to see. */
+  function encryptView() {
+    const target = $('view-cipher');
+    const cipher = target.textContent;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const readable = t('Fix the login on phones').padEnd(cipher.length);
+    const started = performance.now() + 500;
+    const step = (now) => {
+      const count = Math.max(0, Math.min(cipher.length, Math.floor((now - started) / 45)));
+      target.textContent = cipher.slice(0, count) + readable.slice(count);
+      if (count < cipher.length) requestAnimationFrame(step);
+      else target.textContent = cipher;
+    };
+    requestAnimationFrame(step);
+  }
+
   function showSetup() {
     const { phrase, sheet } = state.offer;
     $('words').replaceChildren(...phrase.split(' ').map((word) => Object.assign(document.createElement('li'), { textContent: word })));
@@ -116,6 +132,8 @@
     $('sheet-date').textContent = sheet.date;
     const isFirst = state.mode === 'setup';
     $('intro').hidden = $('connect').hidden = !isFirst;
+    document.querySelector('.door').classList.toggle('is-first', isFirst);
+    if (isFirst) encryptView();
     if (isFirst) {
       $('connect-claude').textContent = `claude mcp add -s user agentboard-encrypted -- ${state.start} mcp`;
       $('connect-codex').textContent = `codex mcp add agentboard-encrypted -- ${state.start} mcp`;

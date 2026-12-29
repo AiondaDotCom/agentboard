@@ -11,10 +11,13 @@
 </head>
 <body>
   <main class="door">
+    <div class="door-brand">
     <header>
-      <span class="door-logo">Agentboard</span>
+      <span class="door-logo"><img src="/aionda_logo.png" alt="Aionda">Agentboard</span>
       <select data-language-select aria-label="Language / Sprache"><option value="en">English</option><option value="de">Deutsch</option></select>
     </header>
+    </div>
+    <div class="door-body">
     <h1 data-i18n="Owner keys and computers"></h1>
     <p><a href="/" data-i18n="Back to the board"></a></p>
     <p data-i18n="Fingerprint of the owner"></p>
@@ -92,7 +95,9 @@
       <a class="door-button" id="change" href="/new-keys" data-i18n="Change the owner keys"></a>
     </section>
     <p id="error" class="door-error" role="alert"></p>
+    </div>
   </main>
+  <footer class="door-footer"><a href="https://aionda.com" target="_blank" rel="noopener noreferrer">aionda.com</a></footer>
   <script src="/owner-keys.js"></script>
 </body>
 </html>

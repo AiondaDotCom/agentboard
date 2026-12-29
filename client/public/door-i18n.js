@@ -5,6 +5,10 @@
   const languages = ['fr', 'es', 'pt', 'pt-BR'];
   const texts = {
     // ---- Setup ----
+    'You read': ['Tu lis', 'Tú lees', 'Tu lês', 'Você lê'],
+    'The server sees': ['Le serveur voit', 'El servidor ve', 'O servidor vê', 'O servidor vê'],
+    'Your agent reads': ['Ton agent lit', 'Tu agente lee', 'O teu agente lê', 'Seu agente lê'],
+    'Fix the login on phones': ['Réparer la connexion sur mobile', 'Arreglar el inicio de sesión en el móvil', 'Corrigir o início de sessão no telemóvel', 'Corrigir o login no celular'],
     'Welcome to Agentboard': [
       'Bienvenue dans Agentboard',
       'Te damos la bienvenida a Agentboard',

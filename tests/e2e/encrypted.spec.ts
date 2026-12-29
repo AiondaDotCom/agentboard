@@ -607,6 +607,27 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.goto(/http\S+token=\S+/.exec(output)?.[0] ?? '');
   await expect(page.locator('#first-key')).toHaveText(key);
   await expect(page.locator('#intro')).toContainText('post-quantum');
+  const logo = page.getByRole('img', { name: 'Aionda' });
+  expect(await logo.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+  // Once the short animation is over, the server shows nothing readable
+  await expect(page.locator('#view-cipher')).toHaveText('q7Vx/T2mKe9Rb+Lw4Zs0uA==');
+  const home = page.getByRole('link', { name: 'aionda.com' });
+  await expect(home).toHaveAttribute('href', 'https://aionda.com');
+  await expect(home).toHaveAttribute('rel', 'noopener noreferrer');
+  for (const [colorScheme, width] of [['dark', 1280], ['light', 1280], ['light', 390], ['dark', 390]] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 800 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const selection = page.locator('.door header select');
+    expect((await selection.boundingBox())?.y).toBeLessThan(((await logo.boundingBox())?.y ?? 0) + 20);
+    await page.screenshot({ path: test.info().outputPath(`setup-${colorScheme}-${String(width)}.png`) });
+  }
+  await page.emulateMedia({ media: 'print' });
+  await expect(page.locator('#sheet')).toBeVisible();
+  await expect(page.locator('.door-brand')).toBeHidden();
+  await page.screenshot({ path: test.info().outputPath('print.png') });
+  await page.emulateMedia({ media: null, colorScheme: 'light' });
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.selectOption('[data-language-select]', 'de');
   await expect(page.locator('#intro')).toContainText('Ende-zu-Ende');
   await page.screenshot({ path: test.info().outputPath('intro.png') });
@@ -672,6 +693,15 @@ test('a first setup on the computer of the server shows the admin key, and encry
   expect([lower?.left, lower?.width]).toEqual([upper?.left, upper?.width]);
   expect((lower?.top ?? 0) - (upper?.bottom ?? 0)).toBeCloseTo(10, 0);
   await page.click('#settings-close');
+  // The other pages with the same head
+  for (const file of ['owner-keys.html', 'restore.html', 'locked']) {
+    if (file === 'locked') await page.evaluate(() => fetch('/api/local/door/lock', { method: 'POST' }));
+    await page.goto(`${origin}/${file === 'locked' ? '' : file}`);
+    await expect(page.getByRole('img', { name: 'Aionda' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'aionda.com' })).toBeVisible();
+    await expect(page.locator('h1').filter({ visible: true }).first()).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath(`${file}.png`) });
+  }
   const other = await browser.newContext();
   expect((await other.request.post(`${address}/api/auth/login`, { data: { key } })).status()).toBe(200);
   await other.close();
