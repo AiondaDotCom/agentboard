@@ -63,6 +63,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { await ui?.stop(); ui = undefined; await server.stop(); vi.restoreAllMocks(); });
 
+/** As the page does it, with what it has just shown. */
+const choose = async (what: { hash: string; orders?: string[] }): ReturnType<typeof call> => call('POST', `/projects/${id}/choice`, { ...what, set: (await page()).set, head: (await projectOf()).head.hash });
+
 describe('the routes for the page after a restore', () => {
   it('have nothing to tell without a restore', async () => {
     await start();
@@ -119,7 +122,9 @@ describe('the routes for the page after a restore', () => {
     const lost = async (): Promise<[boolean, string[]][]> => (await projectOf()).histories.map(({ current, changes }: any) => [current, changes.map(({ texts }: any) => texts.title).filter(Boolean)]);
     expect((await lost()).sort()).toEqual([[false, ['Counts']], [true, ['Other history']]]);
     const { hash } = (await projectOf()).histories.find(({ recommended }: any) => recommended);
-    expect((await call('POST', `/projects/${id}/choice`, { hash })).status).toBe(200);
+    // Without what was shown, nobody can say whether it is still the same
+    expect((await call('POST', `/projects/${id}/choice`, { hash })).body.error).toMatch(/was changed since/);
+    expect((await choose({ hash })).status).toBe(200);
     expect((await lost()).sort()).toEqual([[false, ['Other history']], [true, ['Counts']]]);
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     // What was put aside can still be read
@@ -255,7 +260,7 @@ it('names deletions of a former owner key also when no backup was restored, and 
   // The title is gone with the content, so the page also names the time
   expect((await projectOf()).histories).toMatchObject([{ disputed: [{ closing: null, time: expect.stringMatching(/^\d{4}-/) as unknown }] }]);
   expect(before.hash).not.toBe(hash);
-  expect((await call('POST', `/projects/${id}/choice`, { hash: before.hash })).status).toBe(200);
+  expect((await choose({ hash: before.hash })).status).toBe(200);
   // From here on it is locked and waits like after a restore. Hermes has to be set up again to stay a member
   expect((await call('GET', '/status')).body).toMatchObject({ open: 1, disputed: [] });
   expect(await projectOf()).toMatchObject({ open: true, disputed: false, agents: [{ name: 'Hermes', ready: false }], missing: [{ ticketId: ticket }] });
@@ -307,7 +312,7 @@ describe('unchecked content', () => {
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     await restore(other);
     const { hash } = (await projectOf()).histories.find(({ recommended }: { recommended: boolean }) => recommended);
-    await call('POST', `/projects/${id}/choice`, { hash });
+    await choose({ hash });
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     hermes = await pairAgain(hermes);
     const { body: found } = await call('GET', `/projects/${id}/unchecked`);
@@ -371,8 +376,8 @@ describe('histories with deletions of a former owner key', () => {
     // The page shows what is lost in both, and each deletion with its title
     for (const { orders } of before.histories) expect(before.orders.filter(({ hash }: { hash: string }) => orders.includes(hash))).toMatchObject([{ certain: false, tickets: [{ title: expect.stringMatching(/^[XY]$/) as unknown }] }]);
     const { hash, orders } = before.histories.find(({ current }: { current: boolean }) => !current);
-    expect((await call('POST', `/projects/${id}/choice`, { hash })).body.error).toMatch(/may be forged/);
-    expect((await call('POST', `/projects/${id}/choice`, { hash, orders })).status).toBe(200);
+    expect((await choose({ hash })).body.error).toMatch(/may be forged/);
+    expect((await choose({ hash, orders })).status).toBe(200);
     const { head } = await projectOf();
     const refused = await call('POST', `/api/local/owner/projects/${id}`, { confirmed: [], head });
     expect(refused.status).toBe(400);
@@ -386,7 +391,7 @@ describe('histories with deletions of a former owner key', () => {
 
   it('or from the state both share, without any deletion', async () => {
     const { back } = await projectOf();
-    expect((await call('POST', `/projects/${id}/choice`, { hash: back.hash, orders: [] })).status).toBe(200);
+    expect((await choose({ hash: back.hash, orders: [] })).status).toBe(200);
     const { head, histories, back: none } = await projectOf();
     expect(none).toBeNull();
     // The page asks to confirm what the others lose

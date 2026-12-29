@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { blockHash, SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
-import { entryHash, signEntry, type Entry } from '../../src/e2e/entry.js';
+import { entryHash, signEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
-import { Store } from '../src/store.js';
+import { OtherCopyError, Store } from '../src/store.js';
 
 const ID = 'project-0001';
 const keys = generateKeyPair();
@@ -17,17 +17,19 @@ beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentboard
 afterEach(() => { fs.rmSync(directory, { recursive: true, force: true }); });
 
 /** Entries that follow each other, with this many blocks each. */
-function chainOf(...counts: number[]): StoredEntry[] {
-  let head = { seq: 0, hash: '' };
+const chainOf = (...counts: number[]): StoredEntry[] => followersOf({ seq: 0, hash: '' }, ...counts);
+function followersOf(start: ChainHead, ...counts: number[]): StoredEntry[] {
+  let head = start;
   return counts.map((count) => {
     const blocks = Array.from({ length: count }, () => randomBytes(SEALED_BLOCK_SIZE));
     const entry = signEntry(head, {
-      projectId: ID, epoch: 1, time: 1, operationId: `operation-${String(head.seq)}`, blocks: blocks.map((data) => ({ id: randomBytes(32).toString('hex'), hash: blockHash(data) })), ...(count === 0 ? { admin: { project: { step: 'delete' as const } } } : {}),
+      projectId: ID, epoch: 1, time: 1, operationId: `operation-${randomBytes(4).toString('hex')}`, blocks: blocks.map((data) => ({ id: randomBytes(32).toString('hex'), hash: blockHash(data) })), ...(count === 0 ? { admin: { project: { step: 'delete' as const } } } : {}),
     }, keys);
     head = { seq: entry.seq, hash: entryHash(entry) };
     return { entry, blocks };
   });
 }
+const headOf = ({ entry }: StoredEntry): ChainHead => ({ seq: entry.seq, hash: entryHash(entry) });
 const fileOf = (entry: Entry): string => path.join(directory, 'projects', `${ID}.blocks`, entryHash(entry));
 const blocks = ({ entry }: StoredEntry): (Buffer | null)[] => store.blocks(ID, { entry });
 const [first, second, third] = chainOf(2, 4, 2) as [StoredEntry, StoredEntry, StoredEntry];
@@ -47,7 +49,7 @@ describe('the copy of a project', () => {
   });
 
   it('takes nothing that does not follow, and an entry it has only once', () => {
-    store.append(ID, [second]);
+    expect(() => { store.append(ID, [second]); }).toThrow(OtherCopyError);
     expect(store.entries(ID)).toEqual([]);
     store.append(ID, [first, second]);
     store.append(ID, [second, third]);
@@ -60,6 +62,47 @@ describe('the copy of a project', () => {
     expect(store.entries(ID)).toEqual([first.entry]);
     store.append(ID, [second, third]);
     expect(store.entries(ID)).toEqual([first.entry, second.entry, third.entry]);
+  });
+
+  it('starts again after the very first line was interrupted while writing', () => {
+    fs.writeFileSync(path.join(directory, 'projects', `${ID}.chain`), '{"seq":');
+    store.append(ID, [first, second]);
+    expect(store.entries(ID)).toEqual([first.entry, second.entry]);
+    // Nothing was written yet, only the file is there
+    fs.writeFileSync(path.join(directory, 'projects', `${ID}.chain`), '');
+    store.append(ID, [first]);
+    expect(store.entries(ID)).toEqual([first.entry]);
+  });
+
+  it('never mixes two histories, whichever another program has saved in between', () => {
+    store.append(ID, [first, second]);
+    const [other, next] = followersOf(headOf(first), 2, 2) as [StoredEntry, StoredEntry];
+    for (const added of [[other, next], [next], [other], [first, other]]) expect(() => { store.append(ID, added); }).toThrow(OtherCopyError);
+    expect(store.entries(ID)).toEqual([first.entry, second.entry]);
+    // The other program was only faster
+    store.append(ID, [second, third]);
+    store.append(ID, [second]);
+    expect(store.entries(ID)).toHaveLength(3);
+  });
+
+  it('is shortened only if it still is what the caller has looked at', () => {
+    store.append(ID, [first, second, third]);
+    const keep = (): never => { throw new Error('Not to be kept'); };
+    expect(() => store.shorten(ID, 1, keep, headOf(second))).toThrow(OtherCopyError);
+    expect(store.entries(ID)).toHaveLength(3);
+    store.shorten(ID, 1, () => undefined, headOf(third));
+    // Another program has done the same, or has gone on already
+    expect(store.shorten(ID, 1, keep, headOf(third))).toEqual([]);
+    store.append(ID, followersOf(headOf(first), 2));
+    expect(() => store.shorten(ID, 1, keep, headOf(third))).toThrow(OtherCopyError);
+  });
+
+  it('changes a file of the project only while no other program can', () => {
+    const lock = path.join(directory, 'projects', `${ID}.chain.lock`);
+    store.update(ID, `projects/${ID}.keys.json`, (before) => { expect([before, fs.existsSync(lock)]).toEqual([undefined, true]); return [1]; });
+    store.update(ID, `projects/${ID}.keys.json`, (before) => [...before as number[], 2]);
+    expect(store.read(`projects/${ID}.keys.json`)).toEqual([1, 2]);
+    expect(fs.existsSync(lock)).toBe(false);
   });
 
   it('makes no file for entries without blocks or whose blocks are all gone', () => {

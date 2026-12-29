@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { KeyPair, PublicKeys } from '../../src/e2e/keys.js';
 import { blockHash, SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
 import { isObjectId } from '../../src/e2e/board.js';
-import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import { entryHash, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { Computer } from './computer.js';
 
@@ -80,6 +80,11 @@ const LOCK_RETRY = 25;
 const LOCK_ATTEMPTS = 3600;
 /** The copy of a project is locked for one write only, and whoever waits for it blocks its whole program. */
 const COPY_LOCK_ATTEMPTS = 400;
+
+/** Another program has changed the copy since the caller has read it. Nothing was written: read it again first. */
+export class OtherCopyError extends Error {
+  constructor(projectId: string) { super(`Another program on this computer has changed the local copy of project ${projectId}. Try again`); }
+}
 
 /** Another program has taken the lock over, because this one was stopped for too long. */
 class LostLock extends Error {}
@@ -233,35 +238,47 @@ export class Store {
     return entries;
   }
 
-  /** Several clients can share the directory, so only entries that follow the last one are added. */
+  /** Several clients can share the directory: another one may have added the same entries already, but never others. */
   append(projectId: string, added: readonly StoredEntry[]): void {
     this.locked(projectId, (check) => {
       const known = this.entries(projectId);
-      const last = known.at(-1)?.seq ?? 0;
-      const missing = added.filter(({ entry }) => entry.seq > last);
-      if (missing.length === 0 || missing[0]?.entry.seq !== last + 1) return;
+      const missing = added.filter(({ entry }) => entry.seq > known.length);
+      const isKnown = added.every(({ entry }) => entry.seq > known.length || entryHash(entry) === entryHash(known[entry.seq - 1] as Entry));
+      const [next] = missing;
+      const last = known.at(-1);
+      if (!isKnown || (next !== undefined && (next.entry.seq !== known.length + 1 || next.entry.prev !== (last === undefined ? '' : entryHash(last))))) throw new OtherCopyError(projectId);
+      if (next === undefined) return;
       // First the blocks: an entry in the copy says that they are there
       this.saveBlocks(projectId, missing, check);
       const file = this.projectFile(projectId);
-      const complete = known.length === 0 || fs.readFileSync(file).at(-1) === LINE_END;
+      const isComplete = (this.readBytes(file).at(-1) ?? LINE_END) === LINE_END;
       const entries = missing.map(({ entry }) => entry);
-      if (complete) for (const line of linesOf(entries)) { check(); fs.appendFileSync(file, line, { mode: FILE_MODE }); }
+      if (isComplete) for (const line of linesOf(entries)) { check(); fs.appendFileSync(file, line, { mode: FILE_MODE }); }
       else this.replace(file, linesOf([...known, ...entries]), check);
     });
   }
 
-  /** Removes the entries after `seq`, once `keep` has saved them. Their blocks stay. */
-  shorten(projectId: string, seq: number, keep: (removed: readonly Entry[]) => void): Entry[] {
+  /** Removes the entries after `seq`, once `keep` has saved them. Their blocks stay. `head` is the end the caller has looked at. */
+  shorten(projectId: string, seq: number, keep: (removed: readonly Entry[]) => void, head?: ChainHead): Entry[] {
     let removed: Entry[] = [];
     this.locked(projectId, (check) => {
       const known = this.entries(projectId);
-      // Nothing any more if this starts again after another program has done the same
-      if (known.length <= seq) return;
+      // Another program may have done the same, or this starts again after it
+      if (known.length === seq || (head === undefined && known.length < seq)) return;
+      if (head !== undefined && (known.length !== head.seq || entryHash(known.at(-1) as Entry) !== head.hash)) throw new OtherCopyError(projectId);
       removed = known.slice(seq);
       keep(removed);
       this.replace(this.projectFile(projectId), linesOf(known.slice(0, seq)), check);
     });
     return removed;
+  }
+
+  /** Changes a file next to the entries. Nothing another program adds at the same time gets lost. Undefined writes nothing. */
+  update(projectId: string, name: string, change: (before: unknown) => unknown): void {
+    this.locked(projectId, (check) => {
+      const after = change(this.read(name));
+      if (after !== undefined) this.replace(path.join(this.directory, name), [JSON.stringify(after)], check);
+    });
   }
 
   // ---- Blocks: one file for each entry, named by its hash. A block that is not there is empty ----

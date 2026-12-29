@@ -14,7 +14,7 @@ import { Chain } from '../src/chain.js';
 import { OwnCopy } from '../src/own-copy.js';
 import { isDecided, Past } from '../src/past.js';
 import { LOST, TamperError, Workspace, type Project } from '../src/project.js';
-import { Restore, type ProjectRestore } from '../src/restore.js';
+import { forgottenAgents, Restore, type ProjectRestore } from '../src/restore.js';
 import { forged, submit } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, storedIn } from './losing.js';
 import { TestServer } from './server.js';
@@ -305,4 +305,114 @@ it('follows only a closing entry that is newer than all it ever knew, and that n
   const common = { seq: 1, hash: entryHash(first) };
   expect(isDecided([first, own], [first, closing(2, 2, [{ number: 1, hash: entryHash(own), common }])])).toBe(true);
   expect(isDecided([first, own], [first, closing(2, 2, [{ number: 7, hash: entryHash(own), common }])])).toBe(false);
+});
+
+describe('what a loss does not explain', () => {
+  it('stays refused when the owner writes the board down', async () => {
+    const project = await owner.open(id);
+    const [ticket, lost] = [await project.createTicket({ title: 'Secret' }), await project.createTicket({ title: 'Lost' })];
+    await project.deleteTicket(ticket);
+    await project.purgeTicket(ticket, project.state.head);
+    const never = randomUUID();
+    const { entry } = await submit(owner, project, { changes: [{ head: { kind: 'ticket.update', objectId: never }, content: { priority: 'high' } }] });
+    await project.sync();
+    expect([...project.state.refused.keys()]).toEqual([entry.seq]);
+    const title = contentOf(project, ({ objectId }) => objectId === lost);
+    owner = await server.restore(server.backup(), owner);
+    let after = await close();
+    // Only values are gone, and the head of that entry still says that it is about another ticket
+    loseBlocks(server, id, title, owner.store);
+    for (const isLost of [false, true]) {
+      if (isLost) { server.db.restores.open(id); after = await close(); }
+      expect([...after.state.tickets.keys()]).toEqual([lost]);
+      expect(after.state.refused.has(entry.seq)).toBe(true);
+    }
+  });
+
+  it('is no ticket if only the content of another one is gone', async () => {
+    const project = await owner.open(id);
+    const lost = await project.createTicket({ title: 'Lost' });
+    const never = randomUUID();
+    const { entry } = await submit(owner, project, { changes: [{ head: { kind: 'ticket.update', objectId: never }, content: { priority: 'high' } }] });
+    await project.sync();
+    loseBlocks(server, id, contentOf(project, ({ objectId }) => objectId === lost), owner.store);
+    server.db.restores.open(id);
+    const after = await close();
+    expect([...after.state.tickets.keys()]).toEqual([lost]);
+    expect(after.state.refused.has(entry.seq)).toBe(true);
+  });
+});
+
+describe('two ways a project begins', () => {
+  it('can be finished although the other one was finished before, and nothing in common is named', async () => {
+    const backup = server.backup();
+    const made = await owner.create('After the backup', '', DEFAULT_COLUMNS);
+    const [stored] = storedIn(owner.store, made.id) as [StoredEntry];
+    const { projectId, epoch, time, blocks, admin } = stored.entry;
+    const twin = { entry: signEntry({ seq: 0, hash: '' }, { projectId, epoch, time, blocks, operationId: randomUUID(), admin: admin as Admin }, owner.identity.keys), blocks: stored.blocks };
+    server.db.restores.open(made.id);
+    const find = async (): Promise<ProjectRestore> => (await restore().view()).projects.find((each) => each.id === made.id) as ProjectRestore;
+    await restore().close(made.id, { head: (await find()).head as never });
+    const finished = storedIn(owner.store, made.id);
+    expect(finished).toHaveLength(2);
+    const keys = new Past(made.id, owner.api, owner.store, owner.identity).keys();
+    owner = await server.restore(backup, owner);
+    owner = new Workspace(owner.identity, server.store('other'));
+    await owner.api.call('POST', `/restore/projects/${made.id}/entries`, { entries: [...finished, twin], keys });
+    await restore().choose(made.id, entryHash(twin.entry));
+    const { head, orders } = await find();
+    const after = await restore().close(made.id, { head: head as never, orders: orders.map(({ hash }) => hash), acceptGaps: true });
+    expect(after.entries.at(-1)?.admin?.close).toMatchObject({ number: 2, dropped: [] });
+    expect(after.state.texts['name']).toBe('After the backup');
+  });
+});
+
+describe('a file of which', () => {
+  it('only a part is gone is lost, and not damaged in this copy', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'T' });
+    await saveDraft(project, ticket, { title: 'Draft', html: 'x'.repeat(20_000) });
+    const fileOf = (from: Project): FileRef => from.state.tickets.get(ticket)?.drafts[0]?.versions[0]?.file as FileRef;
+    const { seq, blocks } = fileOf(project);
+    expect(blocks).toHaveLength(3);
+    const whole = storedIn(owner.store, id).slice(seq - 1, seq);
+    loseBlocks(server, id, blocks.slice(1, 2), owner.store);
+    server.db.restores.open(id);
+    const after = await close();
+    expect(() => after.content(fileOf(after))).toThrow(LOST);
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: whole });
+    await after.sync();
+    expect(after.content(fileOf(after)).toString()).toBe('x'.repeat(20_000));
+  });
+
+  it('another one is in the same entry is asked for by itself', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'T' });
+    await project.together(async (staged) => { for (const html of ['<p>One</p>', '<p>Two</p>']) await saveDraft(staged, ticket, { title: html, html }); });
+    const filesOf = (from: Project): FileRef[] => from.state.tickets.get(ticket)?.drafts.map(({ versions }) => versions[0]?.file as FileRef) ?? [];
+    const { seq } = filesOf(project)[0] as FileRef;
+    const whole = storedIn(owner.store, id).slice(seq - 1, seq);
+    loseBlocks(server, id, filesOf(project).flatMap(({ blocks }) => blocks), owner.store);
+    server.db.restores.open(id);
+    const after = await close();
+    const [one, two] = filesOf(after) as [FileRef, FileRef];
+    expect(one.seq).toBe(two.seq);
+    expect(() => after.content(one)).toThrow(LOST);
+    await after.sync();
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: whole });
+    expect(() => after.content(two)).toThrow(LOST);
+    await after.sync();
+    expect(after.content(two).toString()).toBe('<p>Two</p>');
+  });
+});
+
+it('an agent that was removed from one project is still known from another one, whichever comes first', () => {
+  const list = (...ids: string[]): Entry => ({ admin: { access: { members: ids.map((agentId) => ({ agentId, name: agentId.toUpperCase() })) } } }) as never;
+  const chains: Record<string, Entry[]> = { a: [list('hermes')], b: [list('hermes'), list()] };
+  for (const order of [['a', 'b'], ['b', 'a']]) {
+    const store = { projectIds: (): string[] => order, entries: (project: string): Entry[] => chains[project] ?? [] };
+    expect(forgottenAgents({ store } as never, [])).toEqual([{ id: 'hermes', name: 'HERMES' }]);
+    expect(forgottenAgents({ store } as never, [{ id: 'hermes' }])).toEqual([]);
+  }
+  expect(forgottenAgents({ store: { projectIds: () => ['b'], entries: () => chains['b'] } } as never, [])).toEqual([]);
 });

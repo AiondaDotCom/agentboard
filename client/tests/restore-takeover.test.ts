@@ -223,3 +223,20 @@ describe('a takeover across a restored backup', () => {
     await expect(again(owner).open(id)).rejects.toThrow(TamperError);
   });
 });
+
+it('Bild an einem übernommenen Entwurf: is brought over as well, and one without its draft is named', async () => {
+  const { htmlDrafts } = server.service;
+  const agent = server.service.createAgent('Iris').id;
+  const draft = htmlDrafts.save(source, ticket, 'Screen', '<p>x</p>', agent);
+  const png = PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64');
+  htmlDrafts.screenshot(source, ticket, draft.id, 1, { png_base64: png, width: 390, height: 200, theme: 'light' }, agent);
+  const { id } = await interrupt();
+  await takeOver().reject();
+  const rescue = new Rescue(again(owner));
+  expect((await rescue.view(id)).tickets).toMatchObject([{ title: 'Readable', drafts: [{ screenshots: 1 }], missing: [] }]);
+  const all = await rescue.changes(id);
+  vi.spyOn(rescue as unknown as { read: () => Promise<object> }, 'read').mockResolvedValue({
+    ...await (rescue as unknown as { read: (project: string) => Promise<object> }).read(id), changes: all.filter(({ change }) => change.kind !== 'draft.save'),
+  });
+  expect((await rescue.view(id)).tickets).toMatchObject([{ drafts: [], missing: [expect.stringMatching(/^screenshot /)] }]);
+});

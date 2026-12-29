@@ -1,5 +1,5 @@
 import { applyAccess, emptyAccess, type AccessState, type PlaceOf } from '../../src/e2e/access.js';
-import { blockHash } from '../../src/e2e/block.js';
+import { blockHash, SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { parseEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import { openEntry, type Step } from '../../src/e2e/history.js';
@@ -12,7 +12,7 @@ export function parseStored(given: unknown): StoredEntry {
   const { entry: value, blocks } = (given ?? {}) as { entry?: unknown; blocks?: unknown };
   const entry = parseEntry(value);
   const isWhole = Array.isArray(blocks) && blocks.length === entry.blocks.length
-    && blocks.every((data: unknown, index) => data === null || (data instanceof Uint8Array && blockHash(data) === entry.blocks[index]?.hash));
+    && blocks.every((data: unknown, index) => data === null || (data instanceof Uint8Array && data.length === SEALED_BLOCK_SIZE && blockHash(data) === entry.blocks[index]?.hash));
   if (!isWhole) throw new E2eError('Its blocks are not the ones that were signed');
   return { entry, blocks: blocks as (Buffer | null)[] };
 }
@@ -21,10 +21,10 @@ export function parseStored(given: unknown): StoredEntry {
 export class Chain {
   private constructor(
     readonly projectId: string, private readonly identity: Identity,
-    readonly entries: readonly Entry[], readonly states: readonly AccessState[], private readonly places: ReadonlyMap<string, { readonly seq: number; readonly index: number }>,
+    readonly entries: readonly Entry[], readonly states: readonly AccessState[], private readonly places: ReadonlyMap<string, { readonly seq: number; readonly index: number }>, private readonly operations: ReadonlySet<string>,
   ) {}
 
-  static start(projectId: string, identity: Identity): Chain { return new Chain(projectId, identity, [], [], new Map()); }
+  static start(projectId: string, identity: Identity): Chain { return new Chain(projectId, identity, [], [], new Map(), new Set()); }
 
   get access(): AccessState { return this.states.at(-1) ?? emptyAccess(this.projectId, this.identity.owner); }
   get head(): ChainHead { return this.access.head; }
@@ -41,16 +41,20 @@ export class Chain {
   extended(added: readonly Entry[]): { readonly chain: Chain; readonly problem?: { readonly entry: Entry; readonly error: unknown } } {
     const { owner, former = [] } = this.identity;
     const places = new Map(this.places);
+    const operations = new Set(this.operations);
     const states = [...this.states];
     let { access } = this;
-    const ended = (): Chain => new Chain(this.projectId, this.identity, [...this.entries, ...added.slice(0, states.length - this.states.length)], states, places);
+    const ended = (): Chain => new Chain(this.projectId, this.identity, [...this.entries, ...added.slice(0, states.length - this.states.length)], states, places, operations);
     for (const entry of added) {
       try {
+        // The server refuses it as well, so such a history could never go on
+        if (operations.has(entry.operationId)) throw new E2eError('An operation is there twice');
         access = applyAccess(access, entry, [owner, ...former], (id) => places.get(id));
       } catch (error) {
         return { chain: ended(), problem: { entry, error } };
       }
       states.push(access);
+      operations.add(entry.operationId);
       entry.blocks.forEach(({ id }, index) => { places.set(id, { seq: entry.seq, index }); });
     }
     return { chain: ended() };
@@ -59,7 +63,8 @@ export class Chain {
   /** The same history, only up to this entry. */
   until(seq: number): Chain {
     if (seq >= this.entries.length) return this;
-    return new Chain(this.projectId, this.identity, this.entries.slice(0, seq), this.states.slice(0, seq), new Map([...this.places].filter(([, place]) => place.seq <= seq)));
+    const entries = this.entries.slice(0, seq);
+    return new Chain(this.projectId, this.identity, entries, this.states.slice(0, seq), new Map([...this.places].filter(([, place]) => place.seq <= seq)), new Set(entries.map(({ operationId }) => operationId)));
   }
 
   /** Entries of a former key count only up to the change to the current one. */

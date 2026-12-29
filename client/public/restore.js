@@ -151,11 +151,12 @@
     if (isWithoutRestore()) {
       const isClosing = hasDecisions();
       return [
-        say(isClosing ? 'A restore was finished, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too, so that changes disappear.' : 'Something was deleted for good, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too.', {}, 'restore-text'),
+        ...(open.some(isKeyless) ? [say('A project key is gone on the server and on this computer. The project can only be used again when a computer or agent brings the key back, or when you accept the loss.', {}, 'restore-text')] : []),
+        ...(open.length > 0 && open.every(isKeyless) ? [] : [say(isClosing ? 'A restore was finished, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too, so that changes disappear.' : 'Something was deleted for good, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too.', {}, 'restore-text')]),
         list([t('These projects can only be read until you have decided: {count}', { count: open.length })]),
         make('h3', { text: t('You can take your time') }),
         say('Waiting does no harm. Nothing is given up without asking you first. You can leave this page at any time and continue later under Settings.'),
-        say(isClosing ? 'No restore is open at the moment. Your computers and agents may still have what is no longer in the project, so leave them as they are until then.' : 'No backup of the server was restored. Your computers and agents may still have what was deleted, so leave them as they are until then.'),
+        say(open.length > 0 && open.every(isKeyless) ? 'No backup of the server was restored. Your computers and agents may still have the key, so leave them as they are until then.' : isClosing ? 'No restore is open at the moment. Your computers and agents may still have what is no longer in the project, so leave them as they are until then.' : 'No backup of the server was restored. Your computers and agents may still have what was deleted, so leave them as they are until then.'),
       ];
     }
     return [
@@ -191,10 +192,12 @@
   // ---- 3 Bring back, and 5 set up agents ----
 
   /** What was given up does not wait for anything any more. */
-  const isWaiting = ({ open, disputed, stuck }) => (open || disputed) && !stuck?.givenUp;
+  const isWaiting = ({ open, disputed, stuck, missingEpochs }) => (open || disputed || missingEpochs.length > 0) && !stuck?.givenUp;
+  /** Only a key is gone, without a restore. */
+  const isKeyless = ({ open, disputed, missingEpochs }) => !open && !disputed && missingEpochs.length > 0;
   /** Deletions of a former key wait here, but nobody has restored a backup. The first look decides: a choice locks the project like a restore. */
   const isWithoutRestore = () => notes.withoutRestore === true;
-  const looksWithoutRestore = () => view.projects.some(({ open, disputed }) => disputed && !open) && !view.projects.some(({ open }) => open) && !view.agents.some(({ suspended }) => suspended) && view.refused.length === 0;
+  const looksWithoutRestore = () => view.projects.some((project) => !project.open && isWaiting(project)) && !view.projects.some(({ open }) => open) && !view.agents.some(({ suspended }) => suspended) && view.refused.length === 0;
   const hasDecisions = () => view.projects.some((project) => isWaiting(project) && hasClosing(disputedIn(project, currentOf(project))));
   const isWaste = (project) => project.stuck?.givenUp === true;
   const isOpen = () => view.projects.some(isWaiting);
@@ -362,7 +365,7 @@
   /** Another state goes on. Everything is loaded again, so what was answered is set after that. */
   async function choose(project, hash, orders) {
     if (hash !== currentOf(project)?.hash || !project.open) {
-      await send('POST', `/projects/${encodeURIComponent(project.id)}/choice`, { hash, orders });
+      await send('POST', `/projects/${encodeURIComponent(project.id)}/choice`, { hash, orders, set: view.set, head: project.head?.hash ?? '' });
       await load();
     }
     const now = view.projects.find(({ id }) => id === project.id);
@@ -619,7 +622,8 @@
 
   function showProject(project) {
     if (project.withheld) return showWithheld(project);
-    if (project.disputed && !project.open && project.histories.length === 1) return showDeletions(project);
+    // Without a project key, the keys of the owner cannot be changed there. Then it is finished here
+    if (project.disputed && !project.open && project.histories.length === 1 && project.missingEpochs.length === 0) return showDeletions(project);
     if (project.problem !== null && !project.formerOwner) {
       return make('div', { className: 'restore-card' }, ...headingOf(project), make('p', { className: 'restore-state open', text: t(project.problem) }), make('div', { className: 'door-row' }, button('Go on searching', () => { go(2); })),
         ...(project.stuck === null ? [] : [showRescue(project), make('details', {}, make('summary', { text: t('Nobody is left who could have a copy') }), showStuck(project))]));
@@ -746,7 +750,7 @@
   }
 
   function showAside() {
-    const kept = view.projects.filter((project) => !project.open && !project.disputed && (project.histories.length > 1 || project.gaps.length > 0 || project.orders.length > 0));
+    const kept = view.projects.filter((project) => !project.open && !isWaiting(project) && (project.histories.length > 1 || project.gaps.length > 0 || project.orders.length > 0));
     const givenUp = view.projects.filter(isWaste);
     return [
       ...(givenUp.length === 0 ? [] : [make('h3', { text: t('Given up') }), ...givenUp.map((project) => make('div', { className: 'restore-card' }, ...headingOf(project), showRescue(project)))]),
@@ -835,7 +839,7 @@
     $('news').hidden = true;
     if (notes.set !== view.set) { notes = {}; note({ set: view.set }); }
     if (looksWithoutRestore()) note({ withoutRestore: true });
-    $('title').dataset.i18n = isWithoutRestore() ? (hasDecisions() ? 'Check earlier decisions' : 'Check deletions') : 'After a restore';
+    $('title').dataset.i18n = !isWithoutRestore() ? 'After a restore' : hasDecisions() ? 'Check earlier decisions' : isOpen() && view.projects.filter(isWaiting).every(isKeyless) ? 'Missing project key' : 'Check deletions';
     window.i18n.apply();
     show();
   }

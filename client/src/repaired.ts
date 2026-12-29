@@ -52,18 +52,23 @@ function withColumns({ projectId, columns, texts }: Pick<BoardState, 'projectId'
 /**
  * Behind a loss, entries that count can name columns and tickets nobody knows any more. The rules
  * refuse them, and what they say would be gone with the rest. So whatever they need is assumed to have been there.
+ * `removed` was deleted on purpose and explains nothing: what did not count because of that still does not.
  */
-export function recovering(): typeof applyEntry {
-  let isIncomplete = false;
+export function recovering(removed: ReadonlySet<string> = new Set()): typeof applyEntry {
+  // Only without a head, nobody knows which tickets an entry was about
+  let [isIncomplete, isHeadless] = [false, false];
   return (state, access, opened) => {
     const { seq, time, admin } = opened.entry;
     const next = applyEntry(state, access, opened);
     const changes = changesIn(opened);
-    const isLacking = isIncomplete;
-    isIncomplete ||= opened.content === 'gone' || changes.some(({ content }) => content === null);
+    const [isLacking, isWithoutHead] = [isIncomplete, isHeadless];
+    const { content } = opened;
+    const isLost = (blocks: readonly string[]): boolean => !blocks.some((id) => removed.has(id));
+    isHeadless ||= content === 'gone' && isLost(opened.entry.blocks.map(({ id }) => id));
+    isIncomplete ||= isHeadless || (content !== 'gone' && 'changes' in content && content.changes.some((change) => change.content === null && isLost(change.blocks)));
     // Up to the border nothing is refused: what does not fit is only left out
     if (!isLacking || access.purged || (!next.refused.has(seq) && seq > access.border)) return next;
-    const again = applyEntry(withNamed(state, changes, time), access, opened);
+    const again = applyEntry(withNamed(state, changes, time, isWithoutHead), access, opened);
     if (!again.refused.has(seq)) return again;
     // Even if the deletion before it is gone: this order counts
     const purged = admin?.remove === undefined ? [] : changes.filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId);
@@ -72,13 +77,13 @@ export function recovering(): typeof applyEntry {
 }
 
 /** `changes` as if everything they name had been there before. */
-function withNamed(state: BoardState, changes: readonly Change[], time: number): BoardState {
+function withNamed(state: BoardState, changes: readonly Change[], time: number, isWithTickets: boolean): BoardState {
   const created = new Set(changes.filter(({ kind }) => kind === 'ticket.create').map(({ objectId }) => objectId));
   const strings = (field: string): string[] => changes.flatMap(({ content }) => content?.[field] ?? []).filter((value) => typeof value === 'string');
   const { columns, texts } = withColumns(state, strings('column'));
   const titles = Object.fromEntries(strings('columns').map((id) => [titleField(id), USUAL.get(id) ?? id]));
   const tickets = new Map(state.tickets);
-  const named = [...changes.flatMap((change) => ticketOf(change) ?? []), ...strings('dependsOn')];
+  const named = !isWithTickets ? [] : [...changes.flatMap((change) => ticketOf(change) ?? []), ...strings('dependsOn')];
   const mark = { seq: 0, hash: '', time, author: '' };
   for (const id of named) {
     if (created.has(id) || state.usedIds.has(id) || !isObjectId(id)) continue;

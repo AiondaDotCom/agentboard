@@ -27,7 +27,7 @@ import { recovering, repaired } from './repaired.js';
 import { checkSize } from './size.js';
 import { route } from './route.js';
 import { isRefusal, told, UncertainError } from './repeated.js';
-import { Store, type Identity } from './store.js';
+import { OtherCopyError, Store, type Identity } from './store.js';
 
 /** The server hides, changes or invents something. Nothing is written until this is cleared up. */
 export class TamperError extends Error {
@@ -150,9 +150,9 @@ export class Project {
   /** Blocks this copy does not have. */
   private absent = new Set<string>();
   private readonly projectKeys = new Map<number, Uint8Array>();
-  /** Entries with a file that was given up as lost and that somebody wanted to see. */
-  private readonly wantedAgain = new Set<number>();
-  private readonly askedFor = new Set<number>();
+  /** Files that were given up as lost and that somebody wanted to see, by their first block, with their entry. */
+  private readonly wantedAgain = new Map<string, number>();
+  private readonly askedFor = new Set<string>();
   private queue: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<(entry: Entry) => void>();
   /** Everything that can open a project key: current and former keys of the owner, or the one of the agent. */
@@ -250,7 +250,13 @@ export class Project {
     const explained = await this.past.explain(this.chain);
     if (explained === null) return false;
     const { kept, server } = explained;
-    if (kept !== null) this.past.putAside(kept);
+    // Before anything is given up or removed
+    const common = kept ?? this.chain.entries.length;
+    this.checkRemovals(server, server.entries.slice(common), (seq) => (seq > common ? undefined : this.steps[seq - 1]));
+    if (kept !== null) {
+      this.past.awaitDecision(server);
+      this.past.putAside(kept, this.chain.head);
+    }
     // Also with check access only, which loads nothing
     this.removeGone(server);
     this.projectKeys.clear();
@@ -266,7 +272,12 @@ export class Project {
         const isNext = stored?.entry.seq === this.chain.head.seq + 1 && stored.entry.epoch === this.chain.access.epoch;
         if (!isNext || stored.blocks.includes(null)) { await this.fetchNew(); return; }
         const checked = this.check(this.chain, [stored]);
-        this.take(checked.chain, checked.added);
+        try {
+          this.take(checked.chain, checked.added);
+        } catch (error) {
+          if (!(error instanceof OtherCopyError)) throw error;
+          await this.fetchNew();
+        }
       }).catch(onProblem);
     }, () => { this.sync().catch(onProblem); });
   }
@@ -278,11 +289,12 @@ export class Project {
     const entry = this.chain.entries[ref.seq - 1];
     const key = this.projectKeys.get(ref.epoch);
     const blocks = entry === undefined ? [] : this.store.blocks(this.id, { entry });
-    const content = key === undefined ? null : openFile(ref, (id) => blocks[entry?.blocks.findIndex((block) => block.id === id) ?? -1] ?? null, { projectId: this.id, epoch: ref.epoch }, key);
+    const dataOf = (id: string): Buffer | null => blocks[entry?.blocks.findIndex((block) => block.id === id) ?? -1] ?? null;
+    const content = key === undefined ? null : openFile(ref, dataOf, { projectId: this.id, epoch: ref.epoch }, key);
     if (content !== null) return content;
-    const damaged = ref.blocks.filter((id) => !this.chain.isExplained(id));
+    const damaged = ref.blocks.filter((id) => dataOf(id) === null && !this.chain.isExplained(id));
     if (key === undefined || damaged.length === 0) {
-      if (ref.blocks.some((id) => this.chain.access.lost.has(id))) this.wantedAgain.add(ref.seq);
+      if (ref.blocks.some((id) => this.chain.access.lost.has(id))) this.wantedAgain.set(ref.blocks[0] as string, ref.seq);
       throw new E2eError(LOST);
     }
     for (const id of damaged) this.absent.add(id);
@@ -476,7 +488,7 @@ export class Project {
   private rejectedIn({ refused }: BoardState): number[] { return [...refused.keys()].filter((seq) => seq > this.current.border).sort((a, b) => a - b); }
 
   /** The board with everything that can still be read, also where it needs something that is gone. */
-  private recovered(): BoardState { return buildBoard(this.id, this.identity.owner, this.steps, recovering()); }
+  private recovered(): BoardState { return buildBoard(this.id, this.identity.owner, this.steps, recovering(this.current.removed)); }
 
   /** `isKeeping`: whoever is missing in the list is only not back yet. */
   private replaceMembers(draft: Draft, members: readonly Member[], isNewEpoch: boolean, gone: readonly string[], isKeeping = false): Draft {
@@ -785,6 +797,21 @@ export class Project {
 
   /** Returns whether the owner has decided for another history, and this copy follows now. */
   private async fetchNew(): Promise<boolean> {
+    const { seq, hash } = this.chain.head;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const isOther = await this.loadOrFollow();
+        return isOther || (seq > 0 && this.chain.states[seq - 1]?.head.hash !== hash);
+      } catch (error) {
+        if (!(error instanceof OtherCopyError) || attempt === 5) throw error;
+        // What the other program has saved is checked like any copy, and the server has to go on from there
+        this.projectKeys.clear();
+        this.readCopy();
+      }
+    }
+  }
+
+  private async loadOrFollow(): Promise<boolean> {
     try {
       await this.load();
       return false;
@@ -825,14 +852,15 @@ export class Project {
     }
     this.past.checkNamed(chain);
     this.take(chain, added, keys, new Map(), again);
+    this.past.settleNamed();
     await this.askForLost();
   }
 
   /** Another computer may have brought back what was given up. Asked once for each file somebody wanted to see. */
   private async askForLost(): Promise<void> {
-    for (const seq of this.wantedAgain) {
-      if (this.askedFor.has(seq)) continue;
-      this.askedFor.add(seq);
+    const due = [...this.wantedAgain].filter(([file]) => !this.askedFor.has(file));
+    for (const seq of new Set(due.map(([, each]) => each))) {
+      for (const [file, each] of due) if (each === seq) this.askedFor.add(file);
       const { entries: [given] } = await this.api.call<{ entries: unknown[] }>('GET', route`/projects/${this.id}/entries?after=${seq - 1}`);
       if (given === undefined) continue;
       const { entry, blocks } = this.known(given, seq);
@@ -878,11 +906,16 @@ export class Project {
     for (const { entry, blocks } of [...again, ...added]) blocks.forEach((data, index) => { if (data === null) absent.add(entry.blocks[index]?.id as string); });
     const missing = this.isTolerant ? [] : [...absent].filter((id) => !chain.isExplained(id));
     if (missing.length > 0) throw new TamperError(`content is missing that nobody deleted for good, in entry ${[...new Set(missing.map((id) => String(chain.placeOf(id)?.seq)))].join(', ')}`);
-    this.checkRemovals(chain, added);
     const opened = this.openKeys(chain.access, keys, fresh);
+    const known = this.chain.entries.length;
+    const blocksOf = new Map(added.map((stored) => [stored.entry, stored.blocks]));
+    let opening: Step[] | undefined;
+    const newSteps = (): Step[] => opening ??= chain.steps((entry) => blocksOf.get(entry) as readonly (Buffer | null)[], new Map([...this.projectKeys, ...opened]), known);
+    this.checkRemovals(chain, added.map(({ entry }) => entry), (seq) => (seq > known ? newSteps()[seq - known - 1] : this.steps[seq - 1]));
+    // The entries come last: they say that everything else is there
     if (again.length > 0) this.store.fillBlocks(this.id, again);
-    this.store.append(this.id, added);
     this.past.addKeys(chain.access, keys);
+    this.store.append(this.id, added);
     const { border, purged } = this.chain.access;
     const isWider = opened.size > 0 && this.steps.some(({ content }) => content === 'gone');
     // After each of these, every client calculates the board as a new one would
@@ -895,10 +928,8 @@ export class Project {
       this.removeGone();
       this.rebuild();
     } else {
-      const blocks = new Map(added.map((stored) => [stored.entry, stored.blocks]));
-      const steps = chain.steps((entry) => blocks.get(entry) as readonly (Buffer | null)[], this.projectKeys, chain.entries.length - added.length);
-      this.steps.push(...steps);
-      this.current = steps.reduce((state, step) => applyEntry(state, step.access, step), this.current);
+      this.steps.push(...newSteps());
+      this.current = newSteps().reduce((state, step) => applyEntry(state, step.access, step), this.current);
     }
     for (const { entry } of added) for (const listener of this.listeners) listener(entry);
   }
@@ -907,14 +938,14 @@ export class Project {
    * An order may only remove content of an entry that counts: without its whole head, everything in it
    * would be gone for every new client. The server knows the first block of a head only.
    */
-  private checkRemovals({ access, placeOf }: Chain, added: readonly StoredEntry[]): void {
-    for (const { entry: { seq, admin } } of added) {
+  private checkRemovals({ access, placeOf }: Chain, added: readonly Entry[], stepAt: (seq: number) => Step | undefined): void {
+    for (const { seq, admin } of added) {
       // A closing entry afterwards has written the board down again
       if (admin?.remove === undefined || admin.close !== undefined || admin.owner === true || (access.closing?.seq ?? 0) > seq) continue;
       const rejected = new Set([...access.rejected, ...admin.remove.rejected]);
       const named = admin.remove.blocks.find((id) => {
         const place = placeOf(id);
-        const content = place === undefined || rejected.has(place.seq) ? undefined : this.steps[place.seq - 1]?.content;
+        const content = place === undefined || rejected.has(place.seq) ? undefined : stepAt(place.seq)?.content;
         return content !== undefined && content !== 'gone' && 'changes' in content && !content.changes.some(({ blocks }) => blocks.includes(id));
       });
       if (named !== undefined) throw new RemovedHeadError(`entry ${String(seq)} removes more of entry ${String(placeOf(named)?.seq)} than its content`);
@@ -953,6 +984,9 @@ export class Project {
     }
     return opened;
   }
+
+  /** Blocks that are not here, and that nobody has given up or removed. Only with `isTolerant`. */
+  get unexplained(): string[] { return [...this.absent].filter((id) => !this.chain.isExplained(id)); }
 
   /** Epochs whose key is for this client but did not arrive, and that nobody has given up. */
   unopened(state: AccessState = this.current): number[] {

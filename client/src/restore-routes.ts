@@ -9,7 +9,7 @@ import { Past, serverEntries } from './past.js';
 import { readHistory, titlesOf, type ChangeView } from './reading.js';
 import type { Workspace } from './project.js';
 import { Rescue } from './rescue.js';
-import { Restore, waitingProjects, type Decision, type ProjectRestore, type RestoreView } from './restore.js';
+import { Restore, waitingProjects, type Decision, type ProjectRestore, type RestoreView, type Shown } from './restore.js';
 import type { Identity } from './store.js';
 
 /** They work although the board shows a problem: this is how the owner solves it. */
@@ -87,7 +87,7 @@ async function page(workspace: Workspace): Promise<RestorePage> {
 }
 
 /** Cheap enough to ask every few seconds. `state` changes as soon as somebody has brought back something. */
-async function progress(workspace: Workspace): Promise<{ open: number; agents: number; targets: number; unknown: number; disputed: readonly string[]; state: string }> {
+async function progress(workspace: Workspace): Promise<{ open: number; agents: number; targets: number; unknown: number; disputed: readonly string[]; keyless: readonly string[]; state: string }> {
   const waiting = await waitingProjects(workspace);
   const restore = new Restore(workspace);
   const status = await restore.status();
@@ -97,7 +97,9 @@ async function progress(workspace: Workspace): Promise<{ open: number; agents: n
   const unknown = workspace.store.projectIds().filter((id) => !listed.has(id)).length;
   // Also without a restore: whoever has a former key could have deleted something, or ended a restore
   const disputed = status.projects.filter((project) => !project.open && (project.disputed || restore.isDisputedHere(project.id))).map(({ id }) => id);
-  return { open: waiting.size, agents: status.agents.length, targets, unknown, disputed, state: createHash('sha256').update(JSON.stringify([...waiting, targets, status])).digest('hex') };
+  // Nobody can write there, or change it to new owner keys, before the owner has given up the key
+  const keyless = status.projects.filter(({ open, missing }) => !open && missing.epochs.length > 0).map(({ id }) => id);
+  return { open: waiting.size, agents: status.agents.length, targets, unknown, disputed, keyless, state: createHash('sha256').update(JSON.stringify([...waiting, targets, status])).digest('hex') };
 }
 
 /** Leads the owner through a restored backup of the server. Only for the person at the local board. */
@@ -105,8 +107,10 @@ export function restoreRoutes(app: Express, answer: (work: (req: Request) => unk
   const id = (req: Request): string => String(req.params['id']);
   app.get(RESTORE_ROUTES, answer(() => page(workspace())));
   app.get(`${RESTORE_ROUTES}/status`, answer(() => progress(workspace())));
-  app.post(`${RESTORE_ROUTES}/projects/:id/choice`, answer((req) => new Restore(workspace())
-    .choose(id(req), (req.body as { hash: string }).hash, (req.body as { orders?: string[] }).orders)));
+  app.post(`${RESTORE_ROUTES}/projects/:id/choice`, answer((req) => {
+    const { hash, orders, set, head } = req.body as Shown & { hash: string; orders?: string[] };
+    return new Restore(workspace()).choose(id(req), hash, orders, { set, head });
+  }));
   app.post(`${RESTORE_ROUTES}/projects/:id/close`, answer(async (req) => {
     const { head, computers, orders, accept_lost: acceptLost, accept_gaps: acceptGaps, accept_only_here: acceptOnlyHere, confirm_owner: confirmOwner } = req.body as Decision & { accept_lost?: boolean; accept_gaps?: boolean; accept_only_here?: string; confirm_owner?: boolean };
     await new Restore(workspace()).close(id(req), { head, computers, orders, acceptLost, acceptGaps, acceptOnlyHere, confirmOwner });

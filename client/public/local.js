@@ -283,11 +283,11 @@
 
   /** Only while something is left to do after a backup of the server was restored. */
   async function checkRestore() {
-    const { open, agents, targets, unknown, disputed } = await fetchJSON('/api/local/owner/restore/status');
-    document.getElementById('local-restore').parentElement.hidden = !(open > 0 || agents > 0 || targets > 0 || unknown > 0 || disputed.length > 0);
+    const { open, agents, targets, unknown, disputed, keyless } = await fetchJSON('/api/local/owner/restore/status');
+    document.getElementById('local-restore').parentElement.hidden = !(open > 0 || agents > 0 || targets > 0 || unknown > 0 || disputed.length > 0 || keyless.length > 0);
     let link = document.querySelector('.local-restore');
-    if (!open && disputed.length === 0) { link?.remove(); return; }
-    const text = open ? 'The server was restored from a backup. Encrypted projects are locked until you have looked at them. Continue here' : 'Something was deleted for good, or a restore was finished, with earlier owner keys. Check here whether it was you';
+    if (!open && disputed.length === 0 && keyless.length === 0) { link?.remove(); return; }
+    const text = open ? 'The server was restored from a backup. Encrypted projects are locked until you have looked at them. Continue here' : disputed.length === 0 ? 'A project key is missing. Decide here how the project goes on' : 'Something was deleted for good, or a restore was finished, with earlier owner keys. Check here whether it was you';
     if (!link) { link = el('<a class="local-problem local-restore" href="/restore.html"></a>'); document.body.prepend(link); }
     link.dataset.i18n = text;
     i18n.apply(link.parentElement);
