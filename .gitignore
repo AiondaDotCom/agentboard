@@ -10,3 +10,4 @@ playwright-report/
 __pycache__/
 *.pyc
 CLAUDE.local.md
+client/LICENSE
