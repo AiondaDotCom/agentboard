@@ -339,8 +339,7 @@ The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design 
 ### Start with encrypted projects
 
 ```bash
-npm run build:client
-alias agentboard-client="node $PWD/client/dist/cli.js"
+npm install --global @aiondadotcom/agentboard-client
 
 npm run keys -- fingerprint                    # on the server: by this the client recognises it
 agentboard-client init http://localhost:3000   # shows the address of your local board
