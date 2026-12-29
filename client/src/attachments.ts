@@ -1,28 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { AttachmentVersion, BoardDiagram, BoardDraft, DraftVersion } from '../../src/e2e/attachments.js';
 import { BoardRuleError, type BoardTicket } from '../../src/e2e/board.js';
-import type { ChainHead } from '../../src/e2e/chain.js';
-import type { Encodable } from '../../src/e2e/encoding.js';
+import type { ChainHead } from '../../src/e2e/entry.js';
 import { checkReview, checkScreenshot, text, type DraftScreenshot, type ScreenshotInput } from '../../src/services/html-drafts.js';
 import { label, LIMITS, validateDiagram } from '../../src/services/process-diagrams.js';
 import { htmlOf, screenshotsOf } from './attachment-view.js';
 import type { Project } from './project.js';
 
 /** Writes drafts, screenshots and process diagrams. Content is checked here, because the server cannot read it. */
-
-/** One signed change. Built again if somebody else was faster, so it checks the expected version itself. */
-export interface AttachmentChange {
-  readonly kind: string;
-  readonly objectType: string;
-  readonly objectId: string;
-  readonly ticketId: string;
-  /** Version of the texts. */
-  readonly version?: number;
-  readonly texts?: Readonly<Record<string, string>>;
-  readonly values?: Readonly<Record<string, Encodable>>;
-  readonly file?: { readonly field: string; readonly content: Uint8Array };
-  readonly refers?: ChainHead;
-}
 
 interface Target { readonly ticketId: string; readonly id: string; readonly version: number }
 /** Runs on the newest state, and refuses a version that has other content than the one looked at. */
@@ -67,8 +52,9 @@ export async function saveDraft(project: Project, ticketId: string, input: Save 
   const id = input.id ?? randomUUID();
   let version = 1;
   await project.changeAttachment(() => {
-    version = nextVersion(project.requireTicket(ticketId).drafts.find((draft) => draft.id === id), input, 'Draft');
-    return { kind: 'draft.save', objectType: 'draft', objectId: id, ticketId, version, texts: { title }, file: { field: 'html', content } };
+    const ticket = project.requireTicket(ticketId);
+    version = nextVersion(ticket.drafts.find((draft) => draft.id === id), input, 'Draft');
+    return { head: { kind: 'draft.save', objectId: id, parentId: ticket.id }, content: { title }, file: content };
   });
   return { ticketId, id, version };
 }
@@ -77,12 +63,10 @@ export async function addScreenshot(project: Project, { ticketId, id: draftId, v
   const { png, width, height, theme } = checkScreenshot(input);
   const id = randomUUID();
   await project.changeAttachment(() => {
-    const { found } = requireDraft(project.requireTicket(ticketId), draftId, version);
+    const ticket = project.requireTicket(ticketId);
+    const { found } = requireDraft(ticket, draftId, version);
     check?.(found);
-    return {
-      kind: 'draft.screenshot', objectType: 'screenshot', objectId: id, ticketId, texts: { info: JSON.stringify({ width, height, theme }) },
-      values: { draft: draftId }, file: { field: 'png', content: png }, refers: referTo(found),
-    };
+    return { head: { kind: 'draft.screenshot', objectId: id, parentId: ticket.id, refers: referTo(found) }, content: { info: JSON.stringify({ width, height, theme }), draft: draftId }, file: png };
   });
   return id;
 }
@@ -91,24 +75,26 @@ export interface Review { readonly status: string; readonly findings: string; re
 
 export function reviewDraft(project: Project, { ticketId, id, version }: Target, { status, findings, screenshotIds, visuallyInspected }: Review, check?: Check): Promise<void> {
   return project.changeAttachment(() => {
-    const { draft, found } = requireDraft(project.requireTicket(ticketId), id, version);
+    const ticket = project.requireTicket(ticketId);
+    const { draft, found } = requireDraft(ticket, id, version);
     check?.(found);
     requireLatest(draft, version);
     const available: DraftScreenshot[] = screenshotsOf(project, found).valid;
     const notes = checkReview(status, findings, screenshotIds, visuallyInspected, available);
-    return { kind: 'draft.review', objectType: 'draft', objectId: id, ticketId, version: draft.reviews + 1, texts: { review: JSON.stringify({ status, findings: notes, screenshotIds }) }, refers: referTo(found) };
+    return { head: { kind: 'draft.review', objectId: id, parentId: ticket.id, refers: referTo(found) }, content: { review: JSON.stringify({ status, findings: notes, screenshotIds }) } };
   });
 }
 
 /** Only for the person at the local board. No tool leads here, and everyone refuses it from an agent. */
 export function approveDraft(project: Project, { ticketId, id, version }: Target, check?: Check): Promise<void> {
   return project.changeAttachment(() => {
-    const { draft, found } = requireDraft(project.requireTicket(ticketId), id, version);
+    const ticket = project.requireTicket(ticketId);
+    const { draft, found } = requireDraft(ticket, id, version);
     check?.(found);
     requireLatest(draft, version);
     // Nobody can approve what cannot be shown
-    htmlOf(project, ticketId, id, found);
-    return { kind: 'draft.approve', objectType: 'draft', objectId: id, ticketId, refers: referTo(found) };
+    htmlOf(project, found);
+    return { head: { kind: 'draft.approve', objectId: id, parentId: ticket.id, refers: referTo(found) } };
   }, 'owner');
 }
 
@@ -119,8 +105,9 @@ export async function saveDiagram(project: Project, ticketId: string, input: Sav
   const id = input.id ?? randomUUID();
   let version = 1;
   await project.changeAttachment(() => {
-    version = nextVersion(project.requireTicket(ticketId).diagrams.find((other) => other.id === id && other.deleted === null), input, 'Diagram');
-    return { kind: 'diagram.save', objectType: 'diagram', objectId: id, ticketId, version, texts: { title, diagram } };
+    const ticket = project.requireTicket(ticketId);
+    version = nextVersion(ticket.diagrams.find((other) => other.id === id && other.deleted === null), input, 'Diagram');
+    return { head: { kind: 'diagram.save', objectId: id, parentId: ticket.id }, content: { title, diagram } };
   });
   return { ticketId, id, version };
 }
@@ -128,9 +115,10 @@ export async function saveDiagram(project: Project, ticketId: string, input: Sav
 /** Returns how many versions it had. A version saved in the meantime survives. */
 export async function deleteDiagram(project: Project, ticketId: string, id: string, expectedVersion: number | undefined): Promise<number> {
   await project.changeAttachment(() => {
-    const { versions } = requireDiagram(project.requireTicket(ticketId), id);
+    const ticket = project.requireTicket(ticketId);
+    const { versions } = requireDiagram(ticket, id);
     requireExpected(versions, expectedVersion, 'Diagram');
-    return { kind: 'diagram.delete', objectType: 'diagram', objectId: id, ticketId, refers: referTo(versions.at(-1) as AttachmentVersion) };
+    return { head: { kind: 'diagram.delete', objectId: id, parentId: ticket.id, refers: referTo(versions.at(-1) as AttachmentVersion) } };
   });
   return expectedVersion as number;
 }

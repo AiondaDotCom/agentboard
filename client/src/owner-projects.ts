@@ -1,11 +1,10 @@
-import type { ChainHead } from '../../src/e2e/chain.js';
 import { fingerprint, keyId } from '../../src/e2e/keys.js';
 import { BoardRuleError } from '../../src/e2e/board.js';
-import type { Member } from '../../src/e2e/membership.js';
+import type { ChainHead, Member } from '../../src/e2e/entry.js';
 import { disputedOf, disputedViews, type DisputedView } from './disputed.js';
 import { message, MessageError } from './message.js';
-import { readHistory } from './past.js';
-import type { Project, Workspace } from './project.js';
+import { textOf, type Project, type Workspace } from './project.js';
+import { titlesOf } from './reading.js';
 
 /** Someone who can read a project, as the owner compares them. */
 export interface MemberView {
@@ -49,20 +48,21 @@ interface Left { readonly id: string; readonly name: string; readonly reason: st
 const unreadable = 'Unreadable project';
 
 function membersOf({ state }: Project): MemberView[] {
-  return (state.list?.members ?? []).map(({ agentId, name, keys, computer }) => {
+  return state.members.map(({ agentId, name, keys, computer }) => {
     const key = keyId(keys);
     const changedKey = [...state.authors].some(([other, author]) => author.agentId === agentId && other !== key);
     return { key, id: agentId, name, fingerprint: fingerprint(keys), computer: computer === true, changedKey };
   });
 }
 
-const nameOf = (project: Project): string => project.text(project.state.sealed['name'], 'project', project.id, 'name');
+const nameOf = (project: Project): string => textOf(project.state.texts['name']);
 
 /** What was deleted has its title only in the history. */
-function disputedIn({ identity, store }: Workspace, { id, entries, past }: Project): DisputedView[] {
+function disputedIn({ identity }: Workspace, { entries, past }: Project): DisputedView[] {
   if (disputedOf(entries, identity.owner).length === 0) return [];
-  const titles = new Map(readHistory(id, store.entries(id), past.keys(), identity).changes.flatMap(({ kind, objectId, texts }) => (kind.startsWith('ticket.') && texts['title'] !== undefined ? [[objectId, texts['title']] as const] : [])));
-  return disputedViews(entries, identity.owner, (ticketId) => titles.get(ticketId) ?? ticketId);
+  const { changes } = past.read(entries);
+  const titles = titlesOf(changes);
+  return disputedViews(entries, identity.owner, ({ seq }) => new Set(changes.filter((change) => change.seq === seq && change.kind === 'ticket.purge').map(({ objectId }) => objectId)), (ticketId) => titles.get(ticketId) ?? ticketId);
 }
 
 /** For a message. The id tells projects with the same name apart. */
@@ -88,9 +88,9 @@ export async function ownerStatus(workspace: Workspace): Promise<OwnerStatus> {
       continue;
     }
     const { purged, deleted } = project.state;
-    if (purged && project.warning === null) continue;
+    if (purged && !project.isOutdated) continue;
     const members = purged ? [] : membersOf(project);
-    projects.push({ id, name: purged ? 'Removed for good' : nameOf(project), open: project.warning !== null, deleted: deleted !== null, purged, heldBack: project.heldBack(), disputed: disputedIn(workspace, project), hidden, head: project.state.head, members, problem: null });
+    projects.push({ id, name: purged ? 'Removed for good' : nameOf(project), open: project.isOutdated, deleted: deleted !== null, purged, heldBack: project.heldBack(), disputed: disputedIn(workspace, project), hidden, head: project.state.head, members, problem: null });
     for (const member of members.filter((each) => each.computer)) {
       const known = computers.get(member.key);
       computers.set(member.key, { id: member.id, name: member.name, fingerprint: member.fingerprint, current: computer !== undefined && keyId(computer.keys.publicKeys) === member.key, projects: (known?.projects ?? 0) + 1 });

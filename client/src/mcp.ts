@@ -151,7 +151,7 @@ export function boardTools(workspace: Workspace, find: (id: string) => Promise<P
       return revisionViews(opened, opened.findTicket(ticket_id));
     }),
     list_agents: tool('List the members of all encrypted projects this agent belongs to', {}, async () => {
-      const members = (await workspace.refresh()).flatMap((opened) => opened.state.list?.members ?? []).filter((member) => member.computer !== true);
+      const members = (await workspace.refresh()).flatMap((opened) => opened.state.members).filter((member) => member.computer !== true);
       return [...new Map(members.map(({ agentId, name }) => [agentId, { id: agentId, name }])).values()];
     }),
     ...attachmentTools(open, previews),

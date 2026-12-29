@@ -1,5 +1,5 @@
 import type { Express, Request, RequestHandler } from 'express';
-import type { ChainHead } from '../../src/e2e/chain.js';
+import type { ChainHead } from '../../src/e2e/entry.js';
 import { confirmFormerPlain, formerPlain } from './former-plain.js';
 import type { OwnerDoor } from './owner.js';
 import { ownerStatus, removeComputer } from './owner-projects.js';

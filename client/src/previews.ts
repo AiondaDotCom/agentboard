@@ -39,14 +39,14 @@ export class Previews {
 
   routes(): Router {
     const router = Router();
-    router.get('/draft/:secret', this.show((req, res, { project, ticketId, draftId }, version) => {
+    router.get('/draft/:secret', this.show((req, res, { project }, version) => {
       const isDark = req.query['theme'] === 'dark';
       const send = (status: number, html: string): void => { res.status(status).type('html').send(previewPage(html, isDark)); };
-      try { send(200, htmlOf(project, ticketId, draftId, version)); } catch { send(422, INVALID_HTML); }
+      try { send(200, htmlOf(project, version)); } catch { send(422, INVALID_HTML); }
     }));
-    router.get('/draft/:secret/screenshots/:id', this.show((req, res, { project, ticketId }, version) => {
+    router.get('/draft/:secret/screenshots/:id', this.show((req, res, { project }, version) => {
       try {
-        const png = pngOf(project, ticketId, version, String(req.params['id']));
+        const png = pngOf(project, version, String(req.params['id']));
         if (png === undefined) notFound(res);
         else res.type('png').send(png);
       } catch {

@@ -80,7 +80,7 @@ export async function runEncrypted(projectId: string, steps: readonly Step[], { 
     await calls.finish([ids]);
     const { operationId } = ids;
     const saved = target.entries.find((entry) => entry.operationId === operationId);
-    if (earlier === undefined) return saved === undefined ? outcomes : outcomes.map((outcome, index) => withSavedVersions(outcome, saved, done[index] as number));
+    if (earlier === undefined) return saved === undefined ? outcomes : outcomes.map((outcome, index) => withSavedVersions(outcome, saved, target.changesAt(saved.seq), done[index] as number));
     const present = await presentStates(target, earlier, writes, tools);
     return await inOrder((step) => (isWrite(step.op) ? Promise.resolve(present.shift() as Outcome) : one(step)));
   } catch (error) {

@@ -195,8 +195,11 @@ function applyState(before: BoardState, changes: readonly Change[], mark: Mark):
 
 const isStateOf = ({ admin = {}, blocks }: Entry): boolean => blocks.length > 0 && (admin.close !== undefined || admin.owner === true);
 
-/** `access` is the state after this entry. An entry that does not count is noted, and never stops anybody. */
-export function applyEntry(state: BoardState, access: AccessState, opened: OpenedEntry): BoardState {
+/**
+ * `access` is the state after this entry. An entry that does not count is noted, and never stops
+ * anybody. Before it is sent, `isOwn` throws the reason instead: the author has to know it.
+ */
+export function applyEntry(state: BoardState, access: AccessState, opened: OpenedEntry, isOwn = false): BoardState {
   const { entry, content } = opened;
   const { admin = {}, seq } = entry;
   const mark = markOf(entry);
@@ -219,6 +222,7 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
     else if (isRunning) next = { ...before, pending: [...before.pending, ...changes] };
     else if (content !== 'gone') next = isSettled ? applySettled(before, changes, entry, mark, isOwner) : applyStrictly(before, changes, entry, mark, isOwner);
   } catch (error) {
+    if (isOwn) throw error;
     // Whatever goes wrong here goes wrong for everyone, and one member must not stop the others
     next = { ...before, refused: new Map([...before.refused, [seq, (error as Error).message]]), ...(isStateOf(entry) ? { stuck: `The state of the board in entry ${String(seq)} cannot be used. The owner has to write it down again. ${(error as Error).message}` } : {}) };
   }

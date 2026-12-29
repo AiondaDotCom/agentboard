@@ -1,21 +1,21 @@
 import { createHash } from 'node:crypto';
 import { BoardRuleError, type BoardState } from '../../src/e2e/board.js';
-import { entryHash, isEntrySigned, type ChainEntry, type ChainHead, type DroppedClosing, type LostPart } from '../../src/e2e/chain.js';
-import { E2eError, type Encodable } from '../../src/e2e/encoding.js';
-import type { WrappedKey } from '../../src/e2e/envelope.js';
+import { E2eError } from '../../src/e2e/encoding.js';
+import { entryHash, isEntrySigned, type ChainHead, type DroppedClosing, type Entry, type Member } from '../../src/e2e/entry.js';
 import { fingerprint, keyId, parsePublicKeys, sign, type PublicKeys } from '../../src/e2e/keys.js';
-import type { Member } from '../../src/e2e/membership.js';
-import { isOwnerChange } from '../../src/e2e/owner-change.js';
-import { closingOf, purgedBy, purgedIn } from '../../src/e2e/restore.js';
+import type { Step } from '../../src/e2e/history.js';
+import type { WrappedKey } from '../../src/e2e/envelope.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { RestoreProject, RestoreStatus } from '../../src/services/restore.js';
+import { Chain, parseStored } from './chain.js';
 import { memberOf } from './computer.js';
-import { disputedOf, disputedViews, type DisputedView } from './disputed.js';
+import { disputedOf, disputedViews, isRemoving, type DisputedView } from './disputed.js';
 import { OwnCopy } from './own-copy.js';
-import { checkTips, commonOf, opens, Past, readChanges, readHistory, type ChangeView } from './past.js';
+import { checkTips, commonOf, Past, serverEntries } from './past.js';
 import { onlyThere, type OnlyThere } from './only-there.js';
 import { type Project, TamperError, type Workspace } from './project.js';
+import { changesIn, decisionsOf, isPurgedIn, openAny, openKeys, readHistory, ticketOf, titlesOf, type ChangeView } from './reading.js';
 import { route } from './route.js';
-import type { LocalEntry } from './store.js';
 
 /** One complete, checked history. */
 export interface HistoryView {
@@ -41,10 +41,10 @@ export interface BackView extends ChainHead { readonly until: string; readonly t
 export interface StepView extends BackView { readonly order: string | null }
 /** Entries of a history that cannot be put together from all copies. */
 export interface GapView { readonly missingUntil: number; readonly known: readonly { readonly seq: number; readonly kinds: readonly string[] }[] }
-export interface MissingView extends LostPart {
-  readonly objectId: string; readonly ticketId: string | null; readonly title: string; readonly fields: readonly string[];
-  /** Values that need a new one, with the last known one. */
-  readonly needed: Readonly<Record<string, unknown>>;
+export interface MissingView {
+  readonly seq: number; readonly time: string;
+  /** What the missing blocks belong to. Null if nobody can tell any more, because the start of the entry is gone too. */
+  readonly kind: string | null; readonly ticketId: string | null; readonly title: string;
 }
 /** Somebody deleted something for good in another history. */
 export interface OrderView {
@@ -111,8 +111,6 @@ export interface Decision {
   /** Keys of the other computers the owner has compared. */
   readonly computers?: readonly string[] | undefined;
   readonly orders?: readonly string[] | undefined;
-  /** By id of the ticket or project. */
-  readonly values?: Readonly<Record<string, Readonly<Record<string, Encodable>>>> | undefined;
   readonly acceptLost?: boolean | undefined;
   readonly acceptGaps?: boolean | undefined;
   /** The `digest` of `onlyHere`: the owner has saved this content or gives it up. */
@@ -129,17 +127,23 @@ export interface Decision {
  */
 export type ReviewedHead = ChainHead & { readonly review: string };
 
+interface History { readonly tip: string; readonly chain: Chain; readonly board: BoardState; readonly changes: readonly ChangeView[] }
+/** `tickets`: what it deletes for good, as far as somebody can still read that. */
+interface Order { readonly entry: Entry; readonly certain: boolean; readonly tickets: ReadonlySet<string> }
 interface Loaded {
   /** Without anything this computer has. */
   readonly missing: RestoreProject['missing'];
   readonly withheld: boolean;
-  readonly main: readonly LocalEntry[];
+  readonly chain: Chain;
+  readonly steps: readonly Step[];
   readonly state: BoardState;
-  readonly histories: readonly { readonly tip: string; readonly entries: readonly LocalEntry[]; readonly state: BoardState; readonly changes: readonly ChangeView[] }[];
+  readonly histories: readonly History[];
   /** Entries that belong to no complete history, by history. */
-  readonly pieces: readonly (readonly LocalEntry[])[];
-  readonly orders: readonly { readonly entry: ChainEntry; readonly certain: boolean }[];
+  readonly pieces: readonly (readonly StoredEntry[])[];
+  readonly kindsOf: (stored: StoredEntry) => string[];
+  readonly orders: readonly Order[];
   readonly back: ChainHead | null;
+  readonly ticketsOf: (entry: Entry) => ReadonlySet<string>;
   readonly nameOf: (ticketId: string) => string;
   readonly title: string;
 }
@@ -158,17 +162,17 @@ const KEY_WITHHELD = 'The server holds back a project key and does not say so. N
 /** Somebody with a former owner key can delete for good without any backup, too, and a project key can be gone. */
 const isListed = ({ open, aside, disputed, missing }: RestoreProject): boolean => open || aside > 0 || disputed || missing.epochs.length > 0;
 const isDisputed = ({ histories }: ProjectRestore): boolean => histories.some(({ current, orders }) => current && orders.length > 0);
-const headOf = (entries: readonly LocalEntry[], length = entries.length): ChainHead => {
+const headOf = (entries: readonly Entry[], length = entries.length): ChainHead => {
   const last = entries[length - 1];
-  return last === undefined ? { seq: 0, hash: '' } : { seq: last.entry.seq, hash: entryHash(last.entry) };
+  return last === undefined ? { seq: 0, hash: '' } : { seq: last.seq, hash: entryHash(last) };
 };
-const timeAt = (entries: readonly LocalEntry[], length: number): string => new Date(entries[length - 1]?.entry.time ?? 0).toISOString();
+const timeAt = (entries: readonly Entry[], length = entries.length): string => new Date(entries[length - 1]?.time ?? 0).toISOString();
 const reviewed = ({ state, histories, pieces, missing, orders }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
   ...state.head, review: createHash('sha256').update(JSON.stringify([
     histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
   ])).digest('hex'),
 });
-const chainOf = (entries: readonly LocalEntry[]): ChainEntry[] => entries.map(({ entry }) => entry);
+const closingOf = ({ admin }: Entry): NonNullable<Entry['admin']>['close'] => admin?.close;
 
 /**
  * Leads the owner through a restore of the server: brings back what this computer
@@ -205,7 +209,7 @@ export class Restore {
       for (const id of agents) former.set(id, [...former.get(id) ?? [], each.id]);
     }
     const accepted = store.projectIds().flatMap((id) => {
-      const last = store.entries(id).filter(({ entry }) => closingOf(entry) !== undefined).at(-1)?.entry;
+      const last = store.entries(id).filter((entry) => closingOf(entry) !== undefined).at(-1);
       return last === undefined ? [] : [{ id, head: { seq: last.seq - 1, hash: last.prev } }];
     });
     const targets = (await this.sources()).flatMap(({ id, name, takenOver }) => (takenOver?.candidates === undefined ? [] : [{ source: id, name, candidates: takenOver.candidates }]));
@@ -251,39 +255,38 @@ export class Restore {
       if (!(error instanceof E2eError || error instanceof BoardRuleError || error instanceof TamperError)) throw error;
       return { view: { ...empty, problem: error.message }, agents: [] };
     }
-    const { main, state, histories, pieces, nameOf, missing, withheld } = loaded;
-    const best = histories.reduce((a, b) => { const [x, y] = [a, b].map((each) => each.state.closing?.number ?? 0) as [number, number]; return y > x || (y === x && b.entries.length > a.entries.length) ? b : a; });
+    const { chain, state, histories, pieces, nameOf, ticketsOf, missing, withheld, kindsOf } = loaded;
+    const main = chain.entries;
+    const best = histories.reduce((a, b) => { const [x, y] = [a, b].map((each) => each.board.closing?.number ?? 0) as [number, number]; return y > x || (y === x && b.chain.entries.length > a.chain.entries.length) ? b : a; });
     const listed = this.lastList(main).filter(({ computer }) => computer !== true);
     const ready = this.agentsOf(status.id, state, all.set);
+    const isOutdated = chain.isOutdated;
     const others = ready.filter(({ agentId }) => !listed.some((agent) => agent.agentId === agentId));
     const { computer } = this.workspace.identity;
-    const later = (id: string, seq: number): boolean => state.tickets.get(id)?.deleted === null && loaded.main.some(({ entry }) => entry.seq > seq && entry.changes.some(({ objectId, parentId }) => objectId === id || parentId === id));
-    const takeoverAt = (seq: number): string | null => readHistory(status.id, main.slice(0, seq), [], this.workspace.identity).state.takeover?.status ?? null;
+    const later = (id: string, seq: number): boolean => state.tickets.get(id)?.deleted === null && loaded.steps.some((step) => step.entry.seq > seq && !state.refused.has(step.entry.seq) && changesIn(step).some((change) => ticketOf(change) === id));
+    const takeoverAt = (seq: number): string | null => chain.states[seq - 1]?.takeover?.status ?? null;
     const view: ProjectRestore = {
-      ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main, main.length), takeover: state.takeover?.status ?? null,
-      problem: withheld ? WITHHELD : this.isOutdated(state) ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: this.isOutdated(state),
+      ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main), takeover: state.takeover?.status ?? null,
+      problem: withheld ? WITHHELD : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: isOutdated,
       back: loaded.back === null ? null : { ...loaded.back, until: timeAt(main, loaded.back.seq), takeover: takeoverAt(loaded.back.seq) },
       onlyHere: await this.onlyHere(status.id, loaded),
       steps: this.steps(loaded).map((step) => ({ ...step, until: timeAt(main, step.seq), takeover: takeoverAt(step.seq) })),
       histories: histories.map((each) => {
-        const common = commonOf(chainOf(each.entries), chainOf(main));
+        const { entries } = each.chain;
+        const common = commonOf(entries, main);
         return {
-          hash: each.tip, seq: each.entries.length, closing: each.state.closing?.number ?? 0, current: each.tip === state.head.hash, recommended: each === best, common: headOf(each.entries, common),
-          from: timeAt(each.entries, Math.min(common + 1, each.entries.length)), until: timeAt(each.entries, each.entries.length), changes: each.changes.filter(({ seq }) => seq > common),
-          orders: this.disputed(each).map(entryHash), disputed: disputedViews(chainOf(each.entries), this.workspace.identity.owner, nameOf), takeover: each.state.takeover?.status ?? null,
+          hash: each.tip, seq: entries.length, closing: each.board.closing?.number ?? 0, current: each.tip === state.head.hash, recommended: each === best, common: headOf(entries, common),
+          from: timeAt(entries, Math.min(common + 1, entries.length)), until: timeAt(entries), changes: each.changes.filter(({ seq }) => seq > common),
+          orders: this.disputed(entries).map(entryHash), disputed: disputedViews(entries, this.workspace.identity.owner, ticketsOf, nameOf), takeover: each.board.takeover?.status ?? null,
         };
       }),
-      gaps: pieces.map((piece) => ({ missingUntil: (piece[0] as LocalEntry).entry.seq - 1, known: piece.map(({ entry }) => ({ seq: entry.seq, kinds: entry.changes.map(({ kind }) => kind) })) })),
-      missing: [
-        ...missing.contents.map((part) => ({ seq: part.seq, index: part.index, objectId: part.objectId, ticketId: part.ticketId, title: part.ticketId === null ? '' : nameOf(part.ticketId), fields: part.fields, needed: this.lastKnown(state, part) })),
-        ...missing.files.map(({ hash, ticketId }) => ({ ...placeOf(main, hash), file: hash, objectId: ticketId, ticketId, title: nameOf(ticketId), fields: ['file'], needed: {} })),
-      ],
-      orders: loaded.orders.map(({ entry, certain }) => {
-        const { tickets, project } = purgedBy(entry);
-        const split = Math.max(0, ...histories.filter(({ entries }) => entries.some((other) => other.entry === entry)).map(({ entries }) => commonOf(chainOf(entries), chainOf(main))));
-        return { hash: entryHash(entry), seq: entry.seq, project, certain, tickets: [...tickets].map((id) => ({ id, title: nameOf(id), changedLater: later(id, split) })) };
+      gaps: pieces.map((piece) => ({ missingUntil: (piece[0] as StoredEntry).entry.seq - 1, known: piece.map((stored) => ({ seq: stored.entry.seq, kinds: kindsOf(stored) })) })),
+      missing: missingViews(loaded),
+      orders: loaded.orders.map(({ entry, certain, tickets }) => {
+        const split = Math.max(0, ...histories.filter(({ chain: { entries } }) => entries[entry.seq - 1] === entry).map(({ chain: { entries } }) => commonOf(entries, main)));
+        return { hash: entryHash(entry), seq: entry.seq, project: entry.admin?.project?.step === 'purge', certain, tickets: [...tickets].map((id) => ({ id, title: nameOf(id), changedLater: later(id, split) })) };
       }),
-      computers: (state.list?.members ?? []).filter((member) => member.computer === true).map(({ keys, agentId, name }) => ({
+      computers: state.members.filter((member) => member.computer === true).map(({ keys, agentId, name }) => ({
         key: keyId(keys), id: agentId, name, fingerprint: fingerprint(keys), own: computer !== undefined && keyId(computer.keys.publicKeys) === keyId(keys),
       })),
       // Also who becomes a member without having been one
@@ -293,24 +296,16 @@ export class Restore {
   }
 
   /** Members before the restore: a closing entry without them does not make anybody forget who they were. */
-  private lastList(main: readonly LocalEntry[]): readonly Member[] {
-    const lists = main.filter(({ entry }) => closingOf(entry) === undefined).flatMap(({ contents }) => contents.flatMap((content) => content?.list ?? []));
-    return lists.at(-1)?.members ?? [];
-  }
-
-  private lastKnown(state: BoardState, { ticketId, needed }: RestoreProject['missing']['contents'][number]): Record<string, unknown> {
-    const ticket = ticketId === null ? undefined : state.tickets.get(ticketId);
-    if (ticket?.deleted !== null && ticketId !== null) return {};
-    const known: Record<string, unknown> = ticket === undefined ? { columns: state.columns } : { ...ticket, column: state.columns.includes(ticket.column) ? ticket.column : state.columns[0] };
-    return Object.fromEntries(needed.map((field) => [field, known[field] ?? null]));
+  private lastList(main: readonly Entry[]): readonly Member[] {
+    return main.flatMap(({ admin }) => (admin?.close === undefined && admin?.access !== undefined ? [admin.access] : [])).at(-1)?.members ?? [];
   }
 
   /** What the server keeps aside, and everything of a project it cannot check. */
-  private async asideOf(id: string): Promise<{ entries: LocalEntry[]; keys: WrappedKey[] }> {
-    const [entries, keys]: [LocalEntry[], WrappedKey[]] = [[], []];
+  private async asideOf(id: string): Promise<{ entries: StoredEntry[]; keys: WrappedKey[] }> {
+    const [entries, keys]: [StoredEntry[], WrappedKey[]] = [[], []];
     for (let from: number | null = 0; from !== null;) {
-      const answer: { entries: LocalEntry[]; keys: WrappedKey[]; next: number | null } = await this.api.call('GET', route`/restore/projects/${id}/aside?from=${from}`);
-      entries.push(...answer.entries);
+      const answer: { entries: unknown[]; keys: WrappedKey[]; next: number | null } = await this.api.call('GET', route`/restore/projects/${id}/aside?from=${from}`);
+      entries.push(...answer.entries.map(parseStored));
       keys.push(...answer.keys);
       from = answer.next;
     }
@@ -328,81 +323,95 @@ export class Restore {
     const { id } = status;
     // Before the server is asked: whatever is in it then has already arrived there
     const own = new OwnCopy(this.workspace, id);
-    const main: LocalEntry[] = [];
-    const keys: WrappedKey[] = [];
-    for (;;) {
-      const answer = await api.call<{ entries: LocalEntry[]; keys: WrappedKey[] }>('GET', route`/projects/${id}/entries?after=${main.length}`);
-      main.push(...answer.entries);
-      if (main.length === answer.entries.length) keys.push(...answer.keys);
-      if (answer.entries.length === 0) break;
-    }
+    const { entries: main, keys } = await serverEntries(api, id);
     const given = await this.asideOf(id);
-    keys.push(...given.keys, ...own.keys);
-    const first = readHistory(id, main, keys, identity);
-    const { others, missing, withheld } = own.combine(main, first.state, given.entries, status.missing);
-    const known = new Map([...others, ...main].map((local) => [entryHash(local.entry), local]));
+    const chain = Chain.start(id, identity).with(main.map(({ entry }) => entry));
+    const { others, missing, withheld } = own.combine(chain, main, given.entries, status.missing);
+    const filled = own.fill(main, others, [...keys, ...given.keys]);
+    const known = new Map([...filled.others, ...filled.counted].map((stored) => [entryHash(stored.entry), stored]));
+    const read = (tip: Chain): Omit<History, 'chain'> & { steps: Step[] } => ({ tip: tip.head.hash, ...readHistory(tip, (hash) => known.get(hash)?.blocks ?? [], filled.keys, identity) });
     const parents = new Set([...known.values()].map(({ entry }) => entry.prev));
-    const mainTip = headOf(main).hash;
-    const checked = checkTips(id, [...known.values()], main, identity);
-    const usable = keys.filter((key) => opens(id, key, identity));
-    const histories: { tip: string; entries: LocalEntry[]; state: BoardState; changes: ChangeView[] }[] = [{ tip: mainTip, entries: main, ...first }];
-    const pieces: LocalEntry[][] = [];
-    for (const tip of [...known.keys()].filter((hash) => hash !== mainTip && !parents.has(hash))) {
-      const entries: LocalEntry[] = [];
+    const checked = checkTips([...known.values()].map(({ entry }) => entry), chain);
+    const first = read(chain);
+    const histories: History[] = [{ ...first, chain }];
+    const pieces: StoredEntry[][] = [];
+    for (const tip of [...known.keys()].filter((hash) => hash !== chain.head.hash && !parents.has(hash))) {
+      const entries: StoredEntry[] = [];
       for (let next = known.get(tip); next !== undefined; next = known.get(next.entry.prev)) entries.unshift(next);
-      // As far as it can be checked. A list that is gone everywhere ends it
-      const { state: reached, length } = checked(entries);
-      const common = commonOf(chainOf(entries), chainOf(main));
-      if (length > common) {
-        const changes = [...first.changes.filter(({ seq }) => seq <= common), ...readChanges(id, entries.slice(common, length), reached, usable, identity)];
-        histories.push({ tip: headOf(entries, length).hash, entries: entries.slice(0, length), state: reached, changes });
-      }
+      // As far as it can be checked. A member list that is gone everywhere ends it
+      const all = entries.map(({ entry }) => entry);
+      const reached = checked(all);
+      const { length } = reached.entries;
+      const common = commonOf(all, chain.entries);
+      if (length > common) histories.push({ ...read(reached), chain: reached });
       const rest = entries.slice(Math.max(length, common));
-      if (rest.length > 0 && rest.some(({ entry }) => this.isFromOwner(entry) || identityKnows(main, entry))) pieces.push(rest);
+      if (rest.length > 0 && rest.some(({ entry }) => this.isFromOwner(entry) || isFromMember(chain.entries, entry))) pieces.push(rest);
     }
-    const { state } = histories[0] as (typeof histories)[number];
-    const gone = purgedIn(this.isOutdated(state) ? [] : chainOf(main));
-    const orders = new Map<string, Loaded['orders'][number]>();
-    const add = (entry: ChainEntry, certain: boolean): void => {
-      const { tickets, project } = purgedBy(entry);
-      if (known.get(entryHash(entry)) === main[entry.seq - 1] || !this.isFromOwner(entry) || (!project && ![...tickets].some((each) => !gone.tickets.has(each))) || gone.project) return;
-      orders.set(entryHash(entry), { entry, certain: certain || orders.get(entryHash(entry))?.certain === true });
+    const { board: state } = first;
+
+    // What an order deletes is only in the encrypted part, or follows from the blocks it names
+    const every = openKeys(id, filled.keys, identity);
+    const opened = new Map([...known].map(([hash, stored]) => [hash, openAny(stored, every)]));
+    const ticketOfBlock = new Map([...opened.values()].flatMap((each) => {
+      const { content } = each;
+      return content === 'gone' || !('changes' in content) ? [] : content.changes.flatMap(({ head: { kind, objectId, parentId }, blocks }) => {
+        const ticket = typeof kind === 'string' && typeof objectId === 'string' ? ticketOf({ kind, objectId, ...(typeof parentId === 'string' ? { parentId } : {}) }) : null;
+        return ticket === null ? [] : blocks.map((block) => [block, ticket] as const);
+      });
+    }));
+    const ticketsOf = (entry: Entry): Set<string> => {
+      const found = opened.get(entryHash(entry));
+      const named = found === undefined ? [] : changesIn(found).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId);
+      // With them go entries that never counted. Only if nothing can be read, the blocks have to say it
+      return new Set(named.length > 0 ? named : entry.admin?.close !== undefined ? [] : (entry.admin?.remove?.blocks ?? []).flatMap((block) => ticketOfBlock.get(block) ?? []));
+    };
+    const orders = new Map<string, Order>();
+    const add = (entry: Entry, certain: boolean): void => {
+      const hash = entryHash(entry);
+      const isKnown = chain.states[entry.seq - 1]?.head.hash === hash;
+      if (isKnown || !isRemoving(entry) || !this.isFromOwner(entry) || (state.purged && !chain.isOutdated)) return;
+      const tickets = ticketsOf(entry);
+      const isProject = entry.admin?.project?.step === 'purge';
+      const isOpen = (block: string): boolean => chain.placeOf(block) !== undefined && !state.removed.has(block);
+      if (!isProject && ![...tickets].some((ticket) => chain.isOutdated || !isPurgedIn(state, ticket)) && !(tickets.size === 0 && entry.admin?.close === undefined && entry.admin?.remove?.blocks.some(isOpen) === true)) return;
+      orders.set(hash, { entry, tickets, certain: certain || orders.get(hash)?.certain === true });
     };
     // A former key counts only up to the transition, and the end of such a history shows the current one
-    for (const each of histories.slice(1)) for (const { entry } of each.entries) add(entry, keyId(each.state.owner) === keyId(identity.owner));
+    for (const each of histories.slice(1)) for (const entry of each.chain.entries) add(entry, !each.chain.isOutdated);
     for (const { entry } of pieces.flat()) add(entry, false);
-    for (const entry of this.disputed({ entries: main, state }).filter((each) => { const { tickets, project } = purgedBy(each); return project || tickets.size > 0; })) orders.set(entryHash(entry), { entry, certain: false });
-    const isBlocked = histories.every((each) => this.disputed(each).length > 0);
-    const shared = Math.min(...histories.map(({ entries }) => commonOf(chainOf(entries), chainOf(main))), ...isBlocked ? this.disputed({ entries: main, state }).map(({ seq }) => seq - 1) : []);
-    const titles = new Map(histories.flatMap(({ changes }) => changes).flatMap(({ kind, objectId, texts }) => (kind.startsWith('ticket.') && texts['title'] !== undefined ? [[objectId, texts['title']] as const] : [])));
-    const name = (histories[0]?.changes ?? []).filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
-    return { missing, withheld, main, state, histories, pieces, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(main, shared) : null, nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id };
+    for (const entry of this.disputed(chain.entries).filter(isRemoving)) orders.set(entryHash(entry), { entry, tickets: ticketsOf(entry), certain: false });
+    const isBlocked = histories.every((each) => this.disputed(each.chain.entries).length > 0);
+    const shared = Math.min(...histories.map((each) => commonOf(each.chain.entries, chain.entries)), ...isBlocked ? this.disputed(chain.entries).map(({ seq }) => seq - 1) : []);
+    const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
+    const name = state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
+    return {
+      missing, withheld, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
+      nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
+    };
   }
 
-  private isOutdated({ owner }: BoardState): boolean { return keyId(owner) !== keyId(this.workspace.identity.owner); }
+  private disputed(entries: readonly Entry[]): Entry[] { return disputedOf(entries, this.workspace.identity.owner); }
 
-  private disputed({ entries }: { readonly entries: readonly LocalEntry[]; readonly state: BoardState }): ChainEntry[] { return disputedOf(chainOf(entries), this.workspace.identity.owner); }
-
-  private steps({ main, state, histories }: Loaded): (ChainHead & { order: string | null })[] {
-    const common = Math.min(...histories.map(({ entries }) => commonOf(chainOf(entries), chainOf(main))));
-    const isBlocked = histories.every((each) => this.disputed(each).some(({ seq }) => seq > common));
+  private steps({ chain: { entries: main }, histories }: Loaded): (ChainHead & { order: string | null })[] {
+    const common = Math.min(...histories.map(({ chain: { entries } }) => commonOf(entries, main)));
+    const isBlocked = histories.every((each) => this.disputed(each.chain.entries).some(({ seq }) => seq > common));
     return [
-      ...this.disputed({ entries: main, state }).filter(({ seq }) => seq <= common).map((entry) => ({ ...headOf(main, entry.seq - 1), order: entryHash(entry) })),
+      ...this.disputed(main).filter(({ seq }) => seq <= common).map((entry) => ({ ...headOf(main, entry.seq - 1), order: entryHash(entry) })),
       ...(isBlocked && histories.length > 1 && common > 0 ? [{ ...headOf(main, common), order: null }] : []),
     ];
   }
 
-  private isFromOwner(entry: ChainEntry): boolean {
+  private isFromOwner(entry: Entry): boolean {
     const { owner, former = [] } = this.workspace.identity;
     return [owner, ...former].some((keys) => isEntrySigned(entry, keys));
   }
 
   /** The entry itself is signed by the owner, even if nobody can check what came after it. */
   private async stuck(id: string): Promise<NonNullable<ProjectRestore['stuck']>> {
-    const { entries: [given] } = await this.api.call<{ entries: LocalEntry[] }>('GET', route`/restore/projects/${id}/chain?after=0`);
+    const { entries: [first] } = await this.api.call<{ entries: Entry[] }>('GET', route`/restore/projects/${id}/chain?after=0`);
     // Signed as well, but the start of another project says nothing about this one
-    const first = given?.entry.projectId === id && given.entry.seq === 1 ? given : undefined;
-    const source = first === undefined || !this.isFromOwner(first.entry) ? undefined : first.entry.changes.find(({ kind }) => kind === 'takeover.start')?.parentId;
+    const takeover = first?.projectId === id && first.seq === 1 && this.isFromOwner(first) ? first.admin?.takeover : undefined;
+    const source = takeover?.step === 'start' ? takeover.source : undefined;
     const { directory } = this.workspace;
     await directory.load();
     return { source: source ?? null, sourceExists: (await this.sources()).some((project) => project.id === source), givenUp: directory.isGivenUp(id) };
@@ -433,7 +442,7 @@ export class Restore {
     const loaded = await this.load(found);
     const { histories, withheld } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
-    const isRefused = (each: Loaded['histories'][number]): boolean => !this.disputed(each).every((entry) => confirmed.includes(entryHash(entry)));
+    const isRefused = (each: History): boolean => !this.disputed(each.chain.entries).every((entry) => confirmed.includes(entryHash(entry)));
     const start = histories.every(isRefused) ? this.steps(loaded).find(({ order }) => order === null || !confirmed.includes(order)) : undefined;
     const history = histories.find(({ tip }) => tip === hash);
     if (history === undefined && start?.hash !== hash) throw new BoardRuleError('changed', 'This history is not there any more. Look at the project again');
@@ -451,23 +460,23 @@ export class Restore {
     const found = (await this.status()).projects.find((project) => project.id === id && project.head !== null);
     // Also if the server says nothing about it
     const loaded = found === undefined ? undefined : await this.load(found);
-    const entries = loaded?.main ?? this.workspace.store.entries(id);
+    const entries = loaded?.chain.entries ?? this.workspace.store.entries(id);
     if (head !== undefined && headOf(entries).hash !== head.hash) throw new BoardRuleError('changed', 'The project was changed since you looked at it. Compare its members again');
-    if (!disputedOf(chainOf(entries), this.workspace.identity.owner).every((entry) => confirmed.includes(entryHash(entry)))) throw new BoardRuleError('invalid', `${DISPUTED}. Both are on the page about the restored backup`);
-    if (loaded !== undefined && this.isOutdated(loaded.state) && loaded.missing.epochs.length > 0) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or confirm on the page about the restored backup that it is lost');
+    if (!this.disputed(entries).every((entry) => confirmed.includes(entryHash(entry)))) throw new BoardRuleError('invalid', `${DISPUTED}. Both are on the page about the restored backup`);
+    if (loaded !== undefined && loaded.chain.isOutdated && loaded.missing.epochs.length > 0) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or confirm on the page about the restored backup that it is lost');
   }
 
   /** Signs what the owner has decided about one project. */
-  async close(id: string, { head, computers = [], orders: chosen = [], values = {}, acceptLost = false, acceptGaps = false, acceptOnlyHere, confirmOwner = false }: Decision): Promise<Project> {
+  async close(id: string, { head, computers = [], orders: chosen = [], acceptLost = false, acceptGaps = false, acceptOnlyHere, confirmOwner = false }: Decision): Promise<Project> {
     const status = await this.status();
     const found = status.projects.find((project) => project.id === id);
     if (found === undefined) throw new BoardRuleError('not_found', 'Project not found');
     const loaded = await this.load(found);
-    const { state, main, histories, pieces, orders, missing, withheld } = loaded;
+    const { state, chain, histories, pieces, orders, missing, withheld } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
-    const isFormer = this.isOutdated(state);
+    const isFormer = chain.isOutdated;
     if (isFormer && !confirmOwner) throw new BoardRuleError('forbidden', OUTDATED);
-    const own = this.disputed({ entries: main, state }).map(entryHash);
+    const own = this.disputed(chain.entries).map(entryHash);
     if (!own.every((hash) => chosen.includes(hash))) throw new BoardRuleError('invalid', DISPUTED);
     await this.lookForRemoved(status.set);
     const agents = this.agentsOf(id, state, status.set);
@@ -475,19 +484,20 @@ export class Restore {
     if (pieces.length > 0 && !acceptGaps) throw new BoardRuleError('invalid', 'Entries of another history are missing. Wait for more computers, or confirm that they are lost');
     const onlyHere = await this.onlyHere(id, loaded);
     if (onlyHere !== null && onlyHere.digest !== acceptOnlyHere) throw new BoardRuleError('invalid', 'This history has no release of the takeover, so what only the new project has would be hidden. Save it in another project first, or confirm that you give it up');
-    const purges = orders.filter(({ entry }) => chosen.includes(entryHash(entry)) && !own.includes(entryHash(entry))).map(({ entry }) => entry);
-    if (orders.some(({ entry, certain }) => certain && !purges.includes(entry))) throw new BoardRuleError('invalid', 'What was deleted for good stays deleted. Look at the project again');
-    const { tickets: gone, project: isGone } = purgedIn(purges);
-    const open = (ticketId: string | null): boolean => !isGone && !gone.has(ticketId ?? '');
-    const lost: LostPart[] = [
-      ...missing.contents.filter(({ ticketId }) => open(ticketId)).map(({ seq, index }) => ({ seq, index })),
-      ...missing.files.filter(({ ticketId }) => open(ticketId)).map(({ hash }) => ({ ...placeOf(main, hash), file: hash })),
-    ];
+    const purges = orders.filter(({ entry }) => chosen.includes(entryHash(entry)) && !own.includes(entryHash(entry)));
+    if (orders.some((order) => order.certain && !purges.includes(order))) throw new BoardRuleError('invalid', 'What was deleted for good stays deleted. Look at the project again');
+    const purge = {
+      project: purges.some(({ entry }) => entry.admin?.project?.step === 'purge'), tickets: new Set(purges.flatMap(({ tickets }) => [...tickets])),
+      // Its content may be in blocks nobody can assign to a ticket any more
+      blocks: purges.flatMap(({ entry }) => entry.admin?.remove?.blocks ?? []).filter((block) => chain.placeOf(block) !== undefined),
+    };
+    const isGone = purge.project;
+    const isLeft = ({ ticketId }: MissingView): boolean => ticketId === null || !purge.tickets.has(ticketId);
     const epochs = state.purged || isGone ? [] : missing.epochs;
-    if (lost.length + epochs.length > 0 && !acceptLost) throw new BoardRuleError('invalid', 'Content is missing. Wait for more computers, or confirm that it is lost');
-    const dropped = this.droppedClosings(main, histories.slice(1).map(({ entries }) => entries), pieces);
+    if (!isGone && missingViews(loaded).filter(isLeft).length + epochs.length > 0 && !acceptLost) throw new BoardRuleError('invalid', 'Content is missing. Wait for more computers, or confirm that it is lost');
+    const lost = isGone ? [] : missing.blocks.map(({ id: block }) => block).filter((block) => !purge.blocks.includes(block));
+    const dropped = this.droppedClosings(chain.entries, histories.slice(1).map((each) => each.chain.entries), pieces);
     const number = Math.max(0, state.closing?.number ?? 0, ...dropped.map((other) => other.number)) + 1;
-    const wanted = new Map(Object.entries(values).filter(([objectId]) => open(objectId)));
     const members = state.purged ? [] : this.membersOf(state, agents, computers);
     await this.workspace.readAgain(id, async (project) => {
       // Another answer of the server than the one before
@@ -497,32 +507,32 @@ export class Restore {
       // The change to the new keys comes first and names the lost ones already
       if (isFormer) await project.changeOwner(new Set(computers), head, isGone ? missing.epochs : epochs);
       // Nothing but this change may have come in between
-      const last = project.entries.at(-1) as ChainEntry;
-      if (isFormer && !(isOwnerChange(last) && last.prev === head.hash)) throw new BoardRuleError('changed', CHANGED);
-      await project.close({ number, set: status.set, lost, dropped, purges, ...(epochs.length === 0 || isFormer ? {} : { epochs }) }, members, wanted, isFormer ? project.state.head : head);
+      const last = project.entries.at(-1) as Entry;
+      if (isFormer && !(last.admin?.owner === true && last.prev === head.hash)) throw new BoardRuleError('changed', CHANGED);
+      await project.close({ number, set: status.set, lost, dropped, lostEpochs: isFormer ? [] : epochs, members, purge }, isFormer ? project.state.head : head);
     }, true);
     return this.workspace.open(id);
   }
 
   private async onlyHere(id: string, { state: { takeover, purged }, histories }: Loaded): Promise<OnlyThere | null> {
-    if (purged || takeover?.status === 'released' || !histories.some(({ state }) => state.takeover?.status === 'released')) return null;
-    const source = takeover?.source ?? histories.flatMap(({ state }) => state.takeover?.source ?? [])[0] as string;
+    if (purged || takeover?.status === 'released' || !histories.some(({ board }) => board.takeover?.status === 'released')) return null;
+    const source = takeover?.source ?? histories.flatMap(({ board }) => board.takeover?.source ?? [])[0] as string;
     const found = await onlyThere(this.workspace, id, source);
     return found.tickets.length === 0 ? null : found;
   }
 
   /** Every closing entry that is known and not part of the chosen history, or its clients would not follow. */
-  private droppedClosings(main: readonly LocalEntry[], complete: readonly (readonly LocalEntry[])[], pieces: readonly (readonly LocalEntry[])[]): DroppedClosing[] {
+  private droppedClosings(main: readonly Entry[], complete: readonly (readonly Entry[])[], pieces: readonly (readonly StoredEntry[])[]): DroppedClosing[] {
     const dropped = new Map<string, DroppedClosing>();
-    const add = (entry: ChainEntry, common: ChainHead): void => {
+    const add = (entry: Entry, common: ChainHead): void => {
       const closing = closingOf(entry);
       if (closing !== undefined && !dropped.has(entryHash(entry)) && this.isFromOwner(entry)) dropped.set(entryHash(entry), { number: closing.number, hash: entryHash(entry), common });
     };
-    const commons = complete.map((entries) => commonOf(chainOf(entries), chainOf(main)));
-    complete.forEach((entries, index) => { for (const { entry } of entries.slice(commons[index])) add(entry, headOf(main, commons[index])); });
+    const commons = complete.map((entries) => commonOf(entries, main));
+    complete.forEach((entries, index) => { for (const entry of entries.slice(commons[index])) add(entry, headOf(main, commons[index])); });
     for (const piece of pieces) {
       // Where it split off can only be guessed: nobody has the entries in between
-      const before = (piece[0] as LocalEntry).entry;
+      const before = (piece[0] as StoredEntry).entry;
       const split = before.prev === headOf(main, before.seq - 1).hash ? before.seq - 1 : Math.max(0, ...commons.filter((common) => common < before.seq)) || Math.min(main.length, before.seq - 1);
       for (const { entry } of piece) add(entry, headOf(main, split));
     }
@@ -535,7 +545,7 @@ export class Restore {
     const own = computer === undefined ? [] : [memberOf(computer)];
     const isOwn = (keys: PublicKeys): boolean => own.some((member) => keyId(member.keys) === keyId(keys));
     return [
-      ...(state.list?.members ?? []).filter((member) => member.computer === true && computers.includes(keyId(member.keys)) && !isOwn(member.keys)),
+      ...state.members.filter((member) => member.computer === true && computers.includes(keyId(member.keys)) && !isOwn(member.keys)),
       ...agents, ...own,
     ];
   }
@@ -589,10 +599,10 @@ export function forgottenAgents({ store }: Workspace, known: readonly { readonly
   const found = new Map<string, string>();
   for (const id of store.projectIds()) {
     let before: readonly Member[] = [];
-    for (const { entry, contents } of store.entries(id)) {
-      const list = contents.flatMap((content) => content?.list ?? []).at(-1);
+    for (const { admin } of store.entries(id)) {
+      const list = admin?.access;
       if (list === undefined) continue;
-      if (closingOf(entry) === undefined) for (const { agentId } of before) found.delete(agentId);
+      if (admin?.close === undefined) for (const { agentId } of before) found.delete(agentId);
       for (const { agentId, name, computer } of list.members) if (computer !== true) found.set(agentId, name);
       before = list.members;
     }
@@ -609,13 +619,24 @@ export async function waitingProjects(workspace: Workspace): Promise<Set<string>
   return new Set([...open, ...workspace.store.projectIds().filter((id) => !listed.has(id) && !workspace.directory.isGivenUp(id))]);
 }
 
-/** The entry that names a file. */
-function placeOf(main: readonly LocalEntry[], hash: string): { seq: number; index: number } {
-  const found = main.flatMap(({ entry }) => entry.changes.map((change, index) => ({ seq: entry.seq, index, isIt: Object.values(change.sealed ?? {}).includes(hash) }))).find(({ isIt }) => isIt);
-  return { seq: found?.seq ?? 0, index: found?.index ?? 0 };
+/** What is known about the missing blocks, by change. Blocks without content do not matter to anybody. */
+function missingViews({ missing, steps, nameOf }: Pick<Loaded, 'missing' | 'steps' | 'nameOf'>): MissingView[] {
+  const found = new Map<string, MissingView>();
+  for (const { id, seq } of missing.blocks) {
+    const step = steps[seq - 1];
+    const about = { seq, time: new Date(step?.entry.time ?? 0).toISOString() };
+    if (step === undefined || step.content === 'gone' || !('changes' in step.content)) {
+      found.set(String(seq), { ...about, kind: null, ticketId: null, title: '' });
+      continue;
+    }
+    const index = step.content.changes.findIndex(({ blocks }) => blocks.includes(id));
+    const change = changesIn(step)[index];
+    if (change === undefined) continue;
+    const ticketId = ticketOf(change);
+    found.set(`${String(seq)}/${String(index)}`, { ...about, kind: change.kind, ticketId, title: ticketId === null ? '' : nameOf(ticketId) });
+  }
+  return [...found.values()];
 }
 
 /** Garbage that nobody of this project has signed must not stop the owner. */
-function identityKnows(main: readonly LocalEntry[], entry: ChainEntry): boolean {
-  return main.some(({ contents }) => contents.some((content) => content?.list?.members.some(({ keys }) => isEntrySigned(entry, keys)) === true));
-}
+const isFromMember = (main: readonly Entry[], entry: Entry): boolean => main.some(({ admin }) => admin?.access?.members.some(({ keys }) => isEntrySigned(entry, keys)) === true);

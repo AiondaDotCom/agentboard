@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { ORIGIN } from '../../src/e2e/board.js';
-import { entryHash } from '../../src/e2e/chain.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
 import { ServerError, type Api } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import type { Project, Workspace } from './project.js';
-import { Rescue, type Read } from './rescue.js';
+import type { Read } from './reading.js';
+import { Rescue } from './rescue.js';
 import { route } from './route.js';
 import { parse, type PlannedItem } from './take-over-attachments.js';
 import { TakeoverPlan, type ProjectOrigin, type TicketOrigin } from './take-over-plan.js';
@@ -56,7 +56,7 @@ export async function onlyThere(workspace: Workspace, projectId: string, source:
     const title = all.filter(({ change, texts }) => change.objectId === id && texts['title'] !== undefined).at(-1)?.texts['title'] ?? id;
     return parts.length === 0 ? [] : [{ id, title, parts }];
   });
-  const project = changes.some(({ change }) => change.kind === 'project.update');
+  const project = changes.some(({ change }) => change.kind === 'project.update' || change.kind === 'project.state');
   const all = project ? [{ id: projectId, title: changes.filter(({ change, texts }) => change.objectId === projectId && texts['name'] !== undefined).at(-1)?.texts['name'] ?? projectId, parts: ['name, description or columns of the project'] }, ...tickets] : tickets;
   return { digest: createHash('sha256').update(JSON.stringify([old !== null, all, changes.length])).digest('hex'), isOldThere: old !== null, tickets: all };
 }
@@ -69,7 +69,7 @@ function partsOf(changes: readonly Read[], plan: TakeoverPlan, ticket: SourceTic
   const parts = new Set<string>();
   /** Copies of an earlier version than the old project has now. */
   const superseded = new Set<string>();
-  const drafts = new Map(changes.filter(({ change }) => change.kind === 'draft.save').map(({ entry, change }) => [entryHash(entry), change.objectId]));
+  const drafts = new Map(changes.filter(({ change }) => change.kind === 'draft.save').map(({ hash, change }) => [hash, change.objectId]));
   for (const { change: { kind, objectId, refers }, texts, values } of changes) {
     const item = planned.get(objectId);
     if (kind === 'ticket.create' && isOlder(item as PlannedItem, ticket, texts, values)) parts.add('fields');

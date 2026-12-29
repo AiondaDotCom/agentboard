@@ -1,7 +1,7 @@
-import { applyEntry, emptyBoard, HISTORY, ORIGIN, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
+import { HISTORY, ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
 import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
 import { message, MessageError, type Message } from './message.js';
-import type { Project, Workspace } from './project.js';
+import { textOf, type Project, type Workspace } from './project.js';
 import { begunCopy, seedOf } from './save-copy.js';
 import { isSameFile, originOfDiagram, originOfDraft, parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';
 import { blockers, describeHistory, describeOrigin, historyOf, inParts, originOfProject, originOfTicket, isSameColumns, TakeoverPlan, type EarlierChange, type TicketOrigin } from './take-over-plan.js';
@@ -12,7 +12,7 @@ import { blockers, describeHistory, describeOrigin, historyOf, inParts, originOf
  */
 
 export interface Files {
-  read(source: SourceFile): Promise<{ field: string; content: Buffer }>;
+  read(source: SourceFile): Promise<Buffer>;
   /** Called between two steps. May throw to stop there. */
   progress(done: number, total: number): void;
 }
@@ -24,13 +24,8 @@ export interface Rest {
 }
 
 /** The new project as it was released. Work since then says nothing about the old one. */
-function atRelease({ store, identity }: Workspace, project: Project): Project {
-  let state: BoardState = emptyBoard(project.id, identity.owner);
-  for (const { entry, contents } of store.entries(project.id)) {
-    state = applyEntry(state, entry, contents, identity.owner, identity.former);
-    if (entry.changes.some(({ kind }) => kind === 'takeover.release')) break;
-  }
-  return Object.create(project, { state: { value: state } }) as Project;
+function atRelease(project: Project): Project {
+  return project.withState(project.stateAt(project.entries.findIndex(({ admin }) => admin?.takeover?.step === 'release') + 1));
 }
 
 /** Names of agents can change without a change of the project. */
@@ -39,11 +34,11 @@ const sorted = (value: unknown): string => JSON.stringify(Array.isArray(value) ?
 const gone = ({ id, title }: SourceTicket): Message => message('Not comparable any more, because it was deleted for good in the new project: ticket {id} "{title}"', { id, title });
 
 /** Compares the old project with what was taken over. What is gone from the old one is no loss. */
-export async function findRest(workspace: Workspace, project: Project, source: TakeoverSource, files: Files): Promise<Rest> {
+export async function findRest(project: Project, source: TakeoverSource, files: Files): Promise<Rest> {
   if (project.state.purged) {
     return { project: [message('Not comparable any more: name, description and columns of the project')], tickets: source.tickets.map((ticket) => ({ ticket, messages: [gone(ticket)] })) };
   }
-  const released = atRelease(workspace, project);
+  const released = atRelease(project);
   const plan = new TakeoverPlan(source, originOfProject(project), new Set());
   const tickets: { ticket: SourceTicket; messages: Message[] }[] = [];
   for (const [index, ticket] of source.tickets.entries()) {
@@ -57,7 +52,7 @@ export async function findRest(workspace: Workspace, project: Project, source: T
 function projectChanges(released: Project, plan: TakeoverPlan): Message[] {
   const { state } = released;
   const { name, description } = plan.source.project;
-  const text = (field: string): string => released.text(state.sealed[field], 'project', released.id, field);
+  const text = (field: string): string => textOf(state.texts[field]);
   return [
     ...(text('name') === name ? [] : [message('Changed: the name of the project, now "{name}"', { name })]),
     ...(text('description') === description ? [] : [message('Changed: the description of the project')]),
@@ -72,7 +67,7 @@ async function ticketChanges(released: Project, plan: TakeoverPlan, ticket: Sour
   if (taken.incomplete) return [gone(ticket)];
   if (blockers({ ...plan.source, tickets: [{ ...ticket, dependsOn: [] }] }).length > 0) return [message('Changed: ticket {id} "{title}" now has content that is not valid', { id, title })];
   const [created, ...rest] = plan.itemsOf(ticket) as [PlannedItem, ...PlannedItem[]];
-  const fields = changedFields(released, taken, ticket, created);
+  const fields = changedFields(taken, ticket, created);
   const found = fields.length === 0 ? [] : [message('Changed: ticket {id} "{title}": {fields}', { id, title, fields })];
   for (const item of rest) {
     const what = await itemChange(released, taken, ticket, item, files);
@@ -81,17 +76,17 @@ async function ticketChanges(released: Project, plan: TakeoverPlan, ticket: Sour
   return found;
 }
 
-function changedFields(released: Project, taken: BoardTicket, ticket: SourceTicket, { texts = {}, values = {} }: PlannedItem): string[] {
-  const origin = originOfTicket(released, taken);
+function changedFields(taken: BoardTicket, ticket: SourceTicket, { texts = {}, values = {} }: PlannedItem): string[] {
+  const origin = originOfTicket(taken);
   const fields = [
-    ...['title', 'description', 'blockedReason'].filter((field) => released.text(taken.sealed[field], 'ticket', taken.id, field) !== (texts[field] ?? '')),
+    ...['title', 'description', 'blockedReason'].filter((field) => textOf(taken.texts[field]) !== (texts[field] ?? '')),
     ...Object.entries(values).filter(([field, value]) => field !== 'assignee' && sorted(taken[field as keyof BoardTicket]) !== sorted(value)).map(([field]) => field),
     // The new project may have released it. What counts is who it was in the old one
     ...((origin?.assignee?.id ?? null) === ticket.assigneeId ? [] : ['assignee']),
     ...((taken.deleted !== null) === (ticket.deletion !== null) ? [] : ['deletion']),
   ];
   // Every other change is in the history as well
-  return fields.length > 0 || withoutHistoryNames(historyOf(released, taken)) === withoutHistoryNames((parse(texts[HISTORY] ?? 'null') as EarlierChange[] | null) ?? []) ? fields : ['history'];
+  return fields.length > 0 || withoutHistoryNames(historyOf(taken)) === withoutHistoryNames((parse(texts[HISTORY] ?? 'null') as EarlierChange[] | null) ?? []) ? fields : ['history'];
 }
 
 /** Agents and columns can have other names by now. */
@@ -103,16 +98,16 @@ async function itemChange(released: Project, taken: BoardTicket, { drafts }: Sou
   const { kind, objectId, texts = {}, source } = item;
   const origin = parse(texts[ORIGIN] ?? 'null') as { version: number; author: string; createdAt: string } | null;
   const isSame = (): Promise<boolean> => isSameFile(released, item, (file) => files.read(file));
-  const isText = (envelope: Parameters<Project['text']>[0], type: string, field: string): boolean => released.text(envelope, type, objectId, field) === texts[field];
+  const isText = (known: Text | undefined, field: string): boolean => textOf(known) === texts[field];
   if (kind === 'comment.create') {
     const known = taken.comments.find(({ id }) => id === objectId);
-    return isText(known?.body, 'comment', 'body') ? null
+    return isText(known?.body, 'body') ? null
       : message('New: comment by {author} of {time} UTC at ticket {id} "{title}"', { author: origin?.author ?? '', time: origin?.createdAt ?? '' });
   }
   if (kind === 'draft.save') {
     const known = taken.drafts.find(({ id }) => id === objectId);
     const version = known?.versions[0];
-    if (known !== undefined && version !== undefined && withoutNames(originOfDraft(released, known, version)) === withoutNames(origin) && isText(version.sealed['title'], 'draft', 'title') && await isSame()) return null;
+    if (known !== undefined && version !== undefined && withoutNames(originOfDraft(version)) === withoutNames(origin) && isText(version.texts['title'], 'title') && await isSame()) return null;
     return message('New or changed: HTML draft "{draft}", version {version}, at ticket {id} "{title}"', { draft: texts['title'] ?? '', version: origin?.version ?? 0 });
   }
   if (kind === 'draft.screenshot') {
@@ -122,7 +117,7 @@ async function itemChange(released: Project, taken: BoardTicket, { drafts }: Sou
   }
   if (kind === 'diagram.save') {
     const known = taken.diagrams.find(({ id }) => id === objectId);
-    if (known !== undefined && withoutNames(originOfDiagram(released, known)) === withoutNames(origin) && ['title', 'diagram'].every((field) => isText(known.versions[0]?.sealed[field], 'diagram', field))) return null;
+    if (known !== undefined && withoutNames(originOfDiagram(known)) === withoutNames(origin) && ['title', 'diagram'].every((field) => isText(known.versions[0]?.texts[field], field))) return null;
     return message('New or changed: process diagram "{diagram}", version {version}, at ticket {id} "{title}"', { diagram: texts['title'] ?? '', version: origin?.version ?? 0 });
   }
   // The deletion is part of the ticket itself
@@ -145,10 +140,10 @@ export async function saveRest(workspace: Workspace, source: TakeoverSource, fil
   // Next to the project that was taken over, so not with the same name
   const target = await begunCopy(workspace, plan) ?? await workspace.create(`${source.project.name} (2)`, source.project.description, plan.columns());
   const items = itemsOf(plan);
-  const parts = inParts(items.filter(({ kind, objectId }) => kind === 'ticket.delete' || !target.state.usedIds.has(objectId)));
+  const parts = inParts(target.notTaken(items));
   for (const [index, part] of parts.entries()) {
     files.progress(index, parts.length);
-    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await files.read(item.source) }))), undefined, false);
+    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await files.read(item.source) }))));
   }
   // From the server and not from memory: this is what will be left
   const isComplete = await workspace.readAgain(target.id, ({ state }) => items.every(({ objectId, parentId }) => state.usedIds.has(objectId) && state.tickets.get(parentId ?? objectId)?.incomplete === false));

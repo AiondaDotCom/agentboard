@@ -3,7 +3,7 @@ import os from 'node:os';
 import { decrypt, encrypt, NONCE_LENGTH } from '../../src/e2e/cipher.js';
 import { fromBase64, toBase64 } from '../../src/e2e/encoding.js';
 import { decapsulate, encapsulate, generateKeyPair, keyId, keyPairFromSecret, type Encapsulated, type KeyPair, type PublicKeys, type SecretKeys } from '../../src/e2e/keys.js';
-import type { Member } from '../../src/e2e/membership.js';
+import type { Member } from '../../src/e2e/entry.js';
 import type { OwnerKeys } from '../../src/e2e/vault.js';
 import type { Store } from './store.js';
 

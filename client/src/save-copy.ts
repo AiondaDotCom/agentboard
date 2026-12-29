@@ -11,7 +11,7 @@ export interface CopySource {
   readonly source: TakeoverSource;
   /** Said at each ticket. */
   readonly about: (origin: TicketOrigin) => string;
-  readonly read: (file: SourceFile) => Promise<{ field: string; content: Buffer }>;
+  readonly read: (file: SourceFile) => Promise<Buffer>;
 }
 
 /**
@@ -25,7 +25,7 @@ export function seedOf({ identity }: Workspace, source: TakeoverSource): string 
 /** What an earlier attempt has begun. Never a project that somebody else can read. */
 export async function begunCopy(workspace: Workspace, plan: TakeoverPlan): Promise<Project | undefined> {
   const [first] = plan.columns();
-  return (await workspace.refresh()).find(({ state }) => state.deleted === null && state.list?.members.every(({ computer }) => computer === true) === true && state.columns.includes(first?.id ?? ''));
+  return (await workspace.refresh()).find(({ state }) => state.deleted === null && state.members.every(({ computer }) => computer === true) && state.columns.includes(first?.id ?? ''));
 }
 
 /**
@@ -39,8 +39,8 @@ export async function saveCopy(workspace: Workspace, from: CopySource): Promise<
   if (problems.length > 0) throw new MessageError(message('This cannot be saved in an encrypted project:'), ...problems);
   const target = await begunCopy(workspace, plan) ?? await workspace.create(from.source.project.name, from.source.project.description, plan.columns());
   const items = itemsOf(plan, from);
-  for (const part of inParts(items.filter(({ kind, objectId }) => kind === 'ticket.delete' || !target.state.usedIds.has(objectId)))) {
-    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await from.read(item.source) }))), undefined, false);
+  for (const part of inParts(target.notTaken(items))) {
+    await target.addTakenOver(await Promise.all(part.map(async (item) => (item.source === undefined ? item : { ...item, file: await from.read(item.source) }))));
   }
   // From the server and not from memory: this is what will be left
   const isComplete = await workspace.readAgain(target.id, ({ state }) => items.every(({ objectId, parentId }) => state.usedIds.has(objectId) && state.tickets.get(parentId ?? objectId)?.incomplete === false));

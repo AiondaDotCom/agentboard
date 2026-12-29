@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isAttachment, type AttachmentVersion } from '../../src/e2e/attachments.js';
-import { BoardRuleError, ticketIdOf, type BoardTicket } from '../../src/e2e/board.js';
-import { entryHash, type ChainEntry, type ChainHead } from '../../src/e2e/chain.js';
+import { BoardRuleError, ticketIdOf, type BoardTicket, type Change } from '../../src/e2e/board.js';
+import { entryHash, type ChainHead, type Entry } from '../../src/e2e/entry.js';
 import type { ColumnDef, Ticket } from '../../src/types.js';
 import { attachmentDetail } from './attachment-view.js';
 import type { Project, TicketUpdate } from './project.js';
@@ -60,13 +60,13 @@ export const withVersion = <T extends { readonly id: string }>(project: Project,
 const CHANGED_LATER = 'A later step of the same batch has changed this. Read it again before you build on it';
 
 /**
- * Answers of one step of a batch, once the common entry of all steps is saved. Its hash was
- * not known before. `done` is how many changes there were after this step. What a later one
+ * Answers of one step of a batch, once the common entry of all steps is saved with these
+ * changes. Its hash was not known before. `done` is how many changes there were after this step. What a later one
  * has changed gets no version: that would cover something the answer does not show.
  */
-export function withSavedVersions<T>(answer: T, entry: ChainEntry, done: number): T {
+export function withSavedVersions<T>(answer: T, entry: Entry, changes: readonly Change[], done: number): T {
   const head = { seq: entry.seq, hash: entryHash(entry) };
-  const later = entry.changes.slice(done);
+  const later = changes.slice(done);
   /** Tickets have no `ticketId`. A draft or diagram is only one part of its ticket. */
   const isChanged = ({ id, ticketId, dependsOn }: { id?: unknown; ticketId?: unknown; dependsOn?: unknown }): boolean => later.some((change) =>
     (ticketId === undefined ? ticketIdOf(change) === id : change.objectId === id || (change.kind === 'draft.screenshot' && ticketIdOf(change) === ticketId))
@@ -97,8 +97,11 @@ const isCreatedHere = (project: Project, id: string): boolean => !project.saved.
 function readAt(project: Project, id: string, expected: Expected): number | Problem {
   const known = entryOf(project, id, expected);
   if (typeof known === 'string') return known;
-  const created = project.saved.entries.find(({ changes }) => changes.some(({ kind, objectId }) => kind === 'ticket.create' && objectId === id));
-  return created !== undefined && known >= created.seq ? known : MISSING;
+  const { saved } = project;
+  // The owner has written the board down after a loss: whatever was read before may be something else now
+  if (known < saved.state.since) return UNKNOWN;
+  const created = saved.entries.findIndex(({ seq }) => saved.changesAt(seq).some(({ kind, objectId }) => kind === 'ticket.create' && objectId === id));
+  return known > created ? known : MISSING;
 }
 const presentOf = ({ saved }: Project, id: string): Ticket & Versioned => withVersion(saved, ticketView(saved, saved.requireTicket(id)));
 
@@ -155,13 +158,13 @@ export function changesSince(project: Project, ticket: BoardTicket, seq: number)
   const comments = commentViews(project, ticket);
   return project.entries.slice(seq).flatMap((entry) => {
     const agentId = agentOf(project, entry.author);
-    const own = entry.changes.filter((change) => ticketIdOf(change) === ticket.id);
+    const own = project.changesAt(entry.seq).filter((change) => ticketIdOf(change) === ticket.id);
     const fields = own.some(({ kind }) => kind === 'ticket.update' || kind === 'ticket.restore') ? revisions.filter(({ id }) => id.startsWith(`${String(entry.seq)}-`)) : [];
     return [
       ...fields.map(({ field, newValue }) => ({ field, value: newValue, agentId })),
       ...own.flatMap((change): TicketChange[] => {
         if (change.kind === 'comment.create') return [{ field: 'comment', value: comments.find(({ id }) => id === change.objectId)?.body ?? '', agentId }];
-        return isAttachment(change.kind) ? [{ field: 'attachment', value: attachmentDetail(project, ticket, change, entry.seq), agentId }] : [];
+        return isAttachment(change.kind) ? [{ field: 'attachment', value: attachmentDetail(ticket, change, entry.seq), agentId }] : [];
       }),
     ];
   });

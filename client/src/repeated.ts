@@ -1,4 +1,4 @@
-import type { ChainEntry } from '../../src/e2e/chain.js';
+import type { Entry } from '../../src/e2e/entry.js';
 import { BoardRuleError } from '../../src/e2e/board.js';
 import { ServerError } from './connection.js';
 import type { Tool } from './mcp.js';
@@ -32,8 +32,8 @@ const CREATED: Readonly<Record<string, string>> = {
 type Tools = Readonly<Record<string, Tool>>;
 
 /** The present state of what `entry` has done for each of these writes, in their order. */
-export async function presentStates(project: Project, entry: ChainEntry, operations: readonly Operation[], tools: Tools): Promise<Outcome[]> {
-  const created = [...entry.changes];
+export async function presentStates(project: Project, entry: Entry, operations: readonly Operation[], tools: Tools): Promise<Outcome[]> {
+  const created = [...project.changesAt(entry.seq)];
   const outcomes: Outcome[] = [];
   for (const { op, args } of operations) {
     const index = created.findIndex(({ kind }) => kind === CREATED[op]);

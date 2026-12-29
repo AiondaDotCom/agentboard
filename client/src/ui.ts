@@ -12,7 +12,7 @@ import { WebSocketServer } from 'ws';
 import type { AgentboardDB } from '../../src/db/database.js';
 import { reopenColumn } from '../../src/columns.js';
 import { BoardRuleError, boundsOf, unfinishedDependencies, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
-import type { ChainEntry, ChainHead } from '../../src/e2e/chain.js';
+import type { ChainHead, Entry } from '../../src/e2e/entry.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { EVENTS, pubsub } from '../../src/graphql/pubsub.js';
 import { createResolvers, type GraphqlContext } from '../../src/graphql/resolvers.js';
@@ -226,7 +226,7 @@ export class LocalUi {
   }
 
   /** Decrypted events for the browser, in the same form as the server sends them for plain projects. */
-  private publish(project: Project, entry: ChainEntry): void {
+  private publish(project: Project, entry: Entry): void {
     const projectId = project.id;
     for (const activity of activityViews(project, entry)) {
       const ticket = activity.ticketId === null ? undefined : project.state.tickets.get(activity.ticketId);
@@ -234,15 +234,16 @@ export class LocalUi {
       if (ticket === undefined) continue;
       const view = ticketView(project, ticket);
       if (activity.action === 'comment_added') {
-        const id = entry.changes.find((change) => change.kind === 'comment.create' && change.parentId === ticket.id)?.objectId;
+        const id = project.changesAt(entry.seq).find((change) => change.kind === 'comment.create' && change.parentId === ticket.id)?.objectId;
         pubsub.publish(EVENTS.COMMENT_ADDED, { commentAdded: commentViews(project, ticket).find((comment) => comment.id === id), projectId });
       } else if (activity.action === 'ticket_deleted') pubsub.publish(EVENTS.TICKET_DELETED, { ticketDeleted: view, projectId });
       else if (activity.action === 'ticket_created' || activity.action === 'ticket_restored') pubsub.publish(EVENTS.TICKET_CREATED, { ticketCreated: view, projectId });
       else if (activity.action === 'ticket_moved') pubsub.publish(EVENTS.TICKET_MOVED, { ticketMoved: view, projectId });
       else pubsub.publish(EVENTS.TICKET_UPDATED, { ticketUpdated: view, projectId });
     }
-    if (entry.changes.some((change) => /^(project|takeover)\./.test(change.kind)) && !project.state.purged) pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: projectView(project) });
-    if (entry.changes.some((change) => change.kind === 'members.update')) pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: this.agents()[0] ?? { id: '', name: '', createdAt: '' } });
+    const { admin } = entry;
+    if ((admin?.project !== undefined || admin?.takeover !== undefined || admin?.close !== undefined || project.changesAt(entry.seq).some((change) => change.kind.startsWith('project.'))) && !project.state.purged) pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: projectView(project) });
+    if (admin?.access !== undefined) pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: this.agents()[0] ?? { id: '', name: '', createdAt: '' } });
     for (const event of this.boardEvents(project, entry)) pubsub.publish(EVENTS.BOARD_EVENT_ADDED, { boardEventAdded: this.addEvent(event) });
   }
 
@@ -252,7 +253,7 @@ export class LocalUi {
     return numbered;
   }
 
-  private boardEvents(project: Project, entry: ChainEntry): BoardEvent[] {
+  private boardEvents(project: Project, entry: Entry): BoardEvent[] {
     if (project.state.purged) return [];
     const { name, columns } = projectView(project);
     return activityViews(project, entry).map(({ action, ticketId, agentId, timestamp, details }) => {
@@ -271,8 +272,8 @@ export class LocalUi {
     for (const { state } of this.known) {
       for (const { agentId, name, computer } of state.authors.values()) {
         if (agentId === null || computer === true) continue;
-        const isActive = state.list?.members.some((member) => member.agentId === agentId) === true || found.get(agentId)?.deactivatedAt === null;
-        found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: isActive ? null : new Date(state.list === null ? 0 : state.createdAt).toISOString() });
+        const isActive = state.members.some((member) => member.agentId === agentId) || found.get(agentId)?.deactivatedAt === null;
+        found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: isActive ? null : new Date(state.createdAt).toISOString() });
       }
     }
     for (const { agentId, name } of this.workspace.preparedAgents()) if (found.get(agentId)?.deactivatedAt !== null) found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: null });
@@ -414,7 +415,7 @@ export class LocalUi {
       const project = find(req);
       const deleted = project.state.tickets.get(String(req.params['ticketId']));
       if (!deleted?.deleted) throw new BoardRuleError('not_found', 'Deleted ticket not found');
-      return { ticket: ticketView(project, deleted), comments: commentViews(project, deleted), revisions: revisionViews(project, deleted), ...attachmentTitles(project, deleted) };
+      return { ticket: ticketView(project, deleted), comments: commentViews(project, deleted), revisions: revisionViews(project, deleted), ...attachmentTitles(deleted) };
     }));
     app.post(`${base}/trash/:ticketId/restore`, this.answer((req) => find(req).restoreTicket(String(req.params['ticketId']))));
     app.delete(`${base}/trash/:ticketId`, this.answer((req) => find(req).purgeTicket(String(req.params['ticketId']), deletionOf(req))));
