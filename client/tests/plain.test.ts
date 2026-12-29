@@ -888,7 +888,7 @@ describe('names of readable projects', () => {
     rename(open, 'Secret');
     server.tamper = (req, answer): unknown => (req.originalUrl === '/api/e2e/projects' ? [] : answer);
     const listed = await call('list_projects');
-    expect(listed).toContainEqual({ id: project.id, error: expect.stringMatching(/no longer lists this encrypted project "Secret".*Do not use another project/) as string });
+    expect(listed).toContainEqual({ id: project.id, error: expect.stringMatching(/no longer lists the encrypted project [0-9a-f-]{36}, .*Do not use another project/) as string });
     expect(listed).toContainEqual(expect.objectContaining({ id: open, writable: false, reason: expect.stringMatching(/allowed under the name "Open".*called it "Secret"/) as string }));
     await expect(call('create_ticket', { project_id: open, title: 'Secret plan' })).rejects.toThrow(/passing it off/);
     // Taking it back does not help: the agent may have remembered the id under the wrong name
@@ -896,8 +896,8 @@ describe('names of readable projects', () => {
     await call('list_projects');
     await expect(call('create_ticket', { project_id: open, title: 'Secret plan' })).rejects.toThrow(/passing it off/);
     expect(plainTickets()).toEqual([]);
-    // Without the name after a restart, because nobody has the key then
-    expect(await (await connect(restarted(agent)))('list_projects')).toContainEqual({ id: project.id, error: expect.stringContaining('encrypted project, of which') as string });
+    // The same after a restart
+    expect(await (await connect(restarted(agent)))('list_projects')).toContainEqual({ id: project.id, error: expect.stringContaining(`encrypted project ${project.id}, of which`) as string });
   });
 
   it('can be changed once a person agrees, here or as the owner for everyone', async () => {
