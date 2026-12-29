@@ -1,8 +1,8 @@
 import type { Express, Request, RequestHandler } from 'express';
 import type { BoardTicket } from '../../src/e2e/board.js';
-import { approveDraft, deleteDiagram } from './attachments.js';
-import { numberOf, onSeenVersion } from './expected.js';
-import { diagramViews, draftViews, type DraftView } from './attachment-view.js';
+import { approveDraft, deleteDiagram, requireDiagram } from './attachments.js';
+import { onSeenVersion, onVersion } from './expected.js';
+import { diagramVersions, diagramViews, draftViews, type DiagramView, type DraftView } from './attachment-view.js';
 import type { Previews } from './previews.js';
 import type { Project } from './project.js';
 
@@ -21,7 +21,9 @@ export function attachmentRoutes(app: Express, base: string, previews: Previews,
   app.delete(`${base}/process-diagrams/:diagramId`, answer(async (req) => {
     const [project, { id: ticketId }] = ticketOf(req);
     const id = String(req.params['diagramId']);
-    const versions = await deleteDiagram(project, ticketId, id, numberOf(project.requireTicket(ticketId).diagrams.find((diagram) => diagram.id === id), (req.body as { expected_version?: string }).expected_version));
+    const show = (number: number): DiagramView => { const ticket = project.requireTicket(ticketId); return diagramVersions(project, ticket, requireDiagram(ticket, id))[number - 1] as DiagramView; };
+    const versions = await onVersion(project, () => project.requireTicket(ticketId).diagrams.find((diagram) => diagram.id === id && diagram.deleted === null), (req.body as { expected_version?: string }).expected_version, show,
+      (expected) => deleteDiagram(project, ticketId, id, expected));
     return { deleted: true, id, versions };
   }));
 }

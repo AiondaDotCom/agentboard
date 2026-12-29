@@ -14,29 +14,46 @@ interface Pending {
   readonly objectId?: string;
   /** Id of the data on the server when it began. A restored server refuses it. */
   readonly dataSet?: string;
-  /** Who is waiting for the answer. `null`: nobody any more, it was lost. */
+  /** The call that waits for the answer, with its program. `null`: nobody any more, it was lost. */
   readonly by: string | null;
 }
 
 export interface Ids extends Pick<Pending, 'operationId' | 'objectId' | 'dataSet'> {
+  /** The call these ids belong to. Once the same call has them again, the earlier one cannot end it. */
+  readonly by: string;
   /** From an earlier call whose answer was lost. */
   readonly isReused: boolean;
 }
 
 /** One call of a tool, from the request of the agent to the answer. */
 interface Call {
+  readonly since: number;
+  /** `by` of everything begun in it. */
   readonly begun: Set<string>;
-  readonly answered: Pick<Ids, 'operationId'>[];
+  readonly answered: Owned[];
   /** The agent no longer waits. Whatever still arrives, it does not learn about it. */
   isGone: boolean;
 }
+type Owned = Pick<Ids, 'operationId' | 'by'>;
 const calls = new AsyncLocalStorage<Call>();
-/** What somebody in this program still waits for. */
+/** This program, in the same way as in a lock. */
+const PROGRAM = lockContent();
+/** `by` of what somebody in this program still waits for. */
 const awaited = new Set<string>();
 
 const PATIENCE = 20_000;
-/** Many agents give up after 60 seconds. After one long attempt it is better to say that the answer is missing. */
-export const isWorthAnotherAttempt = (attempt: number, since: number): boolean => attempt < 3 && (calls.getStore() === undefined || Date.now() - since < PATIENCE);
+/** Many agents give up after 60 seconds. So the whole call of an agent has one time for further attempts, whatever took it. */
+export function hasTimeLeft(): boolean {
+  const call = calls.getStore();
+  return call === undefined || (!call.isGone && Date.now() - call.since < PATIENCE);
+}
+const MOST_ATTEMPTS = 3;
+/** Waits before the next attempt after a lost connection. `false`: there should be none. */
+export async function isWorthAnotherAttempt(attempt: number): Promise<boolean> {
+  if (attempt >= MOST_ATTEMPTS || !hasTimeLeft()) return false;
+  await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+  return hasTimeLeft();
+}
 
 const FILE = 'plain-operations.json';
 const CREATES: readonly string[] = ['create_project', 'create_ticket', 'add_comment'];
@@ -58,9 +75,6 @@ const keyOf = (value: unknown): string => createHash('sha256').update(JSON.strin
  * call gets the same ids again, also after a restart, and the server executes it once.
  */
 export class PlainOperations {
-  /** This program, in the same way as in a lock. */
-  private readonly me = lockContent();
-
   constructor(private readonly store: Store) {}
 
   /**
@@ -68,10 +82,14 @@ export class PlainOperations {
    * gives up before (`signal`), the same call gets the same ids again, even while this one still runs.
    */
   async during<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
-    const call: Call = { begun: new Set(), answered: [], isGone: signal.aborted };
+    const call: Call = { since: Date.now(), begun: new Set(), answered: [], isGone: signal.aborted };
+    let noted: Promise<void> | undefined;
+    const end = (): void => { for (const by of call.begun) awaited.delete(by); };
     const leave = (): void => {
       call.isGone = true;
-      for (const id of call.begun) awaited.delete(id);
+      end();
+      // Other programs only see that this one still runs. If it cannot be written down, the same call here is still recognised
+      noted = this.free([...call.begun]).catch(() => undefined);
     };
     signal.addEventListener('abort', leave, { once: true });
     try {
@@ -81,7 +99,8 @@ export class PlainOperations {
         if (call.answered.length > 0) await this.change((pending) => { if (!call.isGone) this.forget(pending, call.answered); });
       } finally {
         signal.removeEventListener('abort', leave);
-        if (!call.isGone) leave();
+        end();
+        await noted;
       }
     }
   }
@@ -101,14 +120,16 @@ export class PlainOperations {
 
   private take(pending: Pending[], key: string, isAdding: boolean, created: Pick<Pending, 'objectId' | 'dataSet'>): Ids {
     this.requireAgent();
-    const index = pending.findIndex((other) => other.key === key && (other.by === null || (other.by === this.me ? !awaited.has(other.operationId) : hasEnded(other.by))));
+    const index = pending.findIndex((other) => other.key === key && (other.by === null || (other.by.startsWith(PROGRAM) ? !awaited.has(other.by) : hasEnded(other.by))));
     const [lost] = index < 0 ? [] : pending.splice(index, 1);
     const isReused = lost !== undefined && (isAdding || !isTooOld(lost.operationId));
     const { operationId, objectId, dataSet }: Omit<Pending, 'key' | 'by'> = isReused ? lost : { operationId: v7(), ...created };
     const ids = { operationId, ...(objectId === undefined ? {} : { objectId }), ...(dataSet === undefined ? {} : { dataSet }) };
-    pending.push({ ...ids, key, by: this.me });
-    this.await(operationId);
-    return { ...ids, isReused };
+    const by = `${PROGRAM} ${randomUUID()}`;
+    pending.push({ ...ids, key, by });
+    awaited.add(by);
+    calls.getStore()?.begun.add(by);
+    return { ...ids, by, isReused };
   }
 
   /** A call that nobody waits for must not begin anything: the same call may be running again. */
@@ -116,31 +137,31 @@ export class PlainOperations {
     if (calls.getStore()?.isGone === true) throw new Error('This call was cancelled');
   }
 
-  private await(operationId: string): void {
-    awaited.add(operationId);
-    calls.getStore()?.begun.add(operationId);
-  }
-
   /** The answer has arrived. */
-  async finish(answered: readonly Pick<Ids, 'operationId'>[]): Promise<void> {
+  async finish(answered: readonly Owned[]): Promise<void> {
     const call = calls.getStore();
     if (call === undefined) await this.change((pending) => { this.forget(pending, answered); });
     else call.answered.push(...answered);
   }
 
-  private forget(pending: Pending[], answered: readonly Pick<Ids, 'operationId'>[]): void {
-    const kept = pending.filter(({ operationId }) => !answered.some((ids) => ids.operationId === operationId));
+  private forget(pending: Pending[], answered: readonly Owned[]): void {
+    const kept = pending.filter(({ by }) => !answered.some((ids) => ids.by === by));
     pending.splice(0, pending.length, ...kept);
-    for (const { operationId } of answered) awaited.delete(operationId);
+    for (const { by } of answered) awaited.delete(by);
   }
 
   /** The answer was lost. The next same call goes on with these ids. */
-  release(lost: readonly Pick<Ids, 'operationId'>[]): Promise<void> {
-    return this.change((pending) => {
-      // Already free since the agent gave up, and maybe taken again
-      if (calls.getStore()?.isGone === true) return;
-      pending.splice(0, pending.length, ...pending.map((each) => (lost.some(({ operationId }) => operationId === each.operationId) ? { ...each, by: null } : each)));
-      for (const { operationId } of lost) awaited.delete(operationId);
+  async release(lost: readonly Owned[]): Promise<void> {
+    const owners = lost.map(({ by }) => by);
+    await this.free(owners);
+    for (const by of owners) awaited.delete(by);
+  }
+
+  /** Whatever the same call has taken again meanwhile stays with that one. */
+  private async free(owners: readonly string[]): Promise<void> {
+    if (owners.length === 0) return;
+    await this.change((pending) => {
+      pending.splice(0, pending.length, ...pending.map((each) => (each.by !== null && owners.includes(each.by) ? { ...each, by: null } : each)));
     });
   }
 
@@ -149,8 +170,7 @@ export class PlainOperations {
     const operationId = v7();
     return this.change((pending) => {
       this.requireAgent();
-      pending.splice(0, pending.length, ...pending.map((each) => (each.operationId === ids.operationId ? { ...each, operationId } : each)));
-      this.await(operationId);
+      pending.splice(0, pending.length, ...pending.map((each) => (each.by === ids.by ? { ...each, operationId } : each)));
       return { ...ids, operationId };
     });
   }

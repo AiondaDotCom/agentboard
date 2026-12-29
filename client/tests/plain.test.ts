@@ -573,7 +573,7 @@ describe('an encrypted project after a lost answer', () => {
     const image = { png_base64: PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64'), width: 390, height: 200, theme: 'light' };
     const operations = [
       { op: 'create_ticket', args: { project_id: project.id, title: 'A' } }, { op: 'list_tickets', args: { project_id: project.id } }, { op: 'create_ticket', args: { project_id: project.id, title: 'B' } },
-      { op: 'move_ticket', args: { ...target, column: 'done' } }, { op: 'add_comment', args: { ...target, body: 'Hi' } }, { op: 'update_project', args: { project_id: project.id, description: 'New' } },
+      { op: 'move_ticket', args: { ...target, column: 'done' } }, { op: 'add_comment', args: { ...target, body: 'Hi' } }, { op: 'update_project', args: { project_id: project.id, description: 'New', expected_version: (await call('get_project', { project_id: project.id })).version_id } },
       { op: 'delete_ticket', args: { project_id: project.id, ticket_id: other.id, expected_version: other.version_id } }, { op: 'add_draft_screenshot', args: { ...saved, version: 1, expected_version: draft.version_id, ...image } },
       { op: 'save_process_diagram', args: { ...target, ...diagram } },
     ];

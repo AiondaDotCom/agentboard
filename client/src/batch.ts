@@ -30,6 +30,12 @@ async function attempt({ op, args }: Operation, tools: Readonly<Record<string, T
   }
 }
 
+/** In a batch, the mark of a call that was carried out before stands beside the result. */
+function liftMark(outcome: Outcome): Outcome {
+  const { repeated, note, result } = (outcome.result ?? {}) as Partial<Outcome>;
+  return outcome.op === 'create_project' && repeated === true ? { ...outcome, repeated, note: String(note), result } : outcome;
+}
+
 /** The same call can come with its arguments in another order. */
 function inSchemaOrder({ op, args }: Operation, tools: Parts['tools']): Operation {
   try {
@@ -143,7 +149,7 @@ export async function runBatch(operations: readonly Operation[], parts: Parts): 
   }
   const outcomes: Outcome[] = [];
   const keep = (steps: readonly Step[], results: readonly Outcome[]): void => { steps.forEach(({ index }, position) => { outcomes[index] = results[position] as Outcome; }); };
-  for (const step of single) keep([step], [await attempt(step, tools)]);
+  for (const step of single) keep([step], [liftMark(await attempt(step, tools))]);
   for (const [id, steps] of encrypted) keep(steps, await runEncrypted(id, steps, parts));
   if (plainSteps.length > 0) keep(plainSteps, await runPlain(plainSteps, plain as PlainProjects, tools));
   for (const step of last) keep([step], [await attempt(step, tools)]);

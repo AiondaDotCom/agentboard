@@ -22,7 +22,7 @@ import { Directory } from './directory.js';
 import { memberOf } from './computer.js';
 import { Past, reportBack, serverAside } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
-import { isWorthAnotherAttempt } from './plain-operations.js';
+import { hasTimeLeft, isWorthAnotherAttempt } from './plain-operations.js';
 import { recovering, repaired } from './repaired.js';
 import { checkSize } from './size.js';
 import { route } from './route.js';
@@ -217,6 +217,10 @@ export class Project {
   readonly saved: Project = this;
   /** How many changes `together` has prepared so far. */
   readonly prepared: number = 0;
+  /** Hash of the entry `together` has prepared, and of the one it became. */
+  private readonly became: { readonly prepared: string; readonly saved: string } | undefined;
+  /** The same for an answer that was given before the entry was saved. */
+  hashOf(hash: string): string { return this.became?.prepared === hash ? this.became.saved : hash; }
   /** Why nothing can be written although it can be read, or null. */
   get warning(): string | null { return this.chain.isOutdated ? OUTDATED : this.current.stuck; }
   get isOutdated(): boolean { return this.chain.isOutdated; }
@@ -288,8 +292,8 @@ export class Project {
   // ---- Changes ----
 
   /** With `takeover`, the project copies a readable one and only the takeover can write until it is released. */
-  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: { source: string; origin: string }): Promise<void> {
-    await this.write((draft) => {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[], takeover?: { source: string; origin: string }, operationId?: string): Promise<void> {
+    await this.writeOnce((draft) => {
       const key = newKey();
       const texts = { name, description, ...columnTexts(columns), ...(takeover === undefined ? {} : { [ORIGIN]: takeover.origin }) };
       const access = this.accessFor(draft, members, new Map([[1, key]]), []);
@@ -298,7 +302,7 @@ export class Project {
         admin: { card: signCard(this.id, this.identity.keys), access, ...(takeover === undefined ? {} : { takeover: { step: 'start', source: takeover.source } }) },
         ...(takeover === undefined ? {} : { count: TAKEOVER_BLOCKS }),
       };
-    }, 'owner');
+    }, operationId, 'owner');
   }
 
   /**
@@ -362,9 +366,8 @@ export class Project {
   }
 
   /** `check` sees the newest state, also when somebody else was faster, and throws to refuse. The same in the next methods, see expected.ts. */
-  updateProject(update: { name?: string | undefined; description?: string | undefined; columns?: readonly ColumnUpdate[] | undefined }, check?: () => void): Promise<void> {
+  updateProject(update: { name?: string | undefined; description?: string | undefined; columns?: readonly ColumnUpdate[] | undefined }, check?: (fields: readonly string[]) => void): Promise<void> {
     return this.write((draft) => {
-      check?.();
       if (update.name?.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
       const content: Record<string, unknown> = {};
       const set = (field: string, text: string | undefined): void => { if (text !== undefined && text !== (this.current.texts[field] ?? '')) content[field] = text; };
@@ -377,6 +380,9 @@ export class Project {
       }
       const columns = update.columns?.map((column) => column.id);
       if (columns !== undefined && JSON.stringify(columns) !== JSON.stringify(this.current.columns)) content['columns'] = columns;
+      // Whatever a column says goes with it
+      const gone = columns === undefined ? [] : this.current.columns.filter((id) => !columns.includes(id)).flatMap((id) => [titleField(id), instructionField(id)]);
+      check?.([...Object.keys(content), ...gone]);
       this.add(draft, 'project.update', this.id, content);
       return draft;
     });
@@ -535,7 +541,12 @@ export class Project {
     });
   }
   restoreTicket(id: string): Promise<void> { return this.write((draft) => ({ ...draft, changes: [{ head: { kind: 'ticket.restore', objectId: id } }] }), 'owner'); }
-  delete(): Promise<void> { return this.write((draft) => ({ ...draft, admin: { project: { step: 'delete' } } })); }
+  delete(check?: () => void): Promise<void> {
+    return this.write((draft) => {
+      check?.();
+      return { ...draft, admin: { project: { step: 'delete' } } };
+    });
+  }
   restore(): Promise<void> { return this.write((draft) => ({ ...draft, admin: { project: { step: 'restore' } } }), 'owner'); }
 
   /**
@@ -613,10 +624,11 @@ export class Project {
    * the project in which each step is already done. It runs again if somebody else was faster.
    * Returns the entry if this operation was carried out by an earlier call. Then `work` counts for nothing.
    */
-  async together(work: (staged: Project) => Promise<void>, operationId?: string): Promise<Entry | undefined> {
+  async together(work: (staged: Project) => Promise<void>, id: string = randomUUID()): Promise<Entry | undefined> {
     let staged: Project | undefined;
+    let became: { prepared: string; saved: string } | undefined;
     try {
-      return await this.writeOnce(async (draft) => {
+      const earlier = await this.writeOnce(async (draft) => {
         const base = this.current;
         const files = new Map<string, Uint8Array>();
         // Not signed: nobody else ever sees it
@@ -646,11 +658,16 @@ export class Project {
         });
         staged = view;
         await work(view);
+        became = { prepared: head.hash, saved: '' };
         return { ...draft, time: entry.time };
-      }, operationId);
+      }, id);
+      const saved = this.chain.entries.find((entry) => entry.operationId === id);
+      became = earlier !== undefined || saved === undefined || became === undefined ? undefined : { ...became, saved: entryHash(saved) };
+      return earlier;
     } finally {
       // Previews keep the view: from now on it shows the real project
       for (const own of Object.keys(staged ?? {})) Reflect.deleteProperty(staged as Project, own);
+      if (staged !== undefined) Object.assign(staged, { became });
     }
   }
 
@@ -722,8 +739,10 @@ export class Project {
             return undefined;
           }
         } catch (error) {
-          if (error instanceof ServerError && error.code === 'version_conflict' && attempt < 8) continue;
-          problem = error;
+          if (error instanceof ServerError && error.code === 'version_conflict' && attempt < 8) {
+            if (hasTimeLeft()) continue;
+            problem = new BoardRuleError('changed', 'Somebody else was faster, and this call has taken too long for another attempt. Nothing was changed. Make the same call again');
+          } else problem = error;
         }
         const refusal = problem instanceof ServerError && problem.code === 'owner_changed' ? unconfirmed(this.identity.role) : isRefusal(problem) ? problem : undefined;
         // There is nothing to look at, and the next attempt gets another project id
@@ -749,7 +768,6 @@ export class Project {
 
   /** Repeats after a lost connection. The operation id makes sure it is executed once. */
   private async send(request: () => Promise<ChainHead>): Promise<ChainHead> {
-    const since = Date.now();
     for (let attempt = 1; ; attempt++) {
       try {
         return await request();
@@ -758,8 +776,7 @@ export class Project {
         const isCertain = error instanceof ServerError && (attempt === 1 || error.code === 'version_conflict');
         if (isCertain) throw error;
         if (error instanceof ServerError) throw new Error(told(error), { cause: error });
-        if (!isWorthAnotherAttempt(attempt, since)) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+        if (!await isWorthAnotherAttempt(attempt)) throw error;
       }
     }
   }
@@ -1141,12 +1158,12 @@ export class Workspace {
     }
   }
 
-  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[] = [], takeover?: { source: string; origin: string }): Promise<Project> {
+  async create(name: string, description: string, columns: readonly ColumnUpdate[], members: readonly Member[] = [], takeover?: { source: string; origin: string }, ids?: { readonly objectId: string; readonly operationId: string }): Promise<Project> {
     if (this.identity.role !== 'owner') throw new BoardRuleError('forbidden', 'Only the owner can create encrypted projects');
     if (name.trim() === '') throw new BoardRuleError('invalid', 'A project needs a name');
-    const project = new Project(randomUUID(), this.identity, this.api, this.store);
+    const project = new Project(ids?.objectId ?? randomUUID(), this.identity, this.api, this.store);
     const { computer } = this.identity;
-    await project.create(name.trim(), description, columns, computer === undefined ? members : [...members, memberOf(computer)], takeover);
+    await project.create(name.trim(), description, columns, computer === undefined ? members : [...members, memberOf(computer)], takeover, ids?.operationId);
     this.projects.set(project.id, project);
     await this.signDirectory();
     return project;

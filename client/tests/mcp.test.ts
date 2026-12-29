@@ -75,7 +75,7 @@ it('manages projects as far as the role allows', async () => {
   expect(JSON.stringify((await owner.open(toldId)).entries)).not.toContain('Test it');
   expect((await asOwner('list_projects')).find(({ id }: { id: string }) => id === toldId).columns).toEqual([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }]);
   // Left out, it stays. Empty, it goes. A column that comes back starts without one
-  const columns = (...list: object[]): Promise<any> => asOwner('update_project', { project_id: toldId, columns: list }); // eslint-disable-line @typescript-eslint/no-explicit-any
+  const columns = async (...list: object[]): Promise<any> => asOwner('update_project', { project_id: toldId, columns: list, expected_version: (await asOwner('get_project', { project_id: toldId })).version_id }); // eslint-disable-line @typescript-eslint/no-explicit-any
   await columns({ id: 'a', title: 'New' }, { id: 'b', title: 'B', instruction: 'Finished' });
   expect(await show()).toEqual([{ id: 'a', title: 'New', instruction: 'Test it' }, { id: 'b', title: 'B', instruction: 'Finished' }]);
   await expect(columns({ id: 'a', title: 'A', instruction: 'x'.repeat(2001) }, { id: 'b', title: 'B' })).rejects.toThrow();
@@ -83,9 +83,10 @@ it('manages projects as far as the role allows', async () => {
   await columns({ id: 'b', title: 'B', instruction: '' }, { id: 'c', title: 'C' });
   await columns({ id: 'a', title: 'A' }, { id: 'b', title: 'B' });
   expect(await show()).toEqual([{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }]);
-  await call('update_project', { project_id: project.id, name: 'Renamed' });
+  const version = async (): Promise<string> => (await call('get_project', { project_id: project.id })).version_id as string;
+  await call('update_project', { project_id: project.id, name: 'Renamed', expected_version: await version() });
   expect(await call('get_project', { project_id: project.id })).toMatchObject({ name: 'Renamed' });
-  await call('delete_project', { project_id: project.id });
+  await call('delete_project', { project_id: project.id, expected_version: await version() });
   expect(await call('list_projects')).toEqual([]);
   await expect(call('get_project', { project_id: project.id })).rejects.toThrow(/not found/);
 });
