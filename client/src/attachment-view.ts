@@ -134,18 +134,24 @@ export function attachmentTitles(ticket: BoardTicket): { drafts: string[]; proce
 }
 
 /** What the board shows as an event, in the words of plain projects. The frontend looks for them to reload a section. */
+/** Everything in a takeover counts from its release on, not from its own entry, and brings the first version. */
+function versionOf(versions: readonly AttachmentVersion[], { refers }: Change, seq: number): { readonly title: string; readonly number: string } {
+  const found = versions.findIndex((version) => version.seq === (refers?.seq ?? seq));
+  const index = found < 0 && refers === undefined ? 0 : found;
+  const version = versions[index];
+  return version === undefined ? { title: '', number: '' } : { title: titleOf(version), number: `v${String(index + 1)}` };
+}
+
 export function attachmentDetail(ticket: BoardTicket | undefined, change: Change, seq: number): string {
-  const { kind, objectId, refers } = change;
+  const { kind, objectId } = change;
+  const text = (...parts: string[]): string => parts.filter((part) => part !== '').join(' ');
   if (kind.startsWith('diagram.')) {
-    const versions = ticket?.diagrams.find(({ id }) => id === objectId)?.versions ?? [];
-    const index = versions.findIndex((version) => version.seq === (refers?.seq ?? seq));
-    const title = index < 0 ? '' : titleOf(versions[index] as AttachmentVersion);
-    return kind === 'diagram.delete' ? `Process diagram removed: ${title}` : `Process diagram: ${title} v${String(index + 1)}`;
+    const { title, number } = versionOf(ticket?.diagrams.find(({ id }) => id === objectId)?.versions ?? [], change, seq);
+    return kind === 'diagram.delete' ? text('Process diagram removed:', title) : text('Process diagram:', title, number);
   }
   // The entry of a version belongs to one draft, unless it saved several. Then the screenshot itself tells
   const draft = ticket?.drafts.find(({ id, versions }) => id === objectId || versions.some(({ screenshots }) => screenshots.some((shot) => shot.id === objectId)));
-  const index = draft?.versions.findIndex((version) => version.seq === (refers?.seq ?? seq)) ?? -1;
-  const number = `v${String(index + 1)}`;
-  if (kind === 'draft.save') return `HTML draft: ${draft === undefined ? '' : titleOf(draft.versions[index] as AttachmentVersion)} ${number}`;
-  return { 'draft.screenshot': `HTML draft screenshot ${number}`, 'draft.review': `HTML draft review ${number}` }[kind] ?? `User approved HTML draft ${number}`;
+  const { title, number } = versionOf(draft?.versions ?? [], change, seq);
+  if (kind === 'draft.save') return text('HTML draft:', title, number);
+  return text({ 'draft.screenshot': 'HTML draft screenshot', 'draft.review': 'HTML draft review' }[kind] ?? 'User approved HTML draft', number);
 }

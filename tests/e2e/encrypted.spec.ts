@@ -200,7 +200,7 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
     socket.on('message', (data: Buffer) => {
       const text = data.toString();
       raw.push(text);
-      if (text.includes('connection_ack')) socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: `subscription { encryptedEntryAdded(projectId: "${projectId}") { seq entry contents } }` } }));
+      if (text.includes('connection_ack')) socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: `subscription { encryptedEntryAdded(projectId: "${projectId}") { seq hash stored } }` } }));
     });
     await once(socket, 'open');
     socket.send(JSON.stringify({ type: 'connection_init' }));

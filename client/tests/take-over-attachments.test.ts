@@ -9,7 +9,7 @@ import type { Project, Workspace } from '../src/project.js';
 import { blockers } from '../src/take-over-plan.js';
 import { withFormerRefs } from '../src/take-over-attachments.js';
 import { TakeOver } from '../src/take-over.js';
-import { ticketViews } from '../src/view.js';
+import { activityViews, ticketViews } from '../src/view.js';
 import { answering, TestServer } from './server.js';
 
 const png = (width: number): string => PNG.sync.write(new PNG({ width, height: 200 })).toString('base64');
@@ -204,5 +204,15 @@ describe('planning', () => {
     const origin = { id: 'p', version: 1, author: 'x', createdAt: '', nodes: { a: 'S7', b: '<b>' }, flows: [['a', 'b', 'F4']] as const };
     expect(withFormerRefs(FLOW as never, origin)).toMatchObject({ nodes: [{ id: 'a', ref: 'S7' }], flows: [{ ref: 'F4' }] });
     expect(withFormerRefs(FLOW as never, null)).toBeUndefined();
+  });
+
+  it('lists what the takeover did as activity', async () => {
+    await takeOver().run();
+    const project = await taken();
+    expect(project.entries.flatMap((entry) => activityViews(project, entry)).map(({ action, details }) => `${action} ${details}`).sort()).toEqual([
+      'ticket_created Created ticket "Deleted"', 'ticket_created Created ticket "With files"', 'ticket_deleted Deleted ticket "Deleted"',
+      'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1',
+      'ticket_updated HTML draft: Of a deleted ticket v1', 'ticket_updated HTML draft: Screen v1', 'ticket_updated Process diagram: Flow v1',
+    ]);
   });
 });
