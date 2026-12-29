@@ -160,7 +160,7 @@ export class E2eStore {
 
   /** Also in another history, and also if it was removed. */
   isBlockKnown(projectId: string, id: string): boolean {
-    return this.db.prepare('SELECT 1 FROM sealed_blocks WHERE project_id = ? AND id = ?').get(projectId, id) !== undefined;
+    return ['sealed_blocks', 'sealed_removed'].some((table) => this.db.prepare(`SELECT 1 FROM ${table} WHERE project_id = ? AND id = ?`).get(projectId, id) !== undefined);
   }
 
   /** Blocks without data in the history that counts, in their order. */
@@ -168,19 +168,46 @@ export class E2eStore {
     return this.db.prepare('SELECT id, seq, position AS "index" FROM sealed_blocks WHERE project_id = ? AND data IS NULL AND seq IS NOT NULL ORDER BY seq, position').all(projectId) as BlockPlace[];
   }
 
-  /** The same in all histories. */
-  emptyBlockIds(projectId: string): string[] {
-    return this.db.prepare('SELECT DISTINCT id FROM sealed_blocks WHERE project_id = ? AND data IS NULL').pluck().all(projectId) as string[];
+  /** The next ids after this one, the same in all histories. Without those that were removed for good. */
+  emptyBlockIds(projectId: string, after: string, limit: number, owner: string): string[] {
+    return this.db.prepare(`SELECT DISTINCT id FROM sealed_blocks WHERE project_id = ? AND data IS NULL AND id > ?
+      AND NOT EXISTS (SELECT 1 FROM sealed_removed gone WHERE gone.project_id = sealed_blocks.project_id AND gone.id IN (sealed_blocks.id, '*') AND gone.owner = ?) ORDER BY id LIMIT ?`)
+      .pluck().all(projectId, after, owner, limit) as string[];
   }
 
-  /** Blocks this author has stored in a project. */
+  /** Every block that is there, for checking them. */
+  *allBlocks(): Generator<{ row: number; hash: string; data: Buffer }> {
+    const next = this.db.prepare('SELECT rowid AS "row", hash, data FROM sealed_blocks WHERE rowid > ? AND data IS NOT NULL ORDER BY rowid LIMIT 200');
+    let rows: { row: number; hash: string; data: Buffer }[] = [];
+    do {
+      rows = next.all(rows.at(-1)?.row ?? 0) as typeof rows;
+      yield* rows;
+    } while (rows.length > 0);
+  }
+
+  /** What is there is not what was signed. */
+  dropBlock(row: number): void {
+    this.db.prepare('UPDATE sealed_blocks SET data = NULL WHERE rowid = ?').run(row);
+  }
+
+  /** Blocks this author has stored in the history that counts. */
   countBlocks(projectId: string, author: string): number {
-    return this.db.prepare('SELECT COUNT(*) FROM sealed_blocks WHERE project_id = ? AND author = ? AND data IS NOT NULL').pluck().get(projectId, author) as number;
+    return this.db.prepare('SELECT COUNT(*) FROM sealed_blocks WHERE project_id = ? AND author = ? AND data IS NOT NULL AND seq IS NOT NULL').pluck().get(projectId, author) as number;
   }
 
-  /** A block that was missing is there again. */
+  /** A block that was missing or damaged is there again. */
   fillBlock(projectId: string, { id, hash }: BlockRef, data: Buffer): void {
-    this.db.prepare('UPDATE sealed_blocks SET data = ? WHERE project_id = ? AND id = ? AND hash = ? AND data IS NULL').run(data, projectId, id, hash);
+    this.db.prepare('UPDATE sealed_blocks SET data = ? WHERE project_id = ? AND id = ? AND hash = ? AND data IS NOT ?').run(data, projectId, id, hash, data);
+  }
+
+  /** Ids of all blocks this owner key has removed for good, or `*` for everything. */
+  removedIds(projectId: string, owner: string): Set<string> {
+    return new Set(this.db.prepare('SELECT id FROM sealed_removed WHERE project_id = ? AND owner = ?').pluck().all(projectId, owner) as string[]);
+  }
+
+  addRemoved(projectId: string, ids: Iterable<string>, owner: string): void {
+    const add = this.db.prepare('INSERT OR REPLACE INTO sealed_removed (project_id, id, owner) VALUES (?, ?, ?)');
+    for (const id of ids) add.run(projectId, id, owner);
   }
 
   /** In every history. Returns how many were still there. */
