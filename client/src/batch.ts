@@ -1,3 +1,4 @@
+import { withoutShownInstruction } from '../../src/columns.js';
 import { CONFLICT, withSavedVersions } from './expected.js';
 import type { Tool } from './mcp.js';
 import { isWrite, type Ids, type Operation, type PlainOperations } from './plain-operations.js';
@@ -146,5 +147,6 @@ export async function runBatch(operations: readonly Operation[], parts: Parts): 
   for (const [id, steps] of encrypted) keep(steps, await runEncrypted(id, steps, parts));
   if (plainSteps.length > 0) keep(plainSteps, await runPlain(plainSteps, plain as PlainProjects, tools));
   for (const step of last) keep([step], [await attempt(step, tools)]);
-  return outcomes;
+  const lastShown = new Map<string, string>();
+  return outcomes.map((outcome, index) => (outcome.ok ? { ...outcome, result: withoutShownInstruction(outcome.result, (operations[index] as Operation).args, lastShown) } : outcome));
 }

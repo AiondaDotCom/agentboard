@@ -76,7 +76,7 @@ export interface BoardState {
   readonly head: ChainHead;
   readonly epoch: number;
   readonly columns: readonly string[];
-  /** Project fields such as `name`, `description` and `column:<id>`. */
+  /** Project fields such as `name`, `description`, `column:<id>` and `instruction:<id>`. */
   readonly sealed: Readonly<Record<string, Envelope>>;
   readonly createdAt: number;
   readonly list: MemberList | null;
@@ -106,6 +106,11 @@ export interface BoardState {
 export const TICKET_TEXTS = ['title', 'description', 'blockedReason'] as const;
 /** Text that says where taken over content came from: original author, times and ids. Nobody signed these. */
 export const ORIGIN = 'origin';
+/** Text with the changes a taken over ticket had before. Nobody signed these either. */
+export const HISTORY = 'history';
+/** Project fields with a title or an instruction for agents, by column. */
+export const titleField = (column: string): string => `column:${column}`;
+export const instructionField = (column: string): string => `instruction:${column}`;
 const TICKET_VALUES = ['column', 'priority', 'workType', 'group', 'assignee', 'dependsOn'] as const;
 const OWNER_KINDS = new Set([CLOSE, 'owner.change', 'project.create', 'project.restore', 'project.purge', 'members.update', 'ticket.restore', 'ticket.purge', 'takeover.start', 'takeover.release', 'takeover.reject', DELETE_SOURCE, 'draft.approve']);
 /**
@@ -241,7 +246,7 @@ function changeTicket(step: Step, before: BoardTicket | null): void {
   checkContent(step, 'ticket', base.sealed);
   const fields = { sealed: Object.keys(change.sealed ?? {}), plain: Object.keys(change.plain ?? {}) };
   rule(fields.sealed.includes(ORIGIN) === (entry.takeover === true), 'invalid', 'Only taken over tickets have an origin, and they need one');
-  rule(fields.sealed.every((field) => field === ORIGIN || (TICKET_TEXTS as readonly string[]).includes(field)) && fields.plain.every((field) => (TICKET_VALUES as readonly string[]).includes(field)), 'invalid', 'Unknown ticket field');
+  rule(fields.sealed.every((field) => field === ORIGIN || (field === HISTORY && entry.takeover === true) || (TICKET_TEXTS as readonly string[]).includes(field)) && fields.plain.every((field) => (TICKET_VALUES as readonly string[]).includes(field)), 'invalid', 'Unknown ticket field');
   if (content === null) {
     draft.tickets.set(base.id, { ...base, updatedAt: entry.time, sealed: { ...base.sealed, ...lostTexts(step, base.sealed) }, incomplete: true });
     return;
@@ -325,13 +330,14 @@ function updateProject(step: Step): void {
   rule(Array.isArray(columns) && columns.length >= 2 && columns.length <= MAX_COLUMNS && new Set(columns).size === columns.length && columns.every((id) => typeof id === 'string' && COLUMN_ID_RE.test(id)), 'invalid', `A board needs 2 to ${String(MAX_COLUMNS)} different columns`);
   rule(Object.keys(change.plain ?? {}).every((field) => field === 'columns'), 'invalid', 'Unknown project field');
   const sealed = { ...draft.sealed, ...content.sealed };
+  const columnFields = new Set(columns.flatMap((id) => [titleField(id), instructionField(id)]));
   for (const field of Object.keys(content.sealed ?? {})) {
-    rule(['name', 'description'].includes(field) || (field === ORIGIN && entry.takeover === true) || (field.startsWith('column:') && columns.includes(field.slice(7))), 'invalid', 'Unknown project field');
+    rule(['name', 'description'].includes(field) || (field === ORIGIN && entry.takeover === true) || columnFields.has(field), 'invalid', 'Unknown project field');
   }
   rule(sealed['name'] !== undefined && columns.every((id) => sealed[`column:${id}`] !== undefined), 'invalid', 'A name for the project and every column is needed');
   rule([...draft.tickets.values()].every((ticket) => ticket.deleted !== null || ticket.incomplete || columns.includes(ticket.column)), 'invalid', 'Columns that still contain tickets cannot be removed');
   draft.columns = columns;
-  // Titles of removed columns stay, so that their version keeps counting
+  // Texts of removed columns stay, so that their version keeps counting
   draft.sealed = sealed;
 }
 

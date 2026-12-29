@@ -25,7 +25,7 @@ export function runKeysCommand(args: readonly string[], env: NodeJS.ProcessEnv, 
   const fromEnvironment = readEnvironmentKeys(env);
   const dbPath = databasePath(env);
 
-  // Used by run.sh. Without a terminal the key could end up in a log file.
+  // Used by run.sh and npm start. Without a terminal the key could end up in a log file.
   if (command === 'first-start') {
     if (!isTerminal || fromEnvironment.admin !== undefined) return [];
     return withService(dbPath, [], (service) => service.hasKey('admin') ? [] : show('admin', service.resetKey('admin')));
@@ -80,8 +80,18 @@ function withService(dbPath: string, replaced: readonly ManagedKey[], work: (ser
   }
 }
 
+const PURPOSE: Readonly<Record<ManagedKey, readonly string[]>> = {
+  admin: [
+    'What it is for: signing in to this server as a person, in the browser and when',
+    'you run "agentboard-client init". It is not the password that protects your',
+    'encryption keys: you choose that one yourself, and the server never gets it.',
+    'Lost it? Create a new one here: npm run keys -- reset admin',
+  ],
+  runtime: ['What it is for: collectors report with it which agents are working.'],
+};
+
 function show(kind: ManagedKey, key: string): string[] {
-  return ['', `Your new ${kind} key. It is shown only once, so save it now:`, '', `  ${key}`, ''];
+  return ['', `Your new ${kind} key for this Agentboard server. It is shown only once, so save it now:`, '', `  ${key}`, '', ...PURPOSE[kind], ''];
 }
 
 /* v8 ignore start -- program entry, the command itself is tested above */

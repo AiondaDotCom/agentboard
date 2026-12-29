@@ -10,6 +10,7 @@ import { useServer } from 'graphql-ws/lib/use/ws';
 import { WebSocketServer } from 'ws';
 import { hasValidCredential, isPerson } from '../../src/api/middleware/auth.js';
 import { jsonBodies } from '../../src/api/middleware/json-bodies.js';
+import { createAdminRoutes } from '../../src/api/routes/admin.js';
 import { createAgentRoutes } from '../../src/api/routes/agents.js';
 import { createBatchRoutes } from '../../src/api/routes/batch.js';
 import { createE2eRoutes } from '../../src/api/routes/e2e.js';
@@ -118,7 +119,7 @@ export class TestServer {
 
   private mount(): void {
     this.routes = {
-      '/api/e2e': createE2eRoutes(this.service), '/api/batch': createBatchRoutes(this.service), '/api/agents': createAgentRoutes(this.service), '/api/projects': createProjectRoutes(this.service),
+      '/api/admin': createAdminRoutes(this.service), '/api/e2e': createE2eRoutes(this.service), '/api/batch': createBatchRoutes(this.service), '/api/agents': createAgentRoutes(this.service), '/api/projects': createProjectRoutes(this.service),
     };
   }
 

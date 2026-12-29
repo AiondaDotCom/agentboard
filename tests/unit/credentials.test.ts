@@ -161,7 +161,10 @@ describe('key command', () => {
   it('creates the first admin key once, and only at a terminal', () => {
     expect(runKeysCommand(['first-start'], env, false)).toEqual([]);
     expect(runKeysCommand(['first-start'], { ...env, ADMIN_API_KEY: NEW_KEY }, true)).toEqual([]);
-    expect(runKeysCommand(['first-start'], env, true).join()).toMatch(/admin-/);
+    const told = runKeysCommand(['first-start'], env, true).join('\n');
+    expect(told).toMatch(/^ {2}admin-[0-9a-f-]{36}$/m);
+    // Whoever sees it for the first time knows what it is for and what to do without it
+    expect(told).toMatch(/signing in to this server[^]*not the password that protects[^]*keys -- reset admin/);
     expect(runKeysCommand(['first-start'], env, true)).toEqual([]);
     // What clients recognise the server by stays the same
     const shown = runKeysCommand(['fingerprint'], env, false);

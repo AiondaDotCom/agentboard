@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { fileHashOf } from '../../src/e2e/attachments.js';
-import { BoardRuleError, isObjectId, ORIGIN, parseContents, ticketIdOf, TICKET_TEXTS } from '../../src/e2e/board.js';
+import { BoardRuleError, HISTORY, instructionField, isObjectId, ORIGIN, parseContents, ticketIdOf, TICKET_TEXTS, titleField } from '../../src/e2e/board.js';
 import { entryHash, isEntrySigned, parseEntry, type ChainChange, type ChainEntry, type ChainHead } from '../../src/e2e/chain.js';
 import { isContentOf } from '../../src/e2e/content.js';
 import { envelopeHash, openUnchecked, openUncheckedBytes, unwrapProjectKey, type Envelope, type WrappedKey } from '../../src/e2e/envelope.js';
 import { keyId } from '../../src/e2e/keys.js';
 import { purgedIn } from '../../src/e2e/restore.js';
-import type { SourceComment, SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover.js';
+import type { SourceComment, SourceDiagram, SourceDraft, SourceRevision, SourceTicket } from '../../src/e2e/takeover.js';
 import { checkScreenshot, checkViewport, text, type DraftReview, type DraftScreenshot } from '../../src/services/html-drafts.js';
 import { validateDiagram } from '../../src/services/process-diagrams.js';
 import { DEFAULT_COLUMNS, DEFAULT_PRIORITY, PRIORITIES, WORK_TYPES, type ColumnDef } from '../../src/types.js';
@@ -18,7 +18,7 @@ import type { Project, Workspace } from './project.js';
 import { saveCopy } from './save-copy.js';
 import type { LocalEntry } from './store.js';
 import type { SourceFile } from './take-over-attachments.js';
-import type { TicketOrigin } from './take-over-plan.js';
+import type { EarlierChange, TicketOrigin } from './take-over-plan.js';
 
 /**
  * Content of entries that do not count, as far as it can be decrypted. Nobody can
@@ -38,6 +38,14 @@ export interface UncheckedTicket {
 /** `digest` names exactly this content. The owner chooses from it, and not from what the server shows later. */
 export interface UncheckedView { readonly id: string; readonly digest: string; readonly name: string; readonly tickets: readonly UncheckedTicket[] }
 
+const instructionOf = (instruction = ''): { instruction?: string } => (instruction === '' ? {} : { instruction });
+/** The history from before a takeover. It has names instead of ids already, and those stay as they are. */
+function earlierChanges(json = '[]'): SourceRevision[] {
+  const changes = attempt(() => JSON.parse(json) as unknown);
+  return (Array.isArray(changes) ? changes as (Partial<EarlierChange> | null)[] : []).map((change) => ({
+    agentId: change?.author ?? null, field: String(change?.field), oldValue: String(change?.before), newValue: String(change?.after), createdAt: String(change?.time),
+  }));
+}
 interface Found { readonly ticket: SourceTicket; readonly missing: readonly string[] }
 interface Content { readonly digest: string; readonly name: string; readonly columns: readonly ColumnDef[]; readonly agents: readonly { id: string; name: string }[]; readonly found: readonly Found[]; readonly read: (file: SourceFile) => Promise<{ field: string; content: Buffer }> }
 /** One change, with what could be read of it. */
@@ -47,7 +55,7 @@ const texts = (changes: readonly Read[]): Record<string, string> => Object.fromE
 const oneOf = <T extends string>(allowed: readonly T[], value: unknown): T | null => allowed.find((each) => each === value) ?? null;
 const attempt = <T>(work: () => T): T | null => { try { return work(); } catch { return null; } };
 /** What is missing is named in a description the owner signs. Any other name of a field could be a text of the server. */
-const FIELDS: readonly string[] = [...TICKET_TEXTS, ORIGIN, 'body', 'review', 'info', 'diagram'];
+const FIELDS: readonly string[] = [...TICKET_TEXTS, ORIGIN, HISTORY, 'body', 'review', 'info', 'diagram'];
 const LAST_TIME = 8.64e15;
 
 /** An entry nobody has checked, with nothing but what an entry can have. Damaged content counts as missing. */
@@ -126,7 +134,7 @@ export class Rescue {
     const ofProject = changes.filter(({ change }) => change.kind.startsWith('project.'));
     const projectTexts = texts(ofProject);
     const columnIds = ofProject.map(({ values }) => values['columns']).filter((value): value is string[] => Array.isArray(value)).at(-1) ?? [];
-    const columns = columnIds.length === 0 ? DEFAULT_COLUMNS : columnIds.map((column) => ({ id: column, title: projectTexts[`column:${column}`] ?? column }));
+    const columns = columnIds.length === 0 ? DEFAULT_COLUMNS : columnIds.map((column) => ({ id: column, title: projectTexts[titleField(column)] ?? column, ...instructionOf(projectTexts[instructionField(column)]) }));
     // Only from lists of the owner: the server could write anything into others
     const lists = all.filter(isFromOwner).flatMap(({ entry, contents }) => contents.flatMap((content, index) => (content?.list !== undefined && attempt(() => isContentOf(entry, index, content)) === true ? [content.list] : [])));
     const names = new Map(lists.flatMap(({ members }) => members).map((member) => [keyId(member.keys), member.name]));
@@ -219,7 +227,7 @@ export class Rescue {
     return {
       missing: [...missing],
       ticket: {
-        id, title: title.trim() === '' ? id : title, description, blockedReason: blockedReason === '' ? null : blockedReason, comments, drafts, diagrams, assigneeId: null, agentId: first.entry.author,
+        id, title: title.trim() === '' ? id : title, description, blockedReason: blockedReason === '' ? null : blockedReason, revisions: earlierChanges(own.find((each) => each.texts[HISTORY] !== undefined)?.texts[HISTORY]), comments, drafts, diagrams, assigneeId: null, agentId: first.entry.author,
         column: String(values['column']), priority: oneOf(PRIORITIES, values['priority']) ?? DEFAULT_PRIORITY, workType: oneOf(WORK_TYPES, values['workType']), group: typeof values['group'] === 'string' ? values['group'] : null,
         dependsOn: Array.isArray(values['dependsOn']) ? values['dependsOn'].map(String) : [], createdAt: first.time, updatedAt: last.time,
         deletion: mark?.change.kind === 'ticket.delete' ? { time: mark.time, agentId: mark.entry.author, dependsOn: [], neededBy: [] } : null,

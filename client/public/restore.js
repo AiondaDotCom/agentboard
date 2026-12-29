@@ -110,10 +110,10 @@
   };
   const FIELDS = {
     title: 'Title', description: 'Description', body: 'Comment', name: 'Name', column: 'Column', columns: 'Columns', priority: 'Priority', workType: 'Work type', group: 'Group',
-    assignee: 'Assignee', dependsOn: 'Depends on', blockedReason: 'Blocked because', file: 'File', review: 'Review', info: 'Screenshot', diagram: 'Process diagram', html: 'HTML draft', origin: 'Origin',
+    assignee: 'Assignee', dependsOn: 'Depends on', blockedReason: 'Blocked because', file: 'File', review: 'Review', info: 'Screenshot', diagram: 'Process diagram', html: 'HTML draft', origin: 'Origin', history: 'History',
   };
   const kindName = (kind) => t(KINDS[kind] ?? (kind.startsWith('takeover.') ? 'Takeover of another project' : kind));
-  const fieldName = (field) => (field.startsWith('column:') ? t('Column title') : t(FIELDS[field] ?? field));
+  const fieldName = (field) => (field.startsWith('column:') ? t('Column title') : field.startsWith('instruction:') ? t('Instruction for AI agents') : t(FIELDS[field] ?? field));
 
   /** Titles also of tickets that only another history has. */
   function titlesOf(project) {

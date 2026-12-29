@@ -474,6 +474,8 @@ export class LocalUi {
       return [{ ...projectView(project), deletedAt: new Date(deletion.time).toISOString(), deletedBy, deletionId: `${String(deletion.seq)}:${deletion.hash}`, ticketCount: ticketViews(project).length }];
     })));
     app.post('/api/trash/:id/restore', this.answer((req) => deleted(req).restore()));
+    // Without the way that ends all sessions at once: it would end the one of this computer as well
+    app.post('/api/admin/key', this.answer((req) => this.workspace.api.request('POST', '/api/admin/key', { new_key: (req.body as { new_key?: unknown }).new_key }, { 'X-Admin-Key': String(req.headers['x-admin-key'] ?? '') })));
     app.delete('/api/trash/:id', this.answer((req) => purgeProject(this.workspace, deleted(req), deletionOf(req), (req.body as { accept_only_here?: string }).accept_only_here)));
 
     app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? null, outdated: this.workspace.outdated })));

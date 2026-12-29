@@ -284,6 +284,7 @@
 
   <dialog id="admin-key-dialog" class="language-welcome key-dialog" aria-labelledby="admin-key-title">
     <h2 id="admin-key-title" data-i18n="Change admin key">Change admin key</h2>
+    <p data-i18n="With the admin key you sign in to the server. It is not the password that protects your encryption keys.">With the admin key you sign in to the server. It is not the password that protects your encryption keys.</p>
     <form id="admin-key-form">
       <p data-i18n="Your new key. Save it now, it is not shown again.">Your new key. Save it now, it is not shown again.</p>
       <div class="new-key">
@@ -292,6 +293,7 @@
       </div>
       <label for="admin-key-current" data-i18n="Current admin key">Current admin key</label>
       <input id="admin-key-current" class="dialog-input" type="password" required autocomplete="off">
+      <p class="agent-row-meta" data-i18n="You do not have it any more? Create a new one on the server: npm run keys -- reset admin">You do not have it any more? Create a new one on the server: npm run keys -- reset admin</p>
       <label class="dialog-check"><input id="admin-key-everywhere" type="checkbox"> <span data-i18n="A computer was lost: block the old key at once and sign out everywhere">A computer was lost: block the old key at once and sign out everywhere</span></label>
       <label class="dialog-check"><input type="checkbox" required> <span data-i18n="I have saved the new key">I have saved the new key</span></label>
       <p id="admin-key-error" class="dialog-error" role="alert" hidden></p>

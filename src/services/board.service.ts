@@ -20,7 +20,7 @@ import { fingerprint, keyId } from '../e2e/keys.js';
 import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
 import type { ChainHead } from '../e2e/chain.js';
 import type { Takeover, TakeoverSource } from '../e2e/takeover.js';
-import { reopenColumn, waitingColumns } from '../columns.js';
+import { reopenColumn, waitingColumns, withoutShownInstruction } from '../columns.js';
 import type { AgentboardDB } from '../db/database.js';
 import { pubsub, EVENTS } from '../graphql/pubsub.js';
 import { BATCH_OPS, COLUMN_ID_RE, DEFAULT_COLUMNS, DEFAULT_PRIORITY, MAX_BATCH_OPS, MAX_COLUMN_INSTRUCTION, MAX_SEARCH_RESULTS, PRIORITIES, WORK_TYPES, WORK_TYPE_FILTERS } from '../types.js';
@@ -87,20 +87,6 @@ function changedInstructions(before: ColumnDef[], after: ColumnDef[]): { column:
 function instructionOf(project: Project, column: Column): WithColumnInstruction {
   const instruction = project.columns.find((c) => c.id === column)?.instruction;
   return isNonEmpty(instruction) ? { columnInstruction: instruction } : {};
-}
-
-/**
- * Leaves out a columnInstruction equal to the one last shown in this batch response
- * for the same project and column. After any change the text is shown again.
- */
-function withoutShownInstruction(result: unknown, args: Record<string, unknown>, lastShown: Map<string, string>): unknown {
-  const { columnInstruction, ...rest } = result as WithColumnInstruction & Partial<Ticket>;
-  if (columnInstruction === undefined) return result;
-  // A ticket names its place itself; a filtered list is described by its arguments.
-  const key = JSON.stringify([rest.projectId ?? args['project_id'], rest.column ?? args['column']]);
-  if (lastShown.get(key) === columnInstruction) return rest;
-  lastShown.set(key, columnInstruction);
-  return result;
 }
 
 const RUNTIME_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;

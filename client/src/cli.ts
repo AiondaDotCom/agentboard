@@ -60,7 +60,7 @@ async function ask(question: string, variable: string, read = askValue): Promise
   return read(`${question}: `);
 }
 
-const askAdminKey = (): Promise<string> => ask('Admin key', 'AGENTBOARD_ADMIN_KEY', (question) => askHidden(`${question.trimEnd()} (not shown) `, process.stdin, process.stderr));
+const askAdminKey = (): Promise<string> => ask('Admin key of the server, shown there at its first start. If it is lost, run "npm run keys -- reset admin" on the server.\nAdmin key', 'AGENTBOARD_ADMIN_KEY', (question) => askHidden(`${question.trimEnd()} (not shown) `, process.stdin, process.stderr));
 
 const askValue = (question: string): Promise<string> => (process.stdin.isTTY ? prompt(question) : askPipe(question, process.stdin, process.stderr));
 

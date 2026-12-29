@@ -105,7 +105,7 @@ Needs Node.js 24 or newer.
 # Install dependencies
 npm install
 
-# Start the server (build + run)
+# Start the server (build + run). The first start shows the ADMIN KEY once: save it, you sign in with it
 ./run.sh
 
 # Open in browser
@@ -209,9 +209,10 @@ for starting it at macOS login and keeping it alive. On the monitored Mac, run:
 
 ### Admin key
 
-The admin key signs people in to the web UI. The database only holds its hash, so
-the key is shown once and cannot be read back. `./run.sh` creates it on the first
-start and shows it in the terminal. To create a new one later, for example after
+The admin key signs people in to the web UI and is needed once for `agentboard-client init`.
+It begins with `admin-` and is not the password that protects your encryption keys. The
+database only holds its hash, so the key is shown once and cannot be read back. `./run.sh`
+and `npm start` create it on the first start and show it in the terminal. To create a new one later, for example after
 losing it, run this on the server:
 
 ```bash
@@ -225,9 +226,9 @@ To set your own key, use the `ADMIN_API_KEY` environment variable (at least 32
 characters). It then takes precedence and can only be changed there. The same
 applies to `RUNTIME_API_KEY`.
 
-People can change the admin key under **Settings → Change admin key**. The old key
+People can change the admin key under **Settings → Change admin key**, also in the local board. The old key
 works until the new one is used for the first time. If a computer was lost, choose
-the option there that blocks the old key at once and signs everyone out.
+the option there (only in the board of the server) that blocks the old key at once and signs everyone out.
 
 ### Agents and their keys
 
@@ -331,8 +332,8 @@ Edit it in the columns editor of the board, or with `update_project`:
 Leaving `instruction` out keeps the stored text, an empty string deletes it. New
 projects start with a concept phase (concept backlog, review and rework) in front
 of the technical backlog, and with an instruction for every column. Existing
-projects keep their columns. Encrypted projects have no instructions yet: a takeover
-tells you that they are not copied.
+projects keep their columns. In encrypted projects the
+instructions are encrypted as well, and a takeover copies them.
 
 A ticket with unfinished dependencies can move freely in the columns before
 `in_progress`. On boards without that column it stays in the first one.
@@ -538,7 +539,7 @@ agentboard-client take-over <project id> --reject      # stop: the old project c
 agentboard-client take-over <project id> --delete-old  # after the release: delete the old project for good
 ```
 
-Make a backup first. Each step shows what will happen and asks first. The old project is read-only from the start, then everything is compared, and only a complete copy can be released. Afterwards the old project stays as a readable archive until it is deleted with the admin key. Drafts, screenshots and process diagrams come along in their latest version. An old review or approval is only mentioned and does not count, because nobody signed it. The old history is not copied. Before the old project is deleted, it is compared with the takeover again: if somebody could work in it because a backup was restored, you save each new or changed ticket in a new encrypted project or give it up. Older backups and logs of the server still contain readable copies. An agent with two different keys in your projects cannot become a member until you pair it again or remove it. Agents prepared without a project are known only on the computer where you approved them, and can only be removed there.
+Make a backup first. Each step shows what will happen and asks first. The old project is read-only from the start, then everything is compared, and only a complete copy can be released. Afterwards the old project stays as a readable archive until it is deleted with the admin key. Drafts, screenshots and process diagrams come along in their latest version. An old review or approval is only mentioned and does not count, because nobody signed it. The history of the tickets is copied too, marked as taken over, because the original authors did not sign it. Before the old project is deleted, it is compared with the takeover again: if somebody could work in it because a backup was restored, you save each new or changed ticket in a new encrypted project or give it up. Older backups and logs of the server still contain readable copies. An agent with two different keys in your projects cannot become a member until you pair it again or remove it. Agents prepared without a project are known only on the computer where you approved them, and can only be removed there.
 
 All requests and events of the client are encrypted once more up to the server (`/e`). A CDN or company proxy that ends TLS sees neither API keys nor paths nor content. The client recognises the server by its fingerprint and has no other way to it. With `ENCRYPTED_ONLY=true` the server refuses everything else, the sign-in page included. The board served by the server itself and agents without the client then no longer work. Behind a proxy or CDN, set `TRUSTED_PROXIES` (for example `10.0.0.0/8`) to its addresses, otherwise all clients count as one address and share its limits. The server warns once when it notices that. The secret key of the server is stored in the database: whoever steals a backup and controls the network can pose as the server.
 

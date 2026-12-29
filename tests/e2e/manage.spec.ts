@@ -126,6 +126,22 @@ test('the admin key dialog explains why a key from the environment cannot be cha
   await expect(page.locator('#admin-key-new')).toHaveText('');
 });
 
+test('the login page says which key it wants and what to do without it', async ({ page }, info) => {
+  await page.goto('/login.html');
+  for (const [language, words] of [['en', 'not the password that protects'], ['de', 'nicht das Passwort']] as const) {
+    await page.locator('#login-language').selectOption(language);
+    await page.locator('.key-help').evaluate((details) => { (details as HTMLDetailsElement).open = true; });
+    await expect(page.locator('.key-help')).toContainText('npm run keys -- reset admin');
+    await expect(page.locator('.key-help')).toContainText(words);
+    for (const [width, colorScheme] of [[390, 'light'], [1280, 'dark']] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 800 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await page.screenshot({ path: info.outputPath(`login-${language}-${String(width)}.png`) });
+    }
+  }
+});
+
 for (const [colorScheme, width] of [['light', 390], ['dark', 390], ['light', 1280], ['dark', 1280]] as const) {
   test(`dialogs fit the window: ${colorScheme}, ${String(width)} px`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 844 });

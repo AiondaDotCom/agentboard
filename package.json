@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc && cp src/db/schema.sql dist/db/schema.sql",
-    "start": "node dist/server.js",
+    "start": "node dist/keys.js first-start && node dist/server.js",
     "keys": "node dist/keys.js",
     "lint": "eslint src/ tests/ client/src/ client/tests/",
     "test": "vitest run",

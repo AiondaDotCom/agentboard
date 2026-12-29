@@ -186,7 +186,7 @@ describe('planning', () => {
   const source = (values: Partial<SourceTicket>): TakeoverSource => ({
     project: { id: 'old', name: 'Old', description: '', columns: [] }, agents: [], takenOverBy: null,
     tickets: [{
-      id: 't', title: 'T', description: '', blockedReason: null, column: 'a', priority: 'medium', workType: null, group: null, assigneeId: null, agentId: null, dependsOn: [], createdAt: '', updatedAt: '', comments: [], drafts: [], diagrams: [], deletion: null, ...values,
+      id: 't', title: 'T', description: '', blockedReason: null, column: 'a', priority: 'medium', workType: null, group: null, assigneeId: null, agentId: null, dependsOn: [], createdAt: '', updatedAt: '', revisions: [], comments: [], drafts: [], diagrams: [], deletion: null, ...values,
     }],
   });
 

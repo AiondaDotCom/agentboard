@@ -140,6 +140,11 @@ describe('project settings', () => {
     expect(forge.state.sealed['column:doing']?.version).toBe(2);
   });
 
+  it('keeps an instruction for each column', () => {
+    forge.do(hermes, { kind: 'project.update', texts: { 'instruction:doing': 'Build it' } });
+    expect(forge.state.sealed['instruction:doing']).toMatchObject({ version: 1 });
+  });
+
   it.each<[string, Wish, RegExp]>([
     ['one column', { kind: 'project.update', values: { columns: ['todo'] } }, /2 to 20/],
     ['no list', { kind: 'project.update', values: { columns: 'todo' } }, /2 to 20/],
@@ -147,6 +152,7 @@ describe('project settings', () => {
     ['a bad column id', { kind: 'project.update', values: { columns: ['todo', 'Not ok'] } }, /2 to 20/],
     ['an untitled column', { kind: 'project.update', values: { columns: ['todo', 'new'] } }, /name for the project and every column/],
     ['a title without its column', { kind: 'project.update', texts: { 'column:new': 'New' } }, /Unknown project field/],
+    ['an instruction without its column', { kind: 'project.update', texts: { 'instruction:new': 'x' } }, /Unknown project field/],
     ['another text', { kind: 'project.update', texts: { secret: 'x' } }, /Unknown project field/],
     ['another value', { kind: 'project.update', values: { owner: 'x' } }, /Unknown project field/],
   ])('refuses %s', (_name, wish, reason) => { refused(hermes, [wish], reason); });

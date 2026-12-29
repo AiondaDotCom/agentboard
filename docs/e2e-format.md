@@ -107,7 +107,7 @@ A new computer knows no owner yet. It opens the vault with two factors, checks t
 - `version` starts at 1 and rises by exactly 1 with each change of the field.
 - `envelope-hash` covers the whole envelope including the signatures.
 
-Fields: project `name`, `description`, `column:<id>`; ticket `title`, `description`, `blockedReason`; comment `body`; draft `title`, `html`, `review`; screenshot `info`, `png`; diagram `title`, `diagram`. All are UTF-8 text except `png`, which holds the bytes of the image. During a takeover also `origin`, see [Takeover](#takeover). `review` is the JSON text `{status, findings, screenshotIds}`, `info` is `{width, height, theme}`, `diagram` is `{lanes, nodes, flows}`.
+Fields: project `name`, `description`, `column:<id>` (title), `instruction:<id>` (what agents do in this column, optional, up to 2000 characters); ticket `title`, `description`, `blockedReason`; comment `body`; draft `title`, `html`, `review`; screenshot `info`, `png`; diagram `title`, `diagram`. All are UTF-8 text except `png`, which holds the bytes of the image. During a takeover also `origin` and, for tickets, `history`, see [Takeover](#takeover). `review` is the JSON text `{status, findings, screenshotIds}`, `info` is `{width, height, theme}`, `diagram` is `{lanes, nodes, flows}`.
 
 ### Files
 
@@ -192,7 +192,7 @@ Copies the current state of a readable project into a new encrypted one. Whether
 - Of drafts and diagrams only the latest version is copied, as version 1. A review or approval of the readable project becomes part of `origin` and never a `draft.review` or `draft.approve`, which are refused until the end. Each file (`html`, `png`) is in an entry with a single change.
 - Before the release the client reads both projects again and compares texts, relations and the bytes of every file.
 - Taken over tickets can be outside of the waiting columns although they depend on unfinished ones, because readable projects allow that.
-- Columns get new ids, because the old ones were made from their titles. So no column is called `in_progress` there, and only the first one is a waiting column. Instructions of columns are not copied, encrypted projects have none yet.
+- Columns get new ids, because the old ones were made from their titles. So no column is called `in_progress` there, and only the first one is a waiting column. Their titles and instructions are copied.
 
 Each created object has the encrypted text `origin`, a JSON object. It is a statement of the owner, not of the original authors:
 
@@ -201,6 +201,8 @@ Each created object has the encrypted text `origin`, a JSON object. It is a stat
 - comment and screenshot: `id`, `author`, `createdAt`
 - draft: `id`, `version`, `author`, `createdAt`, `approvedAt`, `review` (`{status, findings, author, createdAt, screenshotIds}` with new screenshot ids, or `null`)
 - diagram: `id`, `version`, `author`, `createdAt`, `nodes` (short id by node) and `flows` (`[from, to, short id]`), so that S1 and F1 stay the same
+
+A ticket that was changed before also has the encrypted text `history`, a JSON array with the oldest change first: `{author, time, field, before, after}`. `author` is a name, or null for a person. Agents and columns appear by name, taken over tickets by their new id. Like `origin` it is a statement of the owner that nobody else signed, and only allowed in entries with `takeover: true`. Clients mark each of these changes as taken over.
 
 Drafts, screenshots and diagrams have `origin` exactly if their entry has `takeover: true`; it can have up to 128 KiB there. A client shows it outside of the content, so that typed text cannot look like it.
 

@@ -1363,7 +1363,7 @@ export class AgentboardDB {
   getRevisionsByTicket(ticketId: string): TicketRevision[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM ticket_revisions WHERE ticket_id = ? ORDER BY timestamp ASC',
+        'SELECT * FROM ticket_revisions WHERE ticket_id = ? ORDER BY timestamp ASC, rowid ASC',
       )
       .all(ticketId) as RevisionRow[];
 

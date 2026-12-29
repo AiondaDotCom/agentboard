@@ -1266,7 +1266,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
   } else {
     revisionsEl.innerHTML = '';
     revisions.forEach(r => {
-      const a = r.agentId ? (agents[r.agentId] || { name: '???' }) : { name: t('Human') };
+      const a = r.takenOver?.author ? { name: r.takenOver.author } : r.agentId ? (agents[r.agentId] || { name: '???' }) : { name: t('Human') };
       const div = document.createElement('div');
       div.className = 'modal-revision';
 
@@ -1290,6 +1290,7 @@ async function openModal(projectId, ticketId, { fromRoute = false, refresh = fal
           &rarr;
           <span class="modal-revision-new">${escapeHtml(newVal)}</span>
         </div>
+        ${r.takenOver ? takenOverNote({ takenOver: { ...r.takenOver, author: a.name } }) : ''}
       `;
       revisionsEl.appendChild(div);
     });

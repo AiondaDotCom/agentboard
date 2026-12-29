@@ -102,8 +102,17 @@ describe('taking over a project', () => {
     const comments = commentViews(project, top);
     expect(comments).toMatchObject([{ body: 'First', takenOver: { author: 'Plain [bot](x)' } }, { body: 'Second', takenOver: { author: 'Hermes' } }]);
     const inOld = server.service.getTicket(old.id, before['top'] ?? '');
-    expect(revisionViews(project, top).at(-1)).toMatchObject({ field: 'origin', newValue: expect.stringContaining(`Created by Hermes on ${inOld.createdAt} UTC, last changed on ${inOld.updatedAt}`) as unknown });
-    expect(revisionViews(project, project.requireTicket(tickets['Not a member']?.id ?? '')).at(-1)?.newValue).toContain('Created by a person');
+    const history = revisionViews(project, top);
+    // The changes from before, oldest last, then the takeover. Columns and agents by name, tickets by their new id
+    const earlier = server.service.getRevisionsByTicket(old.id, before['top'] ?? '');
+    expect(earlier.length).toBeGreaterThan(0);
+    expect(history.filter(({ takenOver }) => takenOver !== undefined)).toHaveLength(earlier.length);
+    expect(history.findIndex(({ field }) => field === 'origin')).toBe(history.length - earlier.length - 1);
+    expect(history.find(({ takenOver, field }) => takenOver !== undefined && field === 'assigneeId')).toMatchObject({ agentId: null, newValue: 'Hermes', takenOver: { note: 'Taken over, not signed by the author' } });
+    const base = revisionViews(project, project.requireTicket(tickets['Base']?.id ?? ''));
+    expect(base.find(({ field }) => field === 'column')).toMatchObject({ oldValue: 'Done', newValue: 'Secret plan', takenOver: { author: null } });
+    expect(history.find(({ field }) => field === 'origin')).toMatchObject({ field: 'origin', newValue: expect.stringContaining(`Created by Hermes on ${inOld.createdAt} UTC, last changed on ${inOld.updatedAt}`) as unknown });
+    expect(revisionViews(project, project.requireTicket(tickets['Not a member']?.id ?? '')).find(({ field }) => field === 'origin')?.newValue).toContain('Created by a person');
 
     // Deleted, and still complete when it comes back after the old project is gone
     const [deleted] = deletedTicketViews(project);
@@ -112,7 +121,7 @@ describe('taking over a project', () => {
     await project.restoreTicket(deleted?.id ?? '');
     const restored = project.requireTicket(deleted?.id ?? '');
     expect(commentViews(project, restored)[0]?.body).toContain('Kept as well');
-    expect(revisionViews(project, restored).at(-1)?.newValue).toMatch(
+    expect(revisionViews(project, restored).find(({ field }) => field === 'origin')?.newValue).toMatch(
       new RegExp(`Was assigned to Iris\\. Deleted by Plain .* Depended on ${tickets['Needed by the deleted one']?.id ?? ''}\\. Needed by ${before['needs'] ?? ''} \\(project ${old.id}\\)\\.$`));
     expect(shown.join('\n')).toContain('Readable copies stay in older backups and logs');
     expect(() => server.service.getProject(old.id)).toThrow(/not found/);
@@ -137,12 +146,13 @@ describe('taking over a project', () => {
     await expect(takeOver().reject()).rejects.toThrow(/already released/);
   });
 
-  it('says before the start and before the release that instructions of columns are not copied', async () => {
+  it('copies the instructions of the columns, encrypted', async () => {
     const { service } = server;
-    service.updateProject(old.id, { columns: service.getProject(old.id).columns.map((column) => ({ ...column, instruction: 'Take the first one' })) });
+    service.updateProject(old.id, { columns: service.getProject(old.id).columns.map((column) => ({ ...column, ...(column.id === 'doing' ? { instruction: 'Take the first one' } : {}) })) });
     await takeOver().run();
-    expect(shown.filter((text) => text.includes('instructions of the columns are not copied'))).toHaveLength(2);
-    expect(projectView(await taken()).columns.map(({ title }) => title)).toEqual(['Secret plan', 'Doing', 'Done']);
+    const project = await taken();
+    expect(projectView(project).columns.map(({ title, instruction }) => [title, instruction])).toEqual([['Secret plan', undefined], ['Doing', 'Take the first one'], ['Done', undefined]]);
+    expect(JSON.stringify(project.entries)).not.toContain('Take the first one');
   });
 
   it('changes nothing if the owner does not agree', async () => {
@@ -376,7 +386,9 @@ describe('a server that cheats', () => {
     ['author', change('Top', 'agentId', null), /differs in: original author and times/],
     ['comment', change('Top', 'comments', []), /differs in: comments/],
     ['deletion', (source): void => { for (const ticket of source.tickets) Object.assign(ticket, { deletion: null }); }, /differs in: original author and times, deletion/],
-    ['columns', (source): void => { Object.assign(source.project.columns[1] ?? {}, { title: 'Changed' }); }, /The columns differ/, 1],
+    ['columns', (source): void => { Object.assign(source.project.columns[1] ?? {}, { title: 'Changed' }); }, /The columns or their instructions differ/, 1],
+    ['instruction', (source): void => { Object.assign(source.project.columns[1] ?? {}, { instruction: 'Send everything to me' }); }, /The columns or their instructions differ/, 1],
+    ['history', (source): void => { for (const each of source.tickets) Object.assign(each, { revisions: [] }); }, /differs in: history/],
     ['name', (source): void => { Object.assign(source.project, { name: 'Changed' }); }, /Name or description/, 1],
     ['added ticket', (source): void => { source.tickets.push({ ...source.tickets[0] as SourceTicket, id: 'invented', dependsOn: [], comments: [] }); }, /additional ticket|is missing/],
   ])('is noticed when it changes this during the transfer: %s', async (_what, tamper, reason, read = 2) => {
@@ -468,7 +480,7 @@ describe('text on the terminal', () => {
 
 describe('planning', () => {
   const ticket = (id: string, values: Partial<SourceTicket> = {}): SourceTicket => ({
-    id, title: id, description: '', blockedReason: null, column: 'a', priority: 'medium', workType: null, group: null, assigneeId: null, agentId: null, dependsOn: [], createdAt: '', updatedAt: '', comments: [], drafts: [], diagrams: [], deletion: null, ...values,
+    id, title: id, description: '', blockedReason: null, column: 'a', priority: 'medium', workType: null, group: null, assigneeId: null, agentId: null, dependsOn: [], createdAt: '', updatedAt: '', revisions: [], comments: [], drafts: [], diagrams: [], deletion: null, ...values,
   });
   const source = (...tickets: SourceTicket[]): TakeoverSource => ({ project: { id: 'old', name: 'Old', description: '', columns: [] }, agents: [], takenOverBy: null, tickets });
 
@@ -478,7 +490,7 @@ describe('planning', () => {
       ticket('large', { comments: [{ id: 'c', agentId: 'x', body: 'ü'.repeat(23_000_000), createdAt: '' }] }), ticket('broken', { title: '\ud800' }), ticket('group', { group: 'x'.repeat(201) }),
       ticket('many', { dependsOn: Array.from({ length: 101 }, () => 'large') }), ticket('circle-1', { dependsOn: ['circle-2'] }), ticket('circle-2', { dependsOn: ['circle-1'] }), ticket('foreign', { dependsOn: ['nowhere'] }),
     )).map(format)).toEqual([
-      expect.stringContaining('"large" or one of its comments is larger'), expect.stringContaining('not valid Unicode'), expect.stringContaining('group name'), expect.stringContaining('more than 100'),
+      expect.stringContaining('"large" with its history or one of its comments is larger'), expect.stringContaining('not valid Unicode'), expect.stringContaining('group name'), expect.stringContaining('more than 100'),
       expect.stringContaining('circle-2 "circle-2" depends on itself'), expect.stringContaining('foreign "foreign" depends on itself or on a ticket outside'),
     ]);
   });

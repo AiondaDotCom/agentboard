@@ -642,12 +642,14 @@ test('the owner takes over a readable project in the board, with its agents and 
     if (isError === true) throw new Error(content[0]?.text);
     return JSON.parse(content[0]?.text ?? '');
   };
-  const { id: oldId } = await old('create_project', { name: 'Readable project' });
+  const { id: oldId, columns: oldColumns } = await old('create_project', { name: 'Readable project' });
+  await old('update_project', { project_id: oldId, columns: oldColumns.map((column: { id: string; title: string }, index: number) => ({ ...column, instruction: index === 0 ? 'Clarify it first' : '' })) });
   const base = await old('create_ticket', { project_id: oldId, title: 'Base' });
   const top = await old('create_ticket', { project_id: oldId, title: 'Top', depends_on: [base.id] });
   await old('assign_ticket', { project_id: oldId, ticket_id: base.id, assignee_id: hermesId });
   await old('assign_ticket', { project_id: oldId, ticket_id: top.id, assignee_id: irisId });
   const target = { project_id: oldId, ticket_id: base.id };
+  await old('update_ticket', { ...target, priority: 'high' });
   await old('add_comment', { ...target, body: 'Old comment' });
   const draft = await old('save_html_draft', { ...target, title: 'Screen', html: '<h1>Old draft</h1>' });
   const shots: string[] = [];
@@ -743,6 +745,12 @@ test('the owner takes over a readable project in the board, with its agents and 
   await page.locator('.ticket-card', { hasText: 'Base' }).click();
   await expect(page.locator('#modal-comments')).toContainText('Taken over, not signed by the author: Hermes');
   await expect(page.locator('#modal-comments')).toContainText('Old comment');
+  await page.locator('[data-tab=history]').click();
+  const change = page.locator('#modal-revisions .modal-revision', { hasText: 'high' });
+  await expect(change).toContainText('Taken over, not signed by the author: Hermes');
+  await expect(change.locator('.modal-revision-agent')).toHaveText('Hermes');
+  await shoot(page, 'history');
+  await page.locator('[data-tab=comments]').click();
   await expect(page.frameLocator('#ticket-drafts iframe').getByRole('heading')).toHaveText('Old draft');
   await expect(page.locator('#ticket-drafts')).toContainText('Not yet approved by user');
   await expect(page.locator('#ticket-drafts')).toContainText('That approval was not signed and does not count here');
@@ -755,6 +763,7 @@ test('the owner takes over a readable project in the board, with its agents and 
   const { data } = await hermes('list_tickets', { project_id: projectId });
   const [newBase, newTop] = ['Base', 'Top'].map((title) => data.find((ticket: { title: string }) => ticket.title === title));
   expect(newBase).toMatchObject({ assigneeId: hermesId });
+  expect(await hermes('get_ticket', { project_id: projectId, ticket_id: newBase.id })).toMatchObject({ columnInstruction: 'Clarify it first' });
   expect(newTop).toMatchObject({ assigneeId: irisId, dependsOn: [newBase.id] });
   await iris('add_comment', { project_id: projectId, ticket_id: newBase.id, body: 'Taken over, not signed by the author: Hermes' });
   await expect(page.locator('#modal-comments .modal-comment')).toHaveCount(2);
@@ -798,6 +807,19 @@ test('the owner takes over a readable project in the board, with its agents and 
   await expect(box).toContainText(/Deleted/);
   await box.getByRole('button', { name: 'Back to the list' }).click();
   await expect(box).toContainText('All projects of the server are encrypted.');
+  await box.getByRole('button', { name: 'Close dialog' }).click();
+
+  // --- The admin key can be changed here as well. This server gets its key from the environment and says so
+  await page.locator('#settings-toggle').first().click();
+  await page.click('#change-admin-key');
+  await expect(page.locator('#admin-key-new')).toHaveText(/^admin-[0-9a-f]{64}$/);
+  await expect(page.locator('#admin-key-everywhere')).toBeHidden();
+  await page.fill('#admin-key-current', ADMIN_KEY);
+  await page.locator('#admin-key-form input[required][type=checkbox]').check();
+  await shoot(page, 'admin-key');
+  await page.click('#admin-key-form [type=submit]');
+  await expect(page.locator('#admin-key-error')).toContainText('ADMIN_API_KEY');
+
   // The admin key was for one step only
   const kept = fs.readdirSync(path.join(directory, 'owner')).filter((name) => name.endsWith('.json')).map((name) => fs.readFileSync(path.join(directory, 'owner', name), 'utf8')).join('');
   expect(kept).not.toContain(ADMIN_KEY);
