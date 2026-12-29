@@ -1,4 +1,4 @@
-import { FORMAT, isBlockId, isPaddedCount } from './block.js';
+import { FORMAT, isBlockId, isPaddedCount, MAX_BLOCKS } from './block.js';
 import { E2eError, fromBase64, hash, toBase64, type Encodable } from './encoding.js';
 import { isSigned, keyId, parsePublicKeys, sign, type KeyPair, type PublicKeys, type Signature } from './keys.js';
 
@@ -95,6 +95,9 @@ export class NewerFormatError extends E2eError {
   }
 }
 
+/** This entry contains the whole board, as the owner writes it down after a loss. */
+export const isBoardWritten = ({ admin = {}, blocks }: Pick<Entry, 'admin' | 'blocks'>): boolean => blocks.length > 0 && (admin.close !== undefined || (admin.owner === true && admin.lostEpochs !== undefined));
+
 const plain = (value: object): Encodable => JSON.parse(JSON.stringify(value)) as Encodable;
 const unsignedPart = ({ sig: _, ...entry }: Entry): Encodable => plain(entry);
 
@@ -126,8 +129,6 @@ export function isCardSigned(card: ProjectCard, projectId: string, owner: Public
 // ---- Input from outside ----
 
 const HASH = /^[0-9a-f]{64}$/;
-/** So many blocks fit into one entry: 64 MiB. */
-const MAX_BLOCKS = 8192;
 /** Every ticket of a project could be deleted, but one request has to stay readable. */
 const MAX_ITEMS = 100_000;
 
@@ -135,12 +136,14 @@ type Fields = Record<string, unknown>;
 type Parse<T> = (value: unknown) => T;
 const wrong = (): never => { throw new E2eError('Malformed entry'); };
 const record: Parse<Fields> = (value) => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Fields : wrong());
+/** Something else in there would be dropped without a word, and somebody could take it for signed. */
+const fieldsOf = (value: unknown, ...names: readonly string[]): Fields => { const fields = record(value); return Object.keys(fields).every((name) => names.includes(name)) ? fields : wrong(); };
 const count: Parse<number> = (value) => (Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : wrong());
 const text: Parse<string> = (value) => (typeof value === 'string' && value !== '' && value.length <= 200 ? value : wrong());
 const hashed: Parse<string> = (value) => (typeof value === 'string' && HASH.test(value) ? value : wrong());
 const list = <T>(parse: Parse<T>, most = MAX_ITEMS): Parse<T[]> => (value) => (Array.isArray(value) && value.length <= most ? value.map(parse) : wrong());
-const headOf: Parse<ChainHead> = (value) => { const { seq, hash: given } = record(value); return { seq: count(seq), hash: hashed(given) }; };
-const signature: Parse<Signature> = (value) => { const { ed25519, mldsa65 } = record(value); return { ed25519: toBase64(fromBase64(ed25519, 64)), mldsa65: toBase64(fromBase64(mldsa65, 3309)) }; };
+const headOf: Parse<ChainHead> = (value) => { const { seq, hash: given } = fieldsOf(value, 'seq', 'hash'); return { seq: count(seq), hash: hashed(given) }; };
+const signature: Parse<Signature> = (value) => { const { ed25519, mldsa65 } = fieldsOf(value, 'ed25519', 'mldsa65'); return { ed25519: toBase64(fromBase64(ed25519, 64)), mldsa65: toBase64(fromBase64(mldsa65, 3309)) }; };
 
 /** Numbers that rise, so that one set has one form. */
 const rising: Parse<number[]> = (value) => {
@@ -153,30 +156,32 @@ const different: Parse<string[]> = (value) => {
 };
 
 const member: Parse<Member> = (value) => {
-  const { agentId, name, keys, computer } = record(value);
+  const { agentId, name, keys, computer } = fieldsOf(value, 'agentId', 'name', 'keys', 'computer');
   if (computer !== undefined && computer !== true) wrong();
   return { agentId: text(agentId), name: text(name), keys: parsePublicKeys(keys), ...(computer === undefined ? {} : { computer: true }) };
 };
 const access: Parse<Access> = (value) => {
-  const { members, keys, removed } = record(value);
+  const { members, keys, removed } = fieldsOf(value, 'members', 'keys', 'removed');
   const named = Object.entries(record(keys));
   if (named.length > MAX_ITEMS || !named.every(([place]) => /^[1-9][0-9]*\/[0-9a-f]{64}$/.test(place))) wrong();
   return { members: list(member)(members), keys: Object.fromEntries(named.map(([place, given]) => [place, hashed(given)])), removed: list(text)(removed) };
 };
-const removal: Parse<Removal> = (value) => { const { blocks, rejected } = record(value); return { blocks: different(blocks), rejected: rising(rejected) }; };
+const removal: Parse<Removal> = (value) => { const { blocks, rejected } = fieldsOf(value, 'blocks', 'rejected'); return { blocks: different(blocks), rejected: rising(rejected) }; };
 const projectStep: Parse<ProjectStep> = (value) => {
-  const { step, refers } = record(value);
+  const { step, refers } = fieldsOf(value, 'step', 'refers');
   if (step === 'purge') return { step, refers: headOf(refers) };
+  if (refers !== undefined) wrong();
   return step === 'delete' || step === 'restore' ? { step } : wrong();
 };
 const takeoverStep: Parse<TakeoverStep> = (value) => {
-  const { step, source } = record(value);
+  const { step, source } = fieldsOf(value, 'step', 'source');
   if (step === 'start' || step === 'delete-source') return { step, source: text(source) };
+  if (source !== undefined) wrong();
   return step === 'release' || step === 'reject' ? { step } : wrong();
 };
 const closing: Parse<Closing> = (value) => {
-  const { number, set, dropped, lost } = record(value);
-  const other: Parse<DroppedClosing> = (item) => { const fields = record(item); return { number: count(fields['number']), hash: hashed(fields['hash']), common: headOf(fields['common']) }; };
+  const { number, set, dropped, lost } = fieldsOf(value, 'number', 'set', 'dropped', 'lost');
+  const other: Parse<DroppedClosing> = (item) => { const fields = fieldsOf(item, 'number', 'hash', 'common'); return { number: count(fields['number']), hash: hashed(fields['hash']), common: headOf(fields['common']) }; };
   return { number: count(number), set: text(set), dropped: list(other)(dropped), lost: different(lost) };
 };
 
@@ -188,7 +193,7 @@ export const parseCard: Parse<ProjectCard> = (value) => {
 
 const ADMIN: { readonly [K in keyof Admin]-?: Parse<NonNullable<Admin[K]>> } = {
   access, remove: removal, project: projectStep, takeover: takeoverStep, close: closing,
-  owner: (value) => (value === true ? value : wrong()), lostEpochs: rising, card: parseCard, rules: count,
+  owner: (value) => (value === true ? value : wrong()), lostEpochs: (value) => { const epochs = rising(value); return epochs.length > 0 ? epochs : wrong(); }, card: parseCard, rules: count,
 };
 const admin: Parse<Admin> = (value) => {
   const fields = Object.entries(record(value));
@@ -201,7 +206,8 @@ const admin: Parse<Admin> = (value) => {
 export function parseEntry(value: unknown): Entry {
   const { format, projectId, seq, prev, epoch, time, operationId, author, blocks, admin: given, sig } = record(value);
   if (format !== FORMAT) throw new NewerFormatError(count(format), false);
-  const refs = list((item): BlockRef => { const { id, hash: signed } = record(item); return { id: isBlockId(id) ? id : wrong(), hash: hashed(signed) }; }, MAX_BLOCKS)(blocks);
+  fieldsOf(value, 'format', 'projectId', 'seq', 'prev', 'epoch', 'time', 'operationId', 'author', 'blocks', 'admin', 'sig');
+  const refs = list((item): BlockRef => { const { id, hash: signed } = fieldsOf(item, 'id', 'hash'); return { id: isBlockId(id) ? id : wrong(), hash: hashed(signed) }; }, MAX_BLOCKS)(blocks);
   if (!isPaddedCount(refs.length) || new Set(refs.map(({ id }) => id)).size !== refs.length) wrong();
   if (refs.length === 0 && given === undefined) wrong();
   return {

@@ -110,12 +110,19 @@ describe('members', () => {
     expect(chain.state).toMatchObject({ epoch: 2, members: [hermes] });
     expect(() => chain.add({ by: bob })).toThrow('unknown member');
     const laptop: Member = { agentId: 'laptop', name: 'Laptop', keys: stranger.publicKeys, computer: true };
-    chain.add({ admin: { access: accessFor([hermes, laptop], [2]) } });
+    expect(() => chain.add({ admin: { access: accessFor([hermes, laptop], [2]) } })).toThrow('earlier entries');
+    chain.add({ admin: { access: accessFor([hermes, laptop], [1, 2]) } });
     expect(chain.state.authors.get(keyId(stranger.publicKeys))?.computer).toBe(true);
   });
 });
 
 describe('new owner keys', () => {
+  it('come with a project card', () => {
+    const { owner: isNew, access } = changed([1, 2], [hermes, iris]) as Required<Admin>;
+    const chain = Chain.with().as([newOwner.publicKeys, owner.publicKeys]);
+    expect(() => chain.add({ admin: { owner: isNew, access }, epoch: 2, by: newOwner })).toThrow('project card');
+  });
+
   it('take over with all project keys', () => {
     const old = Chain.with();
     const chain = old.as([newOwner.publicKeys, owner.publicKeys]);
@@ -174,19 +181,26 @@ describe('deleting', () => {
     const remove = (blocks: string[], rejected: number[] = []): { admin: Admin; blocks: BlockRef[] } => ({ admin: { remove: { blocks, rejected } }, blocks: refs() });
     expect(() => chain.add({ ...remove([second[1] as string]), by: alice })).toThrow('Only the owner');
     expect(() => chain.add({ ...remove([second[1] as string]), blocks: [] })).toThrow('what it removes');
-    expect(() => chain.add(remove([id()]))).toThrow('does not belong');
     expect(() => chain.add(remove([second[0] as string]))).toThrow('head of an entry that counts');
     expect(() => chain.add(remove([second[1] as string], [4]))).toThrow('since the last decision');
     chain.add(remove([second[1] as string, ...third], [3]));
     expect(chain.state.border).toBe(3);
     expect([...chain.state.rejected]).toEqual([3]);
     expect(chain.state.removed.size).toBe(3);
-    expect(() => chain.add(remove([second[1] as string]))).toThrow('does not belong');
+    expect(() => chain.add(remove([second[1] as string]))).toThrow('already removed');
     // Judged once, never again
     expect(() => chain.add(remove([second[2] as string], [3]))).toThrow('since the last decision');
     chain.add({ by: alice, blocks: refs(4) });
     chain.add(remove([second[2] as string]));
     expect([...chain.state.rejected]).toEqual([3]);
+  });
+
+  it('accepts blocks of another history unseen, and never their use afterwards', () => {
+    const chain = Chain.with();
+    const [there] = refs();
+    chain.add({ admin: { remove: { blocks: [there?.id as string], rejected: [] } }, blocks: refs() });
+    expect(chain.state.removed.has(there?.id as string)).toBe(true);
+    expect(() => chain.add({ by: alice, blocks: [there as BlockRef, ...refs().slice(1)] })).toThrow('already used');
   });
 
   it('can empty an entry that was rejected earlier', () => {
@@ -259,7 +273,7 @@ describe('end of a restore', () => {
     // A head can go as well here: the state of the board follows
     chain.add(order(1, { remove: { blocks: [chain.entries[1]?.blocks[0]?.id as string], rejected: [2] }, lostEpochs: [1] }));
     expect(chain.state).toMatchObject({ border: 3, closing: { number: 1, seq: 3 }, epoch: 2 });
-    expect([chain.state.away, chain.state.rejected, chain.state.lost]).toEqual([new Set(['iris']), new Set(), new Set([lost])]);
+    expect([chain.state.away, chain.state.rejected, chain.state.lost]).toEqual([new Set(['iris']), new Set([2]), new Set([lost])]);
     expect(() => chain.add(order(1))).toThrow('must be higher');
     chain.add({ admin: { access: accessFor([hermes, iris], [2]) } });
     expect(chain.state.away.size).toBe(0);
@@ -306,5 +320,10 @@ describe('structure', () => {
     ];
     for (const change of wrong) expect(() => parseEntry({ ...entry, ...change }), JSON.stringify(change)).toThrow('Malformed');
     expect(() => parseEntry(null)).toThrow('Malformed');
+    // What nobody has signed is not dropped without a word
+    for (const change of [
+      { note: 'x' }, { admin: { lostEpochs: [] } }, { admin: { project: { step: 'delete', refers: { seq: 1, hash: 'a'.repeat(64) } } } }, { admin: { takeover: { step: 'release', source: 'x' } } },
+      { admin: { remove: { blocks: [], rejected: [], note: 'x' } } },
+    ]) expect(() => parseEntry({ ...entry, ...change }), JSON.stringify(change)).toThrow('Malformed');
   });
 });

@@ -140,8 +140,7 @@ describe('writing entries', () => {
   it('stores only what is signed', async () => {
     const { entry, blocks } = forge.sign(hermes);
     const smuggled = { ...entry, note: 'plain text', blocks: entry.blocks.map((block) => ({ ...block, ticket: 'plain text' })) };
-    expect((await send('post', entries(), as(agents.hermes), { entry: smuggled, blocks, keys: [] })).status).toBe(200);
-    forge.accept({ entry, blocks, keys: [] });
+    expect((await send('post', entries(), as(agents.hermes), { entry: smuggled, blocks, keys: [] })).status).toBe(400);
     const change = forge.membership(members());
     expect((await submit({ ...change, keys: change.keys.map((key) => ({ ...key, note: 'plain text', kem: { ...key.kem, note: 'plain text' } })) }, person)).status).toBe(200);
     expect(JSON.stringify([db.e2e.entries(forge.projectId, 0), db.e2e.wrappedKeys(forge.projectId)])).not.toMatch(/plain text/);

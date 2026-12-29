@@ -1,10 +1,11 @@
 import { RULES, type AccessState, type Mark } from './access.js';
 import {
-  applyChange, BoardRuleError, checkGroups, dependsOnItself, emptyBoard, isObjectId, ORIGIN, parseChange, releaseTickets, rule,
+  applyChange, BoardRuleError, checkGroups, checkTicket, idsOf, dependsOnItself, emptyBoard, isObjectId, ORIGIN, parseChange, releaseTickets, rule,
   newTicket, type BoardState, type BoardTicket, type Change, type Draft,
 } from './board.js';
-import { filesOf } from './attachments.js';
-import { entryHash, type Entry } from './entry.js';
+import { filesOf, type DraftVersion } from './attachments.js';
+import { entryHash, isBoardWritten, type Entry } from './entry.js';
+import { isBlockId } from './block.js';
 import type { PublicKeys } from './keys.js';
 import { MissingHeadError, unpack, type OpenedChange, type PackedChange } from './payload.js';
 import type { StoredEntry } from './wire.js';
@@ -41,20 +42,41 @@ const changesOf = ({ entry, content }: OpenedEntry): Change[] => {
   return content.changes.map((change) => parseChange(change, entry.seq, entry.epoch));
 };
 
-/** Applies what is left of an entry that counts, without judging it. A change whose target is gone does nothing. */
+/** Takes back what a change did before it failed. A change deletes at most as its last step, so the order stays. */
+class Undoable extends Map<string, BoardTicket> {
+  private changed: [string, BoardTicket | undefined][] = [];
+  override set(id: string, ticket: BoardTicket): this {
+    // Not there yet while the map is filled
+    (this.changed as typeof this.changed | undefined)?.push([id, this.get(id)]);
+    return super.set(id, ticket);
+  }
+  begin(): void { this.changed = []; }
+  undo(): void {
+    for (const [id, before] of this.changed.reverse()) if (before === undefined) this.delete(id); else super.set(id, before);
+  }
+}
+
+/**
+ * Applies what is left of an entry that counts, without judging it. The owner has said that it
+ * counts, so a change whose target is gone does nothing, and the others stay.
+ */
 function applySettled(state: BoardState, changes: readonly Change[], { admin }: Entry, mark: Mark, isOwner: boolean): BoardState {
+  const tickets = new Undoable(state.tickets);
+  const draft: Draft = { ...draftOf(state), tickets };
   for (const change of changes) {
     // Never without its order, even if the owner has forgotten to list the entry
     if (change.kind === 'ticket.purge' && admin?.remove === undefined) continue;
-    const draft = draftOf(state);
+    const isNew = !draft.usedIds.has(change.objectId);
+    tickets.begin();
     try {
       applyChange({ draft, change, mark, isTakenOver: false }, isOwner);
-      state = draft;
     } catch {
       // Whatever is wrong with it is the same for everyone, and must not stop anybody
+      tickets.undo();
+      if (isNew) draft.usedIds.delete(change.objectId);
     }
   }
-  return state;
+  return draft;
 }
 
 function applyStrictly(state: BoardState, changes: readonly Change[], entry: Entry, mark: Mark, isOwner: boolean): BoardState {
@@ -81,9 +103,10 @@ const PHASES: readonly (readonly string[])[] = [['ticket.create'], ['comment.cre
 export function releaseTakeover(state: BoardState, mark: Mark): BoardState {
   const items = state.pending.map((change) => {
     // `order` is the place in the readable project. Without content there is none, and nobody will see it
-    const { order = 0, ...content } = change.content ?? {};
+    const isKnown = change.content !== null && change.content !== undefined;
+    const { order = isKnown ? undefined : 0, ...content } = change.content ?? {};
     rule(Number.isSafeInteger(order), 'invalid', 'A part of the takeover has no place');
-    return { change: change.content === null || change.content === undefined ? change : { ...change, content }, order: order as number };
+    return { change: isKnown ? { ...change, content } : change, order: order as number };
   });
   const phases = PHASES.map((kinds) => items.filter(({ change }) => kinds.includes(change.kind)).sort((a, b) => a.order - b.order || (a.change.objectId < b.change.objectId ? -1 : 1)));
   rule(phases.flat().length === items.length, 'invalid', 'This change does not belong to a takeover');
@@ -145,15 +168,18 @@ const has = (value: unknown, fields: Readonly<Record<string, 'string' | 'number'
 const every = (value: unknown, check: (item: unknown) => boolean): boolean => (value as unknown[]).every(check);
 const isText = (value: unknown): boolean => value === null || typeof value === 'string';
 const isTexts = (value: unknown): boolean => every(Object.values(value as object), isText);
-const isFile = (value: unknown): boolean => has(value, { seq: 'number', epoch: 'number', length: 'number', blocks: 'list' });
+const isFile = (value: unknown): boolean => has(value, { seq: 'number', epoch: 'number', length: 'number', blocks: 'list' }) && every((value as { blocks: unknown }).blocks, isBlockId);
 const isVersion = (value: unknown): boolean => has(value, { seq: 'number', hash: 'string', author: 'string', time: 'number', texts: 'object' }) && isTexts((value as { texts: unknown }).texts);
 const isMarkOrNull = (value: unknown): boolean => value === null || has(value, { seq: 'number', hash: 'string', author: 'string', time: 'number' });
+
+const isDecided = ({ approvedAt, review }: { readonly approvedAt: unknown; readonly review: unknown }): boolean =>
+  (approvedAt === null || typeof approvedAt === 'number') && (review === null || has(review, { author: 'string', time: 'number', text: 'text' }));
 
 /** Complete enough that no client stumbles over it. The owner answers for what it says. */
 function isTicketState(value: unknown): value is Omit<BoardTicket, 'id' | 'incomplete'> {
   if (!has(value, { author: 'string', createdAt: 'number', updatedAt: 'number', column: 'string', priority: 'string', workType: 'text', group: 'text', assignee: 'text', dependsOn: 'list', texts: 'object', comments: 'list', drafts: 'list', diagrams: 'list', revisions: 'list' })) return false;
   const { texts, comments, drafts, diagrams, revisions, deleted } = value as BoardTicket;
-  const isDraftVersion = (version: unknown): boolean => isVersion(version) && has(version, { file: 'object', screenshots: 'list' }) && isFile((version as { file: unknown }).file)
+  const isDraftVersion = (version: unknown): boolean => isVersion(version) && has(version, { file: 'object', screenshots: 'list' }) && isDecided(version as DraftVersion) && isFile((version as { file: unknown }).file)
     && every((version as { screenshots: unknown }).screenshots, (shot) => has(shot, { id: 'string', author: 'string', time: 'number', info: 'text', origin: 'text', file: 'object' }) && isFile((shot as { file: unknown }).file));
   const isItem = (check: (version: unknown) => boolean) => (item: unknown): boolean => has(item, { id: 'string', versions: 'list' }) && (item as { versions: unknown[] }).versions.length > 0 && every((item as { versions: unknown }).versions, check);
   return isTexts(texts) && every(comments, (comment) => has(comment, { id: 'string', author: 'string', time: 'number', body: 'text', origin: 'text' }))
@@ -164,8 +190,8 @@ function isTicketState(value: unknown): value is Omit<BoardTicket, 'id' | 'incom
 function applyState(before: BoardState, changes: readonly Change[], mark: Mark): BoardState {
   const [project, ...tickets] = changes;
   const { columns, texts, usedIds } = { ...project?.content };
-  rule(project?.kind === PROJECT_STATE && Array.isArray(usedIds) && usedIds.every((id) => typeof id === 'string'), 'invalid', 'The state of the board is incomplete');
-  const draft: Draft = { ...before, columns: [], texts: {}, tickets: new Map(), usedIds: new Set([before.projectId]), pending: [], since: mark.seq, stuck: null };
+  rule(project?.kind === PROJECT_STATE && project.objectId === before.projectId && Array.isArray(usedIds) && usedIds.every((id) => typeof id === 'string'), 'invalid', 'The state of the board is incomplete');
+  const draft: Draft = { ...before, columns: [], texts: {}, tickets: new Map(), usedIds: new Set([before.projectId]), pending: [], refused: refusedIn(before), gaps: new Set(), since: mark.seq, stuck: null };
   // The same rules as for any project
   applyChange({ draft, change: { kind: 'project.update', objectId: before.projectId, content: { columns, ...(texts as object) } }, mark, isTakenOver: true }, true);
   for (const change of tickets) {
@@ -181,19 +207,21 @@ function applyState(before: BoardState, changes: readonly Change[], mark: Mark):
   }
   for (const ticket of draft.tickets.values()) {
     if (ticket.incomplete) continue;
-    const isKnown = ticket.assignee === null || draft.away.has(ticket.assignee) || draft.members.some(({ agentId }) => agentId === ticket.assignee);
-    rule(ticket.deleted !== null || (draft.columns.includes(ticket.column) && isKnown), 'invalid', 'A ticket is in an unknown column or assigned to nobody of the project');
-    rule(ticket.dependsOn.every((id) => draft.tickets.has(id)) && !dependsOnItself(draft, ticket.id), 'invalid', 'Dependencies must be other tickets and not form a circle');
+    checkTicket(draft, ticket);
     rule(filesOf(ticket).every(({ seq }) => seq < mark.seq), 'invalid', 'A file must belong to an earlier entry');
   }
-  draft.usedIds = new Set([before.projectId, ...usedIds, ...draft.tickets.keys()]);
+  const ids = [before.projectId, ...[...draft.tickets.values()].flatMap(idsOf)];
+  rule(ids.every(isObjectId) && new Set(ids).size === ids.length, 'invalid', 'An id is used twice');
+  draft.usedIds = new Set([...usedIds, ...ids]);
   checkGroups(draft);
   return draft;
 }
 
 // ---- Entries ----
 
-const isStateOf = ({ admin = {}, blocks }: Entry): boolean => blocks.length > 0 && (admin.close !== undefined || admin.owner === true);
+const NOTED = 'The owner noted that this entry does not count';
+/** What is still known about the entries before a written down board, the same for old and new copies. */
+const refusedIn = ({ rejected }: AccessState): Map<number, string> => new Map([...rejected].map((seq) => [seq, NOTED]));
 
 /**
  * `access` is the state after this entry. An entry that does not count is noted, and never stops
@@ -204,8 +232,8 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   const { admin = {}, seq } = entry;
   const mark = markOf(entry);
   const before: BoardState = { ...state, ...access };
-  if (access.purged) return { ...before, columns: state.columns, texts: {}, tickets: new Map(), pending: [], stuck: null };
-  if (state.stuck !== null && !isStateOf(entry)) return before;
+  if (access.purged) return { ...emptyBoard(state.projectId, state.owner), ...access };
+  if (state.stuck !== null && !isBoardWritten(entry)) return before;
   // Rules this version does not know could mean anything. Members and deletions still count
   if (state.rules > RULES) return { ...before, stuck: 'This project uses newer rules. Update agentboard-client' };
   const isOwner = access.authors.get(entry.author)?.agentId === null;
@@ -213,10 +241,10 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   const isRunning = state.takeover?.status === 'running' || (seq === 1 && access.takeover !== null);
   let next = before;
   try {
-    if (access.rejected.has(seq)) throw new BoardRuleError('invalid', 'The owner noted that this entry does not count');
+    if (access.rejected.has(seq)) throw new BoardRuleError('invalid', NOTED);
     if (content === 'gone') next = { ...before, gaps: new Set([...before.gaps, seq]) };
     const changes = changesOf(opened);
-    if (isStateOf(entry)) next = applyState(before, changes, mark);
+    if (isBoardWritten(entry)) next = applyState(before, changes, mark);
     else if (seq === 1) next = createProject(before, changes, mark, access.takeover !== null);
     else if (admin.takeover?.step === 'release') next = releaseTakeover(before, mark);
     else if (isRunning) next = { ...before, pending: [...before.pending, ...changes] };
@@ -224,12 +252,14 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   } catch (error) {
     if (isOwn) throw error;
     // Whatever goes wrong here goes wrong for everyone, and one member must not stop the others
-    next = { ...before, refused: new Map([...before.refused, [seq, (error as Error).message]]), ...(isStateOf(entry) ? { stuck: `The state of the board in entry ${String(seq)} cannot be used. The owner has to write it down again. ${(error as Error).message}` } : {}) };
+    next = { ...before, refused: new Map([...before.refused, [seq, (error as Error).message]]), ...(isBoardWritten(entry) ? { stuck: `The state of the board in entry ${String(seq)} cannot be used. The owner has to write it down again. ${(error as Error).message}` } : {}) };
   }
-  const { removed = [] } = admin.access ?? {};
-  if (removed.length === 0) return next;
+  const { removed = [], members = [] } = admin.access ?? {};
+  // A computer of the owner cannot have tickets, also if it was an agent before
+  const gone = new Set([...removed, ...members.filter(({ computer }) => computer === true).map(({ agentId }) => agentId)]);
+  if (gone.size === 0) return next;
   const draft = draftOf(next);
-  releaseTickets(draft, mark, (id) => removed.includes(id));
+  releaseTickets(draft, mark, (id) => gone.has(id));
   return draft;
 }
 
@@ -255,12 +285,13 @@ export function buildBoard(projectId: string, owner: PublicKeys, steps: readonly
   if (last === undefined) return emptyBoard(projectId, owner);
   const { border, rejected } = last.access;
   // Nothing before the last written down board counts
-  const start = Math.max(0, steps.map(({ entry }) => isStateOf(entry)).lastIndexOf(true));
+  const start = Math.max(0, steps.map(({ entry }) => isBoardWritten(entry)).lastIndexOf(true));
   const run = (state: BoardState, from: number): BoardState => {
     for (const step of steps.slice(from)) state = apply(state, { ...step.access, border, rejected }, step);
     return state;
   };
-  const state = run(emptyBoard(projectId, owner), start);
+  // The board starts again there, but not which rules it follows
+  const state = run({ ...emptyBoard(projectId, owner), rules: steps[start - 1]?.access.rules ?? RULES }, start);
   // If that cannot be used, what was there before it can at least still be read
   return start > 0 && state.stuck !== null && state.since === 0 ? run(buildBoard(projectId, owner, steps.slice(0, start), apply), start) : state;
 }

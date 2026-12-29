@@ -17,8 +17,8 @@ const POSITION_BYTES = 6;
 
 const blocksFor = (bytes: number): number => Math.max(1, Math.ceil(bytes / BLOCK_CAPACITY));
 
-function sizeOf({ texts, values, order, file }: PlannedItem): { blocks: number; head: number } {
-  const content = blocksFor(Buffer.byteLength(JSON.stringify({ ...texts, ...values, order })));
+function sizeOf({ kind, texts, values, order, file }: PlannedItem): { blocks: number; head: number } {
+  const content = kind === 'ticket.delete' ? 0 : blocksFor(Buffer.byteLength(JSON.stringify({ ...texts, ...values, order })));
   const blocks = content + (file === undefined ? 0 : blocksFor(file.length));
   return { blocks, head: HEAD_BYTES + POSITION_BYTES * blocks };
 }

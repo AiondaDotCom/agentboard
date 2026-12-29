@@ -32,6 +32,7 @@ const close = async (): Promise<Project> => {
   const { head, orders } = await projectOf();
   return restore().close(id, { head: head as never, orders: orders.map(({ hash }) => hash), acceptLost: true, acceptGaps: true });
 };
+const titlesIn = (project: Project): unknown[] => [...project.state.tickets.values()].map(({ texts }) => texts['title']);
 /** What the server has of these blocks, in all histories. */
 const onServer = (ids: readonly string[]): string[] => {
   const empty = new Set(server.db.e2e.emptyBlockIds(id));
@@ -121,6 +122,29 @@ describe('finishing a restore', () => {
     expect(after.state.tickets.size).toBe(1);
   });
 
+  it('says the same about entries that never counted afterwards, in old and new copies', async () => {
+    const project = await owner.open(id);
+    const ticket = await project.createTicket({ title: 'Kept' });
+    // One against the rules, one that is not even a change
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.create', objectId: ticket }, content: { title: 'Twice', column: 'backlog' } }] });
+    await project.sync();
+    await submit(owner, project, { changes: [{ head: { kind: 7, objectId: ticket } }] });
+    await project.sync();
+    const refused = [...project.state.refused.keys()];
+    expect(refused).toHaveLength(2);
+    owner = await server.restore(server.backup(), owner);
+    const after = await close();
+    expect(after.entries.at(-1)?.admin?.remove).toEqual({ blocks: [], rejected: refused });
+    const fresh = await new Workspace(owner.identity, server.store('new')).open(id);
+    for (const copy of [after, fresh, await again().open(id)]) {
+      expect([...copy.state.refused.keys()]).toEqual(refused);
+      expect(refused.flatMap((seq) => copy.changesAt(seq))).toEqual([]);
+      expect(titlesIn(copy)).toEqual(['Kept']);
+    }
+    // Even if nothing says that it does not count
+    expect(after.withState({ ...after.state, refused: new Map() }).changesAt(refused[1] as number)).toEqual([]);
+  });
+
   it('tells the server which state was looked at when another history is chosen', async () => {
     const project = await owner.open(id);
     const ticket = await project.createTicket({ title: 'T' });
@@ -161,7 +185,7 @@ describe('handing over a copy', () => {
     const own = storedIn(owner.store, id).at(-1);
     const last = own?.entry.blocks.at(-1)?.id as string;
     const sent: { wantedAfter?: string; entries: { blocks: (Buffer | null)[] }[] }[] = [];
-    const api = { call: (_method: string, _path: string, body: never) => {
+    const api = { call: (_method: string, _path: string, body: never): Promise<unknown> => {
       sent.push(body);
       const { wantedAfter } = body as { wantedAfter?: string };
       return Promise.resolve(wantedAfter === undefined ? { wanted: ['0'.repeat(64)], more: true } : { wanted: [last], more: false });

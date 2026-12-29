@@ -206,7 +206,12 @@ export class Project {
   changesAt(seq: number): readonly Change[] {
     const step = this.steps[seq - 1];
     if (step === undefined || step.content === 'gone' || !('changes' in step.content) || this.current.refused.has(seq)) return [];
-    return step.content.changes.map((change) => parseChange(change, seq, step.entry.epoch));
+    try {
+      return step.content.changes.map((change) => parseChange(change, seq, step.entry.epoch));
+    } catch {
+      // Malformed, and from before a written down board that does not name it
+      return [];
+    }
   }
 
   /** Without what `together` has only prepared. Its view inherits this. */
@@ -311,7 +316,8 @@ export class Project {
         const version = isTakeover || kind !== 'draft.screenshot' ? undefined : tickets.get(parentId as string)?.drafts.find(({ id }) => id === draftId)?.versions[0];
         return {
           head: { kind, objectId, ...(parentId === undefined ? {} : { parentId }), ...(version === undefined ? {} : { refers: { seq: version.seq, hash: version.hash } }) },
-          ...(texts === undefined && !isTakeover ? {} : { content: { ...texts, ...values, ...(isTakeover ? { order: order ?? 0 } : {}) } }), ...(file === undefined ? {} : { file }),
+          // A deletion has no content, so it cannot have a place either
+          ...(kind === 'ticket.delete' || (texts === undefined && !isTakeover) ? {} : { content: { ...texts, ...values, ...(isTakeover ? { order: order ?? 0 } : {}) } }), ...(file === undefined ? {} : { file }),
         };
       });
       return { ...draft, changes, ...(count === undefined || changes.length === 0 ? {} : { count }) };
@@ -425,9 +431,10 @@ export class Project {
       const access = next.admin?.access as NonNullable<Admin['access']>;
       if (lostEpochs.length === 0) return { ...next, admin: { owner: true, card, access } };
       const away = new Set([...this.current.away].filter((id) => !access.removed.includes(id)));
+      const board = this.recovered();
       return {
-        ...next, changes: stateChanges(repaired(this.recovered(), members, away, draft.author)),
-        admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs), rejected: [] } },
+        ...next, changes: stateChanges(repaired(board, members, away, draft.author)),
+        admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs), rejected: this.rejectedIn(board) } },
       };
     }, 'new owner');
   }
@@ -446,15 +453,22 @@ export class Project {
         return { ...next, admin: { close, access, ...epochs, project: { step: 'purge', refers: { seq, hash } } } };
       }
       const blocks = new Set([...this.unreadableBlocks(lostEpochs), ...purge.blocks, ...[...purge.tickets].flatMap((id) => this.blocksOfTicket(id))].filter((id) => !this.current.removed.has(id)));
-      const removal = blocks.size === 0 ? {} : { remove: { blocks: [...blocks], rejected: [] } };
+      const isRunning = this.current.takeover?.status === 'running';
+      // What is written down can contain more than the board so far, so its verdict counts
+      const board = isRunning ? this.current : this.recovered();
+      const rejected = this.rejectedIn(board);
+      const removal = blocks.size === 0 && rejected.length === 0 ? {} : { remove: { blocks: [...blocks], rejected } };
       // Also what the change to new owner keys has removed or given up just before
       const lost = missing.filter((id) => !blocks.has(id) && !this.current.removed.has(id) && !this.current.lost.has(id));
       const admin = { close: { ...close, lost }, access, ...epochs, ...removal };
-      if (this.current.takeover?.status === 'running') return { ...next, admin };
+      if (isRunning) return { ...next, admin };
       const away = new Set([...this.current.away, ...this.current.members.map(({ agentId }) => agentId)]);
-      return { ...next, admin, changes: stateChanges(repaired(this.recovered(), members, away, draft.author, purge.tickets)) };
+      return { ...next, admin, changes: stateChanges(repaired(board, members, away, draft.author, purge.tickets)) };
     }, 'owner');
   }
+
+  /** Entries since the last border that do not count. Named, so that every copy keeps saying so. */
+  private rejectedIn({ refused }: BoardState): number[] { return [...refused.keys()].filter((seq) => seq > this.current.border).sort((a, b) => a - b); }
 
   /** The board with everything that can still be read, also where it needs something that is gone. */
   private recovered(): BoardState { return buildBoard(this.id, this.identity.owner, this.steps, recovering()); }
@@ -531,11 +545,10 @@ export class Project {
    */
   purgeTicket(id: string, { seq, hash }: ChainHead): Promise<void> {
     return this.write(async (draft) => {
-      const { refused, border, removed } = this.current;
-      const rejected = [...refused.keys()].filter((number) => number > border).sort((a, b) => a - b);
+      const { refused, removed } = this.current;
       const ofRefused = [...refused.keys()].flatMap((number) => this.chain.entries[number - 1]?.blocks.map((block) => block.id) ?? []);
       const blocks = [...new Set([...this.blocksOfTicket(id), ...ofRefused, ...await this.blocksAside(id)])].filter((each) => !removed.has(each));
-      return { ...draft, changes: [{ head: { kind: 'ticket.purge', objectId: id, refers: { seq, hash } } }], admin: { remove: { blocks, rejected } } };
+      return { ...draft, changes: [{ head: { kind: 'ticket.purge', objectId: id, refers: { seq, hash } } }], admin: { remove: { blocks, rejected: this.rejectedIn(this.current) } } };
     }, 'owner');
   }
 

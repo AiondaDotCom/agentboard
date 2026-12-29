@@ -9,6 +9,8 @@ import { E2eError, encode } from './encoding.js';
 
 /** Structure, encryption and block size of a project. Fixed when it is created, and never negotiated. */
 export const FORMAT = 2;
+/** So many blocks fit into one entry: 64 MiB. */
+export const MAX_BLOCKS = 8192;
 
 /** Bytes before the encryption. See "Block size" in docs/e2e-format.md. */
 export const BLOCK_SIZE = 8 * 1024;

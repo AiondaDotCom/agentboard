@@ -124,9 +124,9 @@ A new computer knows no owner yet. It opens the vault with two factors, checks t
 - Authenticated data, purpose `block`: `{format, projectId, epoch, id}`. A block cannot be moved to another project, epoch or id.
 - `block-hash` is the hash of `data` as bytes. The entry signs it.
 
-An entry has 0, 2, 4, 8, 16, 32, 64 or 128 blocks, beyond that a multiple of 128, and 8,192 at most. The rest is filled with empty blocks that look like all others. No blocks are only allowed together with `admin`.
+An entry has 0, 2, 4, 8, 16, 32, 64 or 128 blocks, beyond that a multiple of 128, and 8,192 at most. The rest is filled with empty blocks that look like all others. A block that no change names has to be empty: nobody would remove what is in it. No blocks are only allowed together with `admin`.
 
-**Block size:** measured with real boards. 4 KiB would need almost twice as many hashes for images, 16 KiB would almost double what small changes take. With 8 KiB, an entry with one small change has 16 KiB.
+**Block size:** measured with real boards. 4 KiB would need almost twice as many hashes for images, 16 KiB would almost double what small changes take. With 8 KiB, an entry with one small change has about 16 KiB.
 
 ### What is inside
 
@@ -134,28 +134,28 @@ The first blocks are the **head**: number of head blocks (2 bytes big endian), t
 
 Once content blocks are removed, the head still says that something was there, but nothing about what: it has no hash of any plaintext.
 
-The board rules are checked by clients only. An entry that is signed correctly but cannot be opened, is malformed or breaks a rule **does not count**: it stays in the chain, changes nothing except what `admin` says, and clients name it with its author. It counts as a whole or not at all.
+The board rules are checked by clients only. An entry that is signed correctly but cannot be opened, is malformed or breaks a rule **does not count**: it stays in the chain, changes nothing except what `admin` says, and clients name it with its author. It counts as a whole or not at all. Fields that this document does not name are refused at every level. A file is only read when it is shown: if it is not what the entry says, the entry still counts and the file is shown as damaged.
 
 | Kind | Who | Content |
 |---|---|---|
 | `project.create`, `project.update` | owner, members | `columns` (ids), `name`, `description`, `column:<id>` (title), `instruction:<id>` (what agents do there) |
-| `ticket.create`, `ticket.update` | members | `title`, `description`, `blockedReason`, `column`, `priority`, `workType`, `group`, `assignee`, `dependsOn` |
-| `ticket.delete` | members | |
+| `ticket.create`, `ticket.update` | owner, members | `title`, `description`, `blockedReason`, `column`, `priority`, `workType`, `group`, `assignee`, `dependsOn` |
+| `ticket.delete` | owner, members | |
 | `ticket.restore` | owner | |
 | `ticket.purge` | owner | `refers` to the deletion. Only together with `admin.remove` |
-| `comment.create` | members | `body` |
-| `draft.save` | members | `title`, file: HTML. A new version |
-| `draft.screenshot` | members | `draft` (id of the draft), `info` (JSON text `{width, height, theme}`), file: PNG. At most 16 for each version |
-| `draft.review` | members | `review` (JSON text `{status, findings, screenshotIds}`), for the latest version |
+| `comment.create` | owner, members | `body` |
+| `draft.save` | owner, members | `title`, file: HTML. A new version |
+| `draft.screenshot` | owner, members | `draft` (id of the draft), `info` (JSON text `{width, height, theme}`), file: PNG. At most 16 for each version |
+| `draft.review` | owner, members | `review` (JSON text `{status, findings, screenshotIds}`), for the latest version |
 | `draft.approve` | owner | for the latest version, once. The approval of the person |
-| `diagram.save` | members | `title`, `diagram` (JSON text `{lanes, nodes, flows}`). A new version |
-| `diagram.delete` | members | for the latest version, removes all of them from the board |
+| `diagram.save` | owner, members | `title`, `diagram` (JSON text `{lanes, nodes, flows}`). A new version |
+| `diagram.delete` | owner, members | for the latest version, removes all of them from the board |
 | `state.project`, `state.ticket` | owner | see [The board written down](#the-board-written-down) |
 
-- Ids match `[a-z0-9-]{8,64}` and are never used twice, not even after a removal. Comments, drafts, screenshots and diagrams have the ticket as `parentId`.
+- Ids of tickets and everything in them match `[a-z0-9-]{8,64}`, those of columns `[a-z0-9][a-z0-9_-]{0,31}`. The former are never used twice, not even after a removal. Comments, drafts, screenshots and diagrams have the ticket as `parentId`.
 - `refers` is number and hash of the entry that saved the version or deleted the ticket. So a review, an approval or a removal is for exactly what was looked at.
 - One entry saves at most one version of the same draft or diagram. All of them are hidden, restored and removed for good together with their ticket. The content of a deleted diagram stays until then.
-- A ticket with unfinished dependencies may only be in a waiting column: those in front of `in_progress`, or the first one if there is no such column.
+- A ticket with unfinished dependencies may only be in a waiting column: those in front of `in_progress`, or the first one if there is no such column. That is checked when the ticket moves or gets a dependency. If a finished dependency is reopened later, the ticket stays where it is, as in readable projects.
 - Largest content in bytes: HTML 512 KiB, PNG 6 MiB, `diagram` 256 KiB, `review` 64 KiB, `title` of a draft or diagram and `info` 1 KiB. Texts have no limit of their own, but one entry has 64 MiB at most, and the client refuses more than 12 MB of text in one call.
 
 ### New owner keys
@@ -202,7 +202,7 @@ Each is an entry of its own. Together may appear: `card` and `access` with `take
 `access` replaces the list of members and holds from this entry on:
 
 - `members`: `{agentId, name, keys, computer?}`. `computer: true` marks a computer of the owner; for agents the field does not exist. A computer signs content like a member and cannot get tickets.
-- `keys` maps `<epoch>/<key id>` to the `wrapped-key-hash` of the project key for this recipient. Everyone in the list and the owner must get the current one. New members get the older ones as well.
+- `keys` maps `<epoch>/<key id>` to the `wrapped-key-hash` of the project key for this recipient. Everyone in the list and the owner must get the current one. New members get the older ones as well, except for lost epochs.
 - `removed` names who is no member any more. Their assignments end. Nobody may disappear without being named, except in a closing entry: whoever was only not set up again keeps the tickets.
 - Removing a key pair needs the next epoch, so that whoever left does not know the current key.
 
@@ -210,7 +210,7 @@ Each is an entry of its own. Together may appear: `card` and `access` with `take
 
 The owner deletes a ticket for good with `ticket.purge` and `admin.remove`. `blocks` names all content blocks of the ticket: from the whole chain, from boards written down, from entries that do not count and from other histories. A copy that does not have such another history accepts these ids unseen. The server deletes exactly these, in the same transaction, and cleans the file. A removed id is never accepted again. Heads stay, except those of entries that do not count. The server only knows the first block of a head. A client that still has the entry refuses an order that names any other block than one with content, keeps its copy and reports an alarm.
 
-Whether an entry counts can depend on content that is gone now. So `rejected` holds the verdict of the owner on all entries since the last border. The **border** is the entry before the last removal, or the last board that was written down. Up to there nobody judges again: what is listed is skipped, everything else is applied. After every removal each client computes the board again as a new computer would, so all come to the same result.
+Whether an entry counts can depend on content that is gone now. So `rejected` holds the verdict of the owner on all entries since the last border. The **border** is the entry before the last removal, or the last board that was written down. Up to there nobody judges again: what is listed is skipped, everything else is applied, change by change, as far as its target is still there. After every removal each client computes the board again as a new computer would, so all come to the same result.
 
 `project: purge` removes all blocks and all project keys. The signed entries stay, so that the chain can be checked. After that only `owner` with `card`, `close`, `takeover: reject` and `takeover: delete-source` are accepted, alone and without blocks, keys or a new epoch.
 
@@ -218,7 +218,7 @@ Whether an entry counts can depend on content that is gone now. So `rejected` ho
 
 One entry with `admin.owner`, signed by the new key, moves a project to it. The epoch rises by one, and `access` wraps the project keys of **all** epochs for the new key. If some are gone everywhere, `lostEpochs` names exactly those, `remove` all blocks of these epochs, and the board is written down again. `seq` and `prev` name the last entry of the old key that still counts.
 
-Whoever has the old key can also sign removals, and a server that was taken over delivers them. So neither clients nor server carry them out while the project still belongs to an earlier key. The owner sees what this computer still has, and only the change of the project removes it. Members marked as `computer` are never taken over into the new list: every computer has a new key and joins with that.
+Whoever has the old key can also sign removals, and a server that was taken over delivers them. So neither clients nor server carry them out while the project still belongs to an earlier key. The owner sees what this computer still has, and only the change of the project removes it. Members marked as `computer` are never taken over into the new list, and an entry with one of their old keys is refused: every computer has a new key and joins with that.
 
 From this entry on, the old key signs nothing any more; before it, its entries stay valid. The new key must come later in the confirmed line than the one before. It may skip keys. An unknown key is never accepted, whatever the old one has signed. The change is also possible in deleted projects and during a takeover. Until then a project is read-only for everyone who has confirmed the new key, because its history may be forged.
 
@@ -227,7 +227,7 @@ From this entry on, the old key signs nothing any more; before it, its entries s
 After a loss nobody can say for sure any more which entries counted. So `close`, and `owner` with `lostEpochs`, contain the whole board, once: a change `state.project` with `columns`, `texts` and all ids ever used, then `state.ticket` for each ticket, also deleted ones, with its values, texts, comments, versions and history. Each ticket has blocks of its own, so that it can still be removed for good alone. All of it has to fit into one entry. So clients refuse new content as soon as the board would need more than 7,680 blocks. Moving, assigning and deleting stays possible. Files are not copied: their blocks stay where they are, named with entry and epoch.
 
 - From here on every client continues with this board. Earlier entries stay readable as history and never determine the board again.
-- It has to follow the board rules. If it does not, clients show the state before it and ask the owner to write it down again.
+- It names its own project and has to follow the board rules, also inside of every ticket. No id may be there twice, and all of them count as used. If it does not, clients show the state before it and ask the owner to write it down again.
 - For every ticket this entry is its present version. An older `expected_version` is refused with the present state.
 
 ## Takeover
@@ -235,7 +235,7 @@ After a loss nobody can say for sure any more which entries counted. So `close`,
 Copies the current state of a readable project into a new encrypted one. Whether it is running, released or rejected follows from this chain only. The server derives the write protection of the readable project from it.
 
 - The first entry has `takeover: {step: start, source}` in `admin`, with the id of the readable project. At most one takeover of a project is running or released.
-- Until the end, only the owner writes. What these entries contain counts all at once with the release, in the order: tickets, comments, versions of drafts and diagrams, screenshots, deletions. Each of them has a number `order`, its place in the readable project, also a deletion.
+- Until the end, only the owner writes. What these entries contain counts all at once with the release, in the order: tickets, comments, versions of drafts and diagrams, screenshots, deletions. Each of them has a number `order`, its place in the readable project, except deletions. Once a backup was restored in between, nothing can be added any more.
 - To the server all entries of a takeover look the same: everything is spread in random order over entries with the same number of blocks. It learns the total size, but not how many tickets there are or which are large.
 - `release` and `reject` are entries of their own. A rejection counts as the deletion of the project and cannot be undone; `project: purge` refers to it.
 - `delete-source` deletes the readable project for good, comes after the release and exists at most once. The server accepts it only as `submission` of `DELETE /api/e2e/takeovers/<old id>` with `X-Admin-Key` and the new id as `project_id`, and deletes in the same transaction. Repeating the request adds nothing. If the readable project exists again after a backup was restored, the same request without `submission` deletes it.

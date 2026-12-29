@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateChanges } from '../../src/e2e/history.js';
 import { pack } from '../../src/e2e/payload.js';
 import { newKey } from '../../src/e2e/cipher.js';
-import { BLOCK_CAPACITY, paddedCount } from '../../src/e2e/block.js';
+import { BLOCK_CAPACITY, MAX_BLOCKS, paddedCount } from '../../src/e2e/block.js';
 import type { BoardState } from '../../src/e2e/board.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import type { Project, Workspace } from '../src/project.js';
-import { blocksOf, checkSize, isGrowing, isTooLarge, isTooMuch, MAX_TEXT, MOST_BLOCKS } from '../src/size.js';
+import { blocksOf, checkSize, isGrowing, isTooLarge, isTooMuch, MAX_TEXT } from '../src/size.js';
 import { TestServer } from './server.js';
 
 let server: TestServer;
@@ -63,7 +63,7 @@ describe('the size of a change', () => {
   });
 
   it('is checked before anything is encrypted', () => {
-    const large = [{ head: { kind: 'draft.save' }, file: new Uint8Array(MOST_BLOCKS * BLOCK_CAPACITY) }];
+    const large = [{ head: { kind: 'draft.save' }, file: new Uint8Array(MAX_BLOCKS * BLOCK_CAPACITY) }];
     expect(() => { checkSize(large, true, false); }).toThrow(/too large for one entry/);
     expect(() => { checkSize(large, false, true); }).toThrow(/too large to be written down/);
     expect(() => { checkSize([{ head: { kind: 'draft.save' }, file: new Uint8Array(BLOCK_CAPACITY) }], true, false); }).not.toThrow();
