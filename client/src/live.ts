@@ -1,7 +1,7 @@
 import WebSocket from 'ws';
-import type { Session } from '../../src/e2e/transport.js';
+import { decodeFrame, encodeFrame, type Session } from '../../src/e2e/transport.js';
+import { decodeBody, type StoredEntry } from '../../src/e2e/wire.js';
 import type { Connection } from './connection.js';
-import type { LocalEntry } from './store.js';
 
 interface Subscription {
   readonly query: string;
@@ -14,7 +14,7 @@ interface Subscription {
 
 interface Message { readonly type: string; readonly id?: string; readonly payload?: { ping?: number; data?: unknown } }
 
-const QUERY = 'subscription($id: ID!) { encryptedEntryAdded(projectId: $id) { entry contents } }';
+const QUERY = 'subscription($id: ID!) { encryptedEntryAdded(projectId: $id) { stored } }';
 
 /** Times in milliseconds. */
 export interface Pace { readonly heartbeat: number; readonly retry: number; readonly longest: number }
@@ -39,10 +39,10 @@ export class Live {
   constructor(private readonly connection: Connection, private readonly headers: Record<string, string>, private readonly pace = PACE) {}
 
   /** Calls `onConnected` whenever something may have been missed. */
-  follow(projectId: string, onEntry: (entry: LocalEntry) => void, onConnected: () => void): () => void {
+  follow(projectId: string, onEntry: (entry: StoredEntry | undefined) => void, onConnected: () => void): () => void {
     return this.subscribeTo(QUERY, { id: projectId }, (data) => {
-      const { entry, contents } = (data as { encryptedEntryAdded: { entry: string; contents: string } }).encryptedEntryAdded;
-      onEntry({ entry: JSON.parse(entry) as LocalEntry['entry'], contents: JSON.parse(contents) as LocalEntry['contents'] });
+      const { stored } = (data as { encryptedEntryAdded: { stored: string | null } }).encryptedEntryAdded;
+      onEntry(stored === null ? undefined : decodeBody(Buffer.from(stored, 'base64')) as StoredEntry);
     }, onConnected);
   }
 
@@ -111,7 +111,7 @@ export class Live {
     let alive = true;
     const send = (message: unknown): void => {
       if (socket.readyState !== WebSocket.OPEN) return;
-      socket.send(JSON.stringify({ session: session.id, frame: session.seal('live', Buffer.from(JSON.stringify(message), 'utf8')) }));
+      socket.send(Buffer.concat([Buffer.from(session.id, 'latin1'), encodeFrame(session.seal('live', Buffer.from(JSON.stringify(message), 'utf8')))]));
     };
     const heartbeat = setInterval(() => {
       if (!alive) { socket.terminate(); return; }
@@ -121,7 +121,7 @@ export class Live {
     socket.on('open', () => { send({ headers: this.headers }); });
     socket.on('message', (data: Buffer) => {
       try {
-        const { n, content } = session.open('live', (JSON.parse(data.toString('utf8')) as { frame: unknown }).frame);
+        const { n, content } = session.open('live', decodeFrame(data));
         if (n !== ++received) throw new Error('A message is missing');
         alive = true;
         if (start !== this.start) return;

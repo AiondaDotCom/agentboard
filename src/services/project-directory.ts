@@ -42,8 +42,10 @@ export class ProjectDirectoryService {
       if (current !== undefined && JSON.stringify(current) === JSON.stringify(directory)) return false;
       // New keys of the owner start with new numbers
       if (current?.owner === directory.owner && directory.version <= current.version) throw new OutdatedDirectoryError('The project directory was changed in the meantime');
-      if (current !== undefined && downgraded(current, directory).length > 0) throw new ValidationError('An encrypted project cannot become readable again');
+      if (current !== undefined && downgraded(current, directory).length > 0) throw new ValidationError('An encrypted project cannot become readable again, and a deleted one cannot come back');
       if (current !== undefined && takenBack(current, directory).length > 0) throw new ValidationError('What was decided about a project after a restore stays decided');
+      const deleted = Object.keys(directory.projects).filter((id) => directory.projects[id] === 'deleted' && current?.projects[id] !== 'deleted');
+      if (deleted.some((id) => this.db.getProject(id) !== undefined || this.db.getDeletedProject(id) !== undefined)) throw new ConflictError('This project is still there. It counts as deleted only once it was removed for good');
       for (const [id, decision] of Object.entries(directory.decided ?? {})) {
         const before = current?.decided?.[id];
         if (before?.as === decision.as && before.of === decision.of) continue;
@@ -51,9 +53,12 @@ export class ProjectDirectoryService {
         added.push([decision, id]);
       }
       const { ed25519, mldsa65 } = signature;
+      // Names of projects that are gone must not stay in free pages of the file
+      if (Object.entries(current?.names ?? {}).some(([id, name]) => directory.names?.[id] !== name)) this.db.setSetting('scrub_pending', '1');
       this.db.setSetting(DIRECTORY_SETTING, JSON.stringify({ directory, signature: { ed25519, mldsa65 } }));
       return true;
     });
+    this.db.scrubIfPending();
     if (isNew) this.stored(directory.version);
     for (const [decision, id] of added) this.decided(decision, id);
   }

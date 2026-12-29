@@ -1,9 +1,12 @@
 import { E2eError } from '../e2e/encoding.js';
 import { countParts, Joined, PART_SIZE, partOf, type Part } from '../e2e/parts.js';
 
-/** What large messages may take up in memory: `heldBytes` for all connections together, `sessionBytes` for one of them. */
+/**
+ * What large messages may take up in memory: `heldBytes` for all connections together, `sessionBytes`
+ * for one of them. `requestBytes` holds the largest entry, 64 MiB of blocks and what is signed.
+ */
 export interface PartLimits { readonly requestBytes: number; readonly answerBytes: number; readonly heldBytes: number; readonly sessionBytes: number; readonly lifetime: number }
-export const PART_LIMITS: PartLimits = { requestBytes: 64 * 1024 * 1024, answerBytes: 256 * 1024 * 1024, heldBytes: 512 * 1024 * 1024, sessionBytes: 320 * 1024 * 1024, lifetime: 5 * 60 * 1000 };
+export const PART_LIMITS: PartLimits = { requestBytes: 72 * 1024 * 1024, answerBytes: 256 * 1024 * 1024, heldBytes: 512 * 1024 * 1024, sessionBytes: 320 * 1024 * 1024, lifetime: 5 * 60 * 1000 };
 
 /** Messages of one connection. */
 const MOST_HELD = 16;
@@ -39,7 +42,7 @@ export class HeldParts {
     if (whole !== undefined) this.remove(key);
     else {
       // Only what has arrived counts: announcing much must not take room from others
-      held.bytes += Buffer.byteLength(body as string, 'base64');
+      held.bytes += (body as Buffer).length;
       this.makeRoom(key, session);
     }
     return whole;
@@ -52,7 +55,7 @@ export class HeldParts {
   }
 
   /** The last part ends it. */
-  next(session: string, id: string, index: number): { part: Part; body: string } | undefined {
+  next(session: string, id: string, index: number): { part: Part; body: Buffer } | undefined {
     const key = `${session}/to-client/${id}`;
     const answer = this.touch(key)?.value as Buffer | undefined;
     if (answer === undefined) return undefined;

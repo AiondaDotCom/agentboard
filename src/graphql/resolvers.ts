@@ -4,7 +4,8 @@
 
 import type { AgentboardDB } from '../db/database.js';
 import type { Ticket } from '../types.js';
-import type { StoredEntry } from '../db/e2e-store.js';
+import type { ChainHead } from '../e2e/entry.js';
+import { encodeBody, type StoredEntry } from '../e2e/wire.js';
 import { pubsub, EVENTS } from './pubsub.js';
 
 interface SubscriptionArgs {
@@ -114,8 +115,8 @@ export function createResolvers(db: AgentboardDB): Record<string, unknown> {
           if (!mayRead()) throw new Error('Project not found');
           return pubsub.asyncIterableIterator(EVENTS.ENCRYPTED_ENTRY_ADDED, (payload) => payload['projectId'] === args.projectId && mayRead());
         },
-        resolve: ({ projectId, stored }: { projectId: string; stored: StoredEntry }) => ({
-          projectId, seq: stored.entry.seq, entry: JSON.stringify(stored.entry), contents: JSON.stringify(stored.contents),
+        resolve: ({ projectId, head, stored }: { projectId: string; head: ChainHead; stored: StoredEntry | null }) => ({
+          projectId, ...head, stored: stored === null ? null : encodeBody(stored).toString('base64'),
         }),
       },
     },

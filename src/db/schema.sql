@@ -173,16 +173,20 @@ CREATE TABLE IF NOT EXISTS purged_objects (
   purged_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- End-to-end encrypted projects. Everything about them is in these tables: the
--- signed list of changes, and separately the content, so that content can be
--- removed for good without breaking the list.
-CREATE TABLE IF NOT EXISTS e2e_projects (
+-- End-to-end encrypted projects, format 2. The server knows who wrote an entry and
+-- which blocks belong to it, never what is inside. Every column has to be in the
+-- list of tests/unit/e2e/visible.test.ts. The tables of format 1 (e2e_projects and
+-- others) can still be in old databases. Nothing reads or deletes them.
+CREATE TABLE IF NOT EXISTS sealed_projects (
   id TEXT PRIMARY KEY,
+  format INTEGER NOT NULL,
+  -- Signed by the owner. Has the same form in every format.
+  card TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS e2e_entries (
-  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS sealed_entries (
+  project_id TEXT NOT NULL REFERENCES sealed_projects(id) ON DELETE CASCADE,
   seq INTEGER NOT NULL,
   operation_id TEXT NOT NULL,
   entry TEXT NOT NULL,
@@ -190,32 +194,26 @@ CREATE TABLE IF NOT EXISTS e2e_entries (
   UNIQUE (project_id, operation_id)
 );
 
-CREATE TABLE IF NOT EXISTS e2e_contents (
+-- One row for each block an entry names. Nobody can ask for a single one.
+CREATE TABLE IF NOT EXISTS sealed_blocks (
   project_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  change_index INTEGER NOT NULL,
-  -- Ticket the content belongs to, also for its comments.
-  ticket_id TEXT,
-  -- Envelopes and readable values. NULL after removal for good.
-  content TEXT,
-  PRIMARY KEY (project_id, seq, change_index),
-  FOREIGN KEY (project_id, seq) REFERENCES e2e_entries(project_id, seq) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_e2e_contents_ticket ON e2e_contents(project_id, ticket_id);
-
--- Large encrypted content (HTML of drafts, screenshots). Entries name it by its
--- hash. Removed together with the content of its ticket.
-CREATE TABLE IF NOT EXISTS e2e_files (
-  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+  id TEXT NOT NULL,
   hash TEXT NOT NULL,
-  ticket_id TEXT NOT NULL,
-  envelope TEXT NOT NULL,
-  PRIMARY KEY (project_id, hash)
+  -- Key id of whoever wrote it, for the share of each agent.
+  author TEXT NOT NULL,
+  -- Its place in the history that counts. NULL if only another history has it.
+  seq INTEGER,
+  position INTEGER,
+  -- NULL if it is missing or was removed for good. Which of both, the entries say.
+  data BLOB,
+  PRIMARY KEY (project_id, id, hash)
 );
-CREATE INDEX IF NOT EXISTS idx_e2e_files_ticket ON e2e_files(project_id, ticket_id);
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_place ON sealed_blocks(project_id, seq);
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_author ON sealed_blocks(project_id, author) WHERE data IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sealed_blocks_empty ON sealed_blocks(project_id) WHERE data IS NULL;
 
-CREATE TABLE IF NOT EXISTS e2e_wrapped_keys (
-  project_id TEXT NOT NULL REFERENCES e2e_projects(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS sealed_keys (
+  project_id TEXT NOT NULL REFERENCES sealed_projects(id) ON DELETE CASCADE,
   epoch INTEGER NOT NULL,
   recipient TEXT NOT NULL,
   wrapped TEXT NOT NULL,
@@ -268,25 +266,24 @@ CREATE INDEX IF NOT EXISTS idx_operations_time ON operations(time);
 
 -- After a backup was restored: encrypted projects whose owner has not said yet
 -- which history goes on. They accept nothing but what was lost.
-CREATE TABLE IF NOT EXISTS e2e_restores (
-  project_id TEXT PRIMARY KEY REFERENCES e2e_projects(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS sealed_restores (
+  project_id TEXT PRIMARY KEY REFERENCES sealed_projects(id) ON DELETE CASCADE,
   -- Hash of the entry the owner went back to. Later ones are not added again
   stop_at TEXT
 );
 
--- Signed entries of other histories. Never deleted, only their content.
-CREATE TABLE IF NOT EXISTS e2e_aside (
+-- Signed entries of other histories. Never deleted, only their blocks.
+CREATE TABLE IF NOT EXISTS sealed_aside (
   project_id TEXT NOT NULL,
   hash TEXT NOT NULL,
   seq INTEGER NOT NULL,
   entry TEXT NOT NULL,
-  contents TEXT NOT NULL,
   -- Who has delivered it, if it was an agent, and whether nobody could check it
   agent_id TEXT,
   unchecked INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (project_id, hash)
 );
-CREATE TABLE IF NOT EXISTS e2e_aside_keys (
+CREATE TABLE IF NOT EXISTS sealed_aside_keys (
   project_id TEXT NOT NULL,
   hash TEXT NOT NULL,
   wrapped TEXT NOT NULL,

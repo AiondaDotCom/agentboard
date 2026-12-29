@@ -48,8 +48,8 @@ export class StrangerMessages {
     return release;
   }
 
-  parser(limit: number): RequestHandler {
-    const parse = express.json({ limit });
+  parser(limit: number, bodies: (options: { limit: number }) => RequestHandler = express.json): RequestHandler {
+    const parse = bodies({ limit });
     return (req, res, next) => {
       const release = this.hold(req.ip, limit, () => { req.socket.destroy(); });
       parse(req, res, (error) => {
