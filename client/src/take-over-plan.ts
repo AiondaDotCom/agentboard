@@ -5,7 +5,8 @@ import type { ColumnDef } from '../../src/types.js';
 import { ownValue } from './own-value.js';
 import { message, type Message } from './message.js';
 import { textOf, type Project } from './project.js';
-import { isTooMuch, MAX_TEXT } from './size.js';
+import { isTooMuch } from '../../src/e2e/size.js';
+import { MAX_TEXT } from './size.js';
 import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, readOrigin, type Names, type PlannedItem } from './take-over-attachments.js';
 
 /** What a readable project becomes in the encrypted one. Only calculates. */

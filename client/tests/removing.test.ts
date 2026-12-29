@@ -3,6 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileRef } from '../../src/e2e/board.js';
 import { entryHash, signEntry, type Admin, type Entry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
+import { blockHash } from '../../src/e2e/block.js';
+import { newKey } from '../../src/e2e/cipher.js';
+import { generateKeyPair, type KeyPair } from '../../src/e2e/keys.js';
+import { pack } from '../../src/e2e/payload.js';
+import { wrapProjectKey } from '../../src/e2e/wrapped-key.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { saveDraft } from '../src/attachments.js';
 import { Chain } from '../src/chain.js';
@@ -88,6 +93,34 @@ describe('removing for good', () => {
     expect(onServer(aside)).toEqual([]);
     // Whoever never saw that history accepts the order as well
     expect((await new Workspace(owner.identity, server.store('new')).open(id)).state.tickets.size).toBe(0);
+  });
+
+  it('never believes the server which blocks belong to the ticket', async () => {
+    const hermes = await server.agent(owner, 'Hermes', [id]);
+    const project = await owner.open(id);
+    const kept = await project.createTicket({ title: 'Precious', description: 'The only copy' });
+    const spam = await (await hermes.open(id)).createTicket({ title: 'Spam' });
+    await project.sync();
+    const victims = contentOf(project, ({ objectId }) => objectId === kept);
+    expect(victims).toHaveLength(1);
+    // Entries that say these blocks belong to the other ticket: from a stranger, and from a member
+    const key = newKey();
+    const forge = (author: KeyPair, block: string): StoredEntry => {
+      const packed = pack([{ head: { kind: 'comment.create', objectId: randomUUID(), parentId: spam }, content: { body: 'x' } }], { projectId: id, epoch: 1 }, key);
+      const blocks = packed.map(({ id: own, data }, index) => ({ id: index === 0 ? own : block, hash: blockHash(data) }));
+      return { entry: signEntry({ seq: 1, hash: 'ab'.repeat(32) }, { projectId: id, epoch: 1, time: 1, operationId: randomUUID(), blocks }, author), blocks: [packed[0]?.data as Buffer, null] };
+    };
+    const unknown = 'e'.repeat(64);
+    const entries = [forge(generateKeyPair(), victims[0] as string), forge(hermes.identity.keys, victims[0] as string), forge(generateKeyPair(), unknown)];
+    server.tamper = (req, answer): unknown => (req.path.endsWith('/aside') ? { ...answer as object, next: null, entries, keys: [wrapProjectKey(key, id, 1, owner.identity.owner)] } : answer);
+    await project.deleteTicket(spam);
+    await project.purgeTicket(spam, project.state.tickets.get(spam)?.deleted as never);
+    server.tamper = undefined;
+    const removed = project.entries.at(-1)?.admin?.remove?.blocks ?? [];
+    expect(removed).toHaveLength(1);
+    expect(removed).not.toContain(unknown);
+    expect(blocksLeft(owner.store, id, victims)).toEqual(victims);
+    expect((await again().open(id)).state.tickets.get(kept)?.texts['description']).toBe('The only copy');
   });
 
   it('never takes the head of an entry that counts, and the alarm stays', async () => {

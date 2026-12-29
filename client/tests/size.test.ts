@@ -6,7 +6,8 @@ import { BLOCK_CAPACITY, MAX_BLOCKS, paddedCount } from '../../src/e2e/block.js'
 import type { BoardState } from '../../src/e2e/board.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import type { Project, Workspace } from '../src/project.js';
-import { blocksOf, checkSize, isGrowing, isTooLarge, isTooMuch, MAX_TEXT } from '../src/size.js';
+import { blocksOf, isFull, isGrowing, isTooMuch } from '../../src/e2e/size.js';
+import { checkSize, MAX_TEXT } from '../src/size.js';
 import { TestServer } from './server.js';
 
 let server: TestServer;
@@ -38,8 +39,11 @@ describe('the size of a board', () => {
   it('stops new content before nobody could finish a restore any more, but not moving and deleting', async () => {
     const id = await project.createTicket({ title: 'T' });
     const { state } = project;
-    const full = boardWith(8000);
-    expect(isTooLarge(full)).toBe(true);
+    const full = boardWith(7850);
+    expect(isFull(state, full, [{ kind: 'ticket.create', objectId: id }])).toBe(true);
+    expect(isFull(state, full, [{ kind: 'ticket.update', objectId: id, content: { column: 'done' } }])).toBe(true);
+    // Room for work with what is there
+    expect(isFull(state, boardWith(7400), [{ kind: 'ticket.update', objectId: id, content: { column: 'done' } }])).toBe(false);
     expect(isTooMuch([...full.tickets.values()])).toBe(true);
     expect(isTooMuch([...state.tickets.values()])).toBe(false);
     (project as unknown as { current: BoardState }).current = { ...state, tickets: new Map([...state.tickets, ...full.tickets]) };
@@ -50,7 +54,7 @@ describe('the size of a board', () => {
   });
 
   it('counts only what adds something', () => {
-    const change = (kind: string, content?: Record<string, unknown>): boolean => isGrowing([{ head: { kind }, ...(content === undefined ? {} : { content }) }]);
+    const change = (kind: string, content?: Record<string, unknown>): boolean => isGrowing([{ kind, ...(content === undefined ? {} : { content }) }]);
     expect([change('ticket.create', {}), change('ticket.update', { title: 'x' }), change('comment.create', {})]).toEqual([true, true, true]);
     expect([change('ticket.update', { column: 'done' }), change('ticket.delete'), change('ticket.restore')]).toEqual([false, false, false]);
   });

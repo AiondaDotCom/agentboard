@@ -1,6 +1,7 @@
 import type { AccessState } from '../../src/e2e/access.js';
 import type { BoardState } from '../../src/e2e/board.js';
-import { entryHash, parseEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
+import { entryHash, isEntrySigned, parseEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
+import { keyId } from '../../src/e2e/keys.js';
 import { wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { type Api, ServerError } from './api.js';
@@ -181,11 +182,18 @@ export class Past {
     if (gone.size > 0) this.store.removeBlocks(this.id, aside, (id) => gone.has(id));
   }
 
-  /** The blocks with content of one ticket in other histories, `given` by the server. It refuses ids it never heard of. */
-  blocksOfTicket(id: string, given: readonly StoredEntry[], keys: readonly WrappedKey[]): string[] {
+  /**
+   * The blocks with content of one ticket in other histories, `given` by the server. Only entries of the
+   * owner or of somebody the owner has made a member there: anybody can write one that names foreign blocks.
+   */
+  blocksOfTicket(id: string, given: readonly StoredEntry[], keys: readonly WrappedKey[], { authors }: Pick<AccessState, 'authors'>): string[] {
+    const owners = [this.identity.owner, ...[...authors.values()].filter(({ agentId }) => agentId === null).map((author) => author.keys)];
+    const listed = given.filter(({ entry }) => owners.some((owner) => isEntrySigned(entry, owner))).flatMap(({ entry }) => entry.admin?.access?.members ?? []);
+    const writers = new Map([...owners, ...[...authors.values(), ...listed].map((author) => author.keys)].map((each) => [keyId(each), each]));
+    const isGenuine = ({ entry }: StoredEntry): boolean => { const writer = writers.get(entry.author); return writer !== undefined && isEntrySigned(entry, writer); };
     const every = openKeys(this.id, [...keys, ...this.keys()], this.identity);
     const there = new Set(given.map(({ entry }) => entryHash(entry)));
-    return [...given, ...this.aside().filter((entry) => there.has(entryHash(entry))).map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].flatMap((stored) => blocksOfTickets(openAny(stored, every))
+    return [...given, ...this.aside().filter((entry) => there.has(entryHash(entry))).map((entry) => ({ entry, blocks: this.store.blocks(this.id, { entry }) }))].filter(isGenuine).flatMap((stored) => blocksOfTickets(openAny(stored, every))
       .flatMap(([block, ticket]) => (ticket === id ? [block] : [])));
   }
 

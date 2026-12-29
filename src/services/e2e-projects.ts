@@ -241,7 +241,8 @@ export class E2eProjectService {
     if (!Number.isSafeInteger(after) || after < 0) throw new ValidationError('Invalid "after" value');
     // Everyone keeps those of the owner as well: after a restore, nobody else could bring them back
     const own = [...(actor === 'person' ? [] : state.members.filter((member) => member.agentId === actor.agentId).map((member) => keyId(member.keys))), keyId(state.owner)];
-    return { entries: this.db.e2e.entries(projectId, after), keys: own.flatMap((id) => this.db.e2e.wrappedKeys(projectId, id)), head: state.head };
+    // One that was replaced since would only look forged
+    return { entries: this.db.e2e.entries(projectId, after), keys: own.flatMap((id) => this.db.e2e.wrappedKeys(projectId, id)).filter(isExpectedIn(state)), head: state.head };
   }
 
   /** Read from the chain of the new project only. A rejected takeover leaves no trace on the old one. */
@@ -335,6 +336,8 @@ export class E2eProjectService {
     if (Math.abs(Date.now() - entry.time) > MAX_CLOCK_DIFFERENCE) throw new ValidationError('The clock of this computer differs by more than five minutes from the server');
 
     const next = checked(() => this.apply(state, entry));
+    // Also if the owner went back to a history without that order. The change to new keys only comes before it
+    if (!isChange && !next.purged && this.goneIn(projectId)(EVERYTHING)) throw new ConflictError('This project was removed for good. Nothing can be added to it any more');
     checked(() => {
       checkBlocks(entry, blocks);
       // Also not one that was removed, or that only another history has
@@ -425,11 +428,10 @@ export class E2eProjectService {
   }
 
   /** What neither the server nor any delivered copy has. */
-  missingParts({ projectId, purged, removed, lost, lostEpochs, owner, epoch: last, wrappedKeys }: AccessState): Missing {
+  missingParts(state: AccessState): Missing {
+    const { projectId, purged, removed, lost, lostEpochs, owner, epoch: last } = state;
     if (purged) return { blocks: [], epochs: [] };
-    // A key the owner has replaced since does not count
-    const isExpected = (key: WrappedKey): boolean => wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key);
-    const own = new Set(this.db.e2e.wrappedKeys(projectId, keyId(owner)).filter(isExpected).map(({ epoch }) => epoch));
+    const own = new Set(this.db.e2e.wrappedKeys(projectId, keyId(owner)).filter(isExpectedIn(state)).map(({ epoch }) => epoch));
     return {
       blocks: this.db.e2e.emptyBlocks(projectId).filter(({ id }) => !removed.has(id) && !lost.has(id)),
       epochs: Array.from({ length: last }, (_, index) => index + 1).filter((epoch) => !own.has(epoch) && !lostEpochs.has(epoch)),
@@ -479,7 +481,7 @@ export class E2eProjectService {
       while (first !== undefined && first.seq > 1) first = this.db.restores.asideAt(projectId, first.prev);
       return first !== undefined;
     };
-    const isNamed = (entry: Entry): boolean => number > (entry.admin?.close?.number as number) && (dropped.some(({ hash }) => hash === entryHash(entry)) || isApart(entry));
+    const isNamed = (entry: Entry): boolean => number > (entry.admin?.close?.number as number) && (dropped.some((other) => other.hash === entryHash(entry) && other.number === entry.admin?.close?.number) || isApart(entry));
     const isShared = ({ common }: Closing['dropped'][number]): boolean => {
       const entry = this.db.e2e.entryAt(projectId, common.seq);
       return entry !== undefined && entryHash(entry) === common.hash;
@@ -634,14 +636,17 @@ export class E2eProjectService {
   }
 
   /** The state after an entry that continues the stored history. */
-  apply(state: AccessState, entry: Entry, owner = this.requireOwner()): AccessState {
+  apply(state: AccessState, entry: Entry, owner = this.requireOwner(), isVerified = false): AccessState {
     const line: OwnerKeys = [owner, ...this.formerOwners()];
     return applyAccess(state, entry, line, (id) => {
       const place = this.db.e2e.placeOf(state.projectId, id);
       return place !== undefined && place.seq < entry.seq ? place : undefined;
-    });
+    }, isVerified);
   }
 }
+
+/** Whether the owner still uses this wrapped key: it was not replaced since. */
+const isExpectedIn = ({ wrappedKeys }: AccessState) => (key: WrappedKey): boolean => wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key);
 
 /** In the list of removed blocks: the whole project. */
 const EVERYTHING = '*';

@@ -6,6 +6,7 @@ import { signCard, type Member } from '../../../src/e2e/entry.js';
 import { applyEntry, buildBoard, openEntry, stateChanges, type Step } from '../../../src/e2e/history.js';
 import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
 import type { PackedChange } from '../../../src/e2e/payload.js';
+import { isTooMuch } from '../../../src/e2e/size.js';
 import type { StoredEntry } from '../../../src/e2e/wire.js';
 import { change, World } from './world.js';
 
@@ -22,6 +23,23 @@ const remove = (id: string): PackedChange => change('ticket.delete', id);
 /** What everyone has to agree on. */
 const shown = ({ columns, texts, tickets, usedIds, refused, deleted, purged }: BoardState): unknown => ({ columns, texts, tickets: [...tickets], usedIds: [...usedIds].sort(), refused: [...refused.keys()], deleted, purged });
 const without = (state: BoardState, id: string): BoardState => ({ ...state, tickets: new Map([...state.tickets].filter(([each]) => each !== id)) });
+
+it('a member cannot make the board so large that nobody could write it down any more', () => {
+  const world = new World(owner).start(MEMBERS);
+  const fill = (index: number, size: number, author = hermes): string | undefined => {
+    world.write(author, { changes: [ticket(`ticket-000${String(index)}`, { description: 'x'.repeat(size) })] });
+    return world.refusal;
+  };
+  const large = 14 * 1024 * 1024;
+  expect([1, 2, 3, 4].map((index) => fill(index, large))).toEqual([undefined, undefined, undefined, undefined]);
+  expect(fill(5, large)).toMatch(/This project is full/);
+  expect(world.board.tickets.size).toBe(4);
+  // What is there can still be worked on and tidied up
+  world.write(iris, { changes: [update(T1, { column: 'doing' }), remove(T2)] });
+  expect(world.refusal).toBeUndefined();
+  expect(fill(6, large, owner)).toMatch(/This project is full/);
+  expect([isTooMuch([...world.board.tickets.values()]), isTooMuch(Array(5).fill({ text: 'x'.repeat(large) }))]).toEqual([false, true]);
+});
 
 describe('after removing a ticket for good', () => {
   it('the others stay exactly as they were, even if they depended on it', () => {
@@ -166,6 +184,21 @@ describe('a takeover', () => {
     expect(world.board.tickets.size).toBe(0);
   });
 
+  it('names what was lost of it, and forgets everything once it is rejected', () => {
+    const world = start();
+    world.write(owner, { changes: items.slice(1, 2) });
+    world.write(owner, { changes: items.slice(2, 3) });
+    const part = world.stored[1]?.entry.blocks.map(({ id }) => id) ?? [];
+    release(world);
+    world.lose((id) => part.includes(id));
+    expect([...world.board.gaps]).toEqual([2]);
+    expect([...world.board.tickets.keys()]).toEqual([T3]);
+    const other = start();
+    other.write(owner, { changes: items });
+    other.write(owner, { admin: { takeover: { step: 'reject' } } });
+    expect(other.board.pending).toEqual([]);
+  });
+
   it('needs its origin', () => {
     expect(new World(owner).start([], { takeover: { step: 'start', source: 'readable' } }).refusal).toMatch(/needs its origin/);
   });
@@ -228,6 +261,15 @@ describe('the board as the owner writes it down', () => {
       world.write(hermes, { changes: [ticket(id)] });
       expect(world.refusal).toMatch(/already used/);
     }
+  });
+
+  it('works for a project whose id does not look like that of a ticket', () => {
+    const world = new World(owner);
+    Object.assign(world, { projectId: 'Board_001', access: { ...world.access, projectId: 'Board_001' } });
+    world.start(MEMBERS).write(hermes, { changes: [ticket(T1)] });
+    world.close(world.board, MEMBERS);
+    expect(world.board).toMatchObject({ stuck: null });
+    expect(world.board.tickets.size).toBe(1);
   });
 
   it('names its own project', () => {

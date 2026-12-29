@@ -248,6 +248,7 @@ describe('takeover', () => {
     const interrupted = start().add({ admin: { close: close(1), access: accessFor([], [2]) }, epoch: 2 });
     expect(interrupted.state.takeover?.interrupted).toBe(true);
     expect(() => interrupted.add({ admin: { takeover: { step: 'release' } } })).toThrow('only be rejected');
+    expect(() => interrupted.add({ admin: { remove: { blocks: [id()], rejected: [] } }, blocks: refs(), epoch: 2 })).toThrow('only be rejected');
     interrupted.add({ admin: { takeover: { step: 'reject' } } });
     const dropped = [{ number: 1, hash: id(), common: { seq: 1, hash: chain.state.head.hash } }];
     chain.add({ admin: { close: close(2, { dropped }), access: accessFor([], [2]) }, epoch: 2 });

@@ -584,7 +584,8 @@ export class Restore {
       if (closing !== undefined && !dropped.has(entryHash(entry)) && this.isFromOwner(entry)) dropped.set(entryHash(entry), { number: closing.number, hash: entryHash(entry), common });
     };
     const commons = complete.map((entries) => commonOf(entries, main));
-    complete.forEach((entries, index) => { for (const entry of entries.slice(commons[index])) add(entry, headOf(main, commons[index])); });
+    // Another beginning has nothing in common that could be named. Only its number is used up
+    complete.forEach((entries, index) => { const common = commons[index] as number; if (common > 0) for (const entry of entries.slice(common)) add(entry, headOf(main, common)); });
     for (const piece of pieces) {
       const split = splits.get(piece) ?? 1;
       if (split > 0) for (const { entry } of piece) add(entry, headOf(main, split));

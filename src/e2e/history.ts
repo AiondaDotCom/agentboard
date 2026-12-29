@@ -8,6 +8,7 @@ import { entryHash, isBoardWritten, type Entry } from './entry.js';
 import { isBlockId } from './block.js';
 import type { PublicKeys } from './keys.js';
 import { MissingHeadError, unpack, type OpenedChange, type PackedChange } from './payload.js';
+import { isFull } from './size.js';
 import type { StoredEntry } from './wire.js';
 
 /**
@@ -41,6 +42,8 @@ const changesOf = ({ entry, content }: OpenedEntry): Change[] => {
   rule('changes' in content, 'invalid', 'broken' in content ? content.broken : '');
   return content.changes.map((change) => parseChange(change, entry.seq, entry.epoch));
 };
+
+const FULL = 'This project is full: its board would not fit into one entry any more, and after a restored backup nobody could go on with it. Delete old tickets for good, or continue in a new project';
 
 /** Takes back what a change did before it failed. A change deletes at most as its last step, so the order stays. */
 class Undoable extends Map<string, BoardTicket> {
@@ -89,6 +92,7 @@ function applyStrictly(state: BoardState, changes: readonly Change[], entry: Ent
   const draft = draftOf(state);
   for (const change of changes) applyChange({ draft, change, mark, isTakenOver: false }, isOwner);
   checkGroups(draft);
+  rule(!isFull(state, draft, changes), 'invalid', FULL);
   return draft;
 }
 
@@ -211,7 +215,7 @@ function applyState(before: BoardState, changes: readonly Change[], mark: Mark):
     rule(filesOf(ticket).every(({ seq }) => seq < mark.seq), 'invalid', 'A file must belong to an earlier entry');
   }
   const ids = [before.projectId, ...[...draft.tickets.values()].flatMap(idsOf)];
-  rule(ids.every(isObjectId) && new Set(ids).size === ids.length, 'invalid', 'An id is used twice');
+  rule(ids.slice(1).every(isObjectId) && new Set(ids).size === ids.length, 'invalid', 'An id is used twice');
   draft.usedIds = new Set([...usedIds, ...ids]);
   checkGroups(draft);
   return draft;
@@ -231,7 +235,8 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
   const { entry, content } = opened;
   const { admin = {}, seq } = entry;
   const mark = markOf(entry);
-  const before: BoardState = { ...state, ...access };
+  // What a rejected takeover contained never counts any more
+  const before: BoardState = { ...state, ...access, ...(access.takeover?.status === 'rejected' ? { pending: [] } : {}) };
   if (access.purged) return { ...emptyBoard(state.projectId, state.owner), ...access };
   if (state.stuck !== null && !isBoardWritten(entry)) return before;
   // Rules this version does not know could mean anything. Members and deletions still count
@@ -247,7 +252,7 @@ export function applyEntry(state: BoardState, access: AccessState, opened: Opene
     if (isBoardWritten(entry)) next = applyState(before, changes, mark);
     else if (seq === 1) next = createProject(before, changes, mark, access.takeover !== null);
     else if (admin.takeover?.step === 'release') next = releaseTakeover(before, mark);
-    else if (isRunning) next = { ...before, pending: [...before.pending, ...changes] };
+    else if (isRunning) next = { ...next, pending: [...before.pending, ...changes] };
     else if (content !== 'gone') next = isSettled ? applySettled(before, changes, entry, mark, isOwner) : applyStrictly(before, changes, entry, mark, isOwner);
   } catch (error) {
     if (isOwn) throw error;

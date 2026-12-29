@@ -158,6 +158,14 @@ export class RestoreStore {
     return new Map(rows.map(({ hash, entry }) => [hash, JSON.parse(entry) as Entry]));
   }
 
+  /** Hashes of the same, by the agent that has sent them. */
+  uncheckedBy(projectId: string): Map<string, string[]> {
+    const rows = this.db.prepare('SELECT hash, agent_id AS agentId FROM sealed_aside WHERE project_id = ? AND unchecked = 1 ORDER BY agent_id, seq').all(projectId) as { hash: string; agentId: string }[];
+    const senders = new Map<string, string[]>();
+    for (const { hash, agentId } of rows) senders.set(agentId, [...senders.get(agentId) ?? [], hash]);
+    return senders;
+  }
+
   setChecked(projectId: string, hash: string): void {
     this.db.prepare('UPDATE sealed_aside SET unchecked = 0 WHERE project_id = ? AND hash = ?').run(projectId, hash);
   }

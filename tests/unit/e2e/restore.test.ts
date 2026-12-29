@@ -101,7 +101,11 @@ const deliver = async (given: readonly Delivered[], headers: object = person, mo
   entries: given.map(({ entry, blocks }) => ({ entry, blocks })), keys: given.flatMap(({ keys = [] }) => keys), ...more,
 });
 const close = async (options?: Parameters<SealedForge['closing']>[1]): Promise<Answer> => post(forge.closing((await status()).set, options));
-const choose = async (hash: string): Promise<Answer> => send('put', `/restore${project('/choice')}`, person, { hash });
+/** After looking at the project. */
+const choose = async (hash: string): Promise<Answer> => {
+  const { set, projects } = await status();
+  return send('put', `/restore${project('/choice')}`, person, { hash, set, head: projects.find(({ id }) => id === forge.projectId)?.head?.hash ?? '' });
+};
 /** The same project at an earlier point, to write another history. */
 const forkAt = (seq: number): SealedForge => {
   const fork = new SealedForge(owner, forge.projectId);
@@ -693,7 +697,7 @@ describe('different histories', () => {
     expect(await statusOf()).toMatchObject({ open: true, aside: 2, closing: 0, missing: NO_GAPS });
     expect(blocksAt(2)).toEqual([shared.blocks[0], null]);
     expect((await choose(chosen.hash)).body).toEqual({ head: chosen });
-    expect((await send('put', '/restore/projects/project-unknown/choice', person, { hash: 'x' })).status).toBe(404);
+    expect((await send('put', '/restore/projects/project-unknown/choice', person, { hash: 'x', set: 'x', head: '' })).status).toBe(404);
 
     // It is gone here too now, and the owner says so
     const [gone] = idsOf(shared).slice(1) as [string];
@@ -1080,13 +1084,67 @@ describe('limits for agents', () => {
     try { expect(await isKept(branch(forkAt(1), 1))).toBe(200); } finally { vi.useRealTimers(); }
   });
 
-  it('keeps only so many states of other histories in memory', async () => {
+  it('keeps only so many states of other histories in memory, and for each agent its own', async () => {
     await write(iris);
-    service.restore['known'].clear();
-    for (let index = 0; index < 60; index++) service.restore['known'].set(`x${String(index)}`, forge.state);
+    expect((await deliver(branch(forkAt(1), 1), as(agents.hermes))).status).toBe(200);
+    const { known } = service.restore as unknown as { known: Map<string, Map<string, unknown>> };
+    const [own] = [...known.values()] as [Map<string, unknown>];
+    for (let index = 0; index < 60; index++) own.set(`x${String(index)}`, forge.state);
+    const other = forkAt(1).do(iris);
+    expect((await deliver([{ entry: other.entry, blocks: [null, null] }], as(agents.iris))).status).toBe(200);
+    expect([known.size, own.size]).toEqual([2, 62]);
     expect(await isKept(branch(forkAt(1), 1))).toBe(200);
-    expect(service.restore['known'].size).toBe(50);
-    expect(service.restore['known'].has('x0')).toBe(false);
+    expect([own.size, own.has('x0'), own.has('x59')]).toEqual([25, false, true]);
+  });
+
+  it('Prüfaufwand eines anderen Agenten: is not counted for whoever brings what was missing', async () => {
+    await write(iris);
+    await write(iris);
+    backup();
+    const lost = [await write(iris), await write(iris)];
+    restore();
+    await confirm();
+    const [checker, honest] = [service.reactivateAgent(agents.hermes.id), service.reactivateAgent(agents.iris.id)];
+    for (const { id } of [checker, honest]) await send('put', `/restore/checks/${id}`, person, { projects: [forge.projectId] });
+    const waiting = after(forge.state.head, forge.sign(hermes), generateKeyPair());
+    expect((await deliver([waiting], as(checker))).status).toBe(200);
+    const checked = new Map([[checker.id, 5000]]);
+    service.restore['checkedAgain'] = { minute: Math.floor(Date.now() / 60_000), entries: checked };
+    expect((await deliver(lost, as(honest))).body).toMatchObject({ head: { seq: 5 } });
+    expect(checked.get(honest.id)).toBeUndefined();
+    expect((await statusOf()).aside).toBe(0);
+  });
+
+  it('Nachprüfung zu teuer: what waits stays there, and the honest delivery is kept', async () => {
+    await write(iris);
+    await restoreNow();
+    const [checker, honest] = [service.reactivateAgent(agents.hermes.id), service.reactivateAgent(agents.iris.id)];
+    for (const { id } of [checker, honest]) await send('put', `/restore/checks/${id}`, person, { projects: [forge.projectId] });
+    const fork = forkAt(1);
+    const [second, third] = [fork.do(iris), fork.do(hermes)];
+    await deliver([third], as(checker));
+    service.restore['checkedAgain'] = { minute: Math.floor(Date.now() / 60_000), entries: new Map([[checker.id, 5000]]) };
+    expect((await deliver([second], as(honest))).status).toBe(200);
+    expect(db.restores.unchecked(forge.projectId).size).toBe(1);
+    const failure = new Error('disk full');
+    vi.spyOn(db.restores, 'asideAt').mockImplementation((_id, hash) => { if (hash === third.entry.prev) throw failure; return undefined; });
+    expect((await deliver([forkAt(1).sign(iris)], as(honest))).status).toBe(500);
+    vi.restoreAllMocks();
+    // The owner is never held up
+    expect((await deliver([second])).status).toBe(200);
+    expect(db.restores.unchecked(forge.projectId).size).toBe(0);
+  });
+
+  it('Blöcke zuerst unter fremdem Namen genannt: count for whoever has really written them', async () => {
+    await write(iris);
+    await restoreNow();
+    const checker = service.reactivateAgent(agents.hermes.id);
+    await send('put', `/restore/checks/${checker.id}`, person, { projects: [forge.projectId] });
+    const real = forge.do(hermes);
+    const helper = { entry: signEntry(forge.state.head, { projectId: forge.projectId, epoch: 1, time: 1, operationId: randomUUID(), blocks: real.entry.blocks }, generateKeyPair()), blocks: real.blocks };
+    await deliver([helper], as(checker));
+    expect((await deliver([real], as(checker))).body).toMatchObject({ head: { seq: 3 } });
+    expect(db.e2e.countBlocks(forge.projectId, keyId(hermes.publicKeys))).toBe(2);
   });
 
   it('Mehr fehlende Blöcke als in eine Antwort passen: the rest follows after the last one', async () => {
@@ -1212,6 +1270,38 @@ describe('order and repetition', () => {
     expect(await statusOf()).toMatchObject({ head: { seq: 5 }, aside: 1 });
   });
 
+  it.each(['at once', 'one after the other'])('Abschluss kommt zurück, der Nachfolger ohne Inhalt: waits aside until it is complete, and locks nothing (%s)', async (way) => {
+    await restoreNow();
+    backup();
+    await must(forge.closing((await status()).set));
+    const list = await must(forge.membership([]));
+    const later = await write(owner);
+    putBack();
+    start();
+    const [first, closing] = forge.sent as [Submission, Submission];
+    const empty = { entry: later.entry, blocks: [null, null] };
+    // The list names a key that does not come either
+    const parts = [[first, closing], [{ entry: list.entry, blocks: [] }, empty]];
+    for (const part of way === 'at once' ? [parts.flat()] : parts) await deliver(part);
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 2 }, aside: 2, missing: NO_GAPS });
+    await deliver([], person, { keys: list.keys });
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 3 }, aside: 1 });
+    await deliver([later]);
+    expect(await statusOf()).toMatchObject({ open: false, head: { seq: 4 }, aside: 0, missing: NO_GAPS });
+  });
+
+  it('Lieferung abgebrochen: nothing of it helps to check a later one', async () => {
+    await write(hermes);
+    await restoreNow();
+    const checker = service.reactivateAgent(agents.hermes.id);
+    await send('put', `/restore/checks/${checker.id}`, person, { projects: [forge.projectId] });
+    const forks = Array.from({ length: 21 }, () => { const fork = forkAt(1); return { fork, entry: fork.do(hermes) }; });
+    expect((await deliver(forks.map(({ entry }) => entry), as(checker))).status).toBe(409);
+    expect((await statusOf()).aside).toBe(0);
+    expect((await deliver([forks[0]?.fork.sign(hermes) as Submission], as(checker))).status).toBe(200);
+    expect(db.restores.asideFrom(forge.projectId, checker.id)).toMatchObject({ entries: 1, unchecked: 1 });
+  });
+
   it('Abschluss kommt mit späterer Mitgliederliste auf einmal zurück: ends the check access as well', async () => {
     await restoreNow();
     backup();
@@ -1232,6 +1322,7 @@ describe('order and repetition', () => {
     const first = entryHash((forge.sent[0] as Submission).entry);
     const wish = { hash: first, set, head: forge.state.head.hash };
     const pick = async (body: object): Promise<Answer> => send('put', `/restore${project('/choice')}`, person, body);
+    for (const incomplete of [{ hash: first }, { hash: first, set }, { hash: first, head: wish.head }]) expect((await pick(incomplete)).status).toBe(400);
     expect((await pick({ ...wish, set: 'other' })).status).toBe(409);
     expect((await pick({ ...wish, head: 'other' })).status).toBe(409);
     expect((await pick(wish)).body).toEqual({ head: { seq: 1, hash: first } });
@@ -1251,7 +1342,7 @@ describe('order and repetition', () => {
     const [a, b] = [forge.creation(members()), forge.creation(members())];
     expect((await deliver([a, b])).body).toMatchObject({ head: { seq: 0 } });
     expect(await statusOf(id)).toMatchObject({ open: true, head: null, aside: 2, missing: NO_GAPS });
-    const pick = { hash: entryHash(a.entry), head: '' };
+    const pick = { hash: entryHash(a.entry), head: '', set: (await status()).set };
     expect((await send('put', `/restore/projects/${id}/choice`, person, pick)).body).toMatchObject({ head: { seq: 1 } });
     expect((await send('get', '/projects', person)).body).toContainEqual(expect.objectContaining({ id, head: { seq: 1, hash: pick.hash } }));
     expect(await statusOf(id)).toMatchObject({ open: true, aside: 1 });
@@ -1297,6 +1388,8 @@ describe('what is there and what is not', () => {
     expect(blocksAt(2)).toEqual([null, null]);
     expect([...db.e2e.wrappedKeys(forge.projectId), ...db.restores.keys(forge.projectId)]).toEqual([]);
     forge = fork;
+    // It must not go on as if nothing had happened
+    expect((await send('post', entries(), person, forge.closing((await status()).set, { lostEpochs: [1], remove: forge.sent.flatMap(idsOf) }))).body.error).toMatch(/removed for good/);
     expect((await close({ purge: true })).status).toBe(200);
     expect(db.e2e.isBlockKnown(forge.projectId, idsOf(added)[0] as string)).toBe(true);
   });
@@ -1315,6 +1408,22 @@ describe('what is there and what is not', () => {
     expect(blocksAt(2)).toEqual(added.blocks);
   });
 
+  it('Zeilen für Blöcke im Backup fehlen oder sind falsch: the signed entries say which ones there are', async () => {
+    const added = await write(hermes);
+    const fork = forkAt(1);
+    const other = fork.do(hermes);
+    const [first, second] = idsOf(added);
+    await restoreNow();
+    await deliver([other]);
+    sql('DELETE FROM sealed_blocks WHERE id IN (?, ?)', first, idsOf(other)[0]);
+    sql('UPDATE sealed_blocks SET hash = ? WHERE id = ?', 'a'.repeat(64), second);
+    await restoreNow();
+    expect((await statusOf()).missing.blocks).toEqual([{ id: first, seq: 2, index: 0 }, { id: second, seq: 2, index: 1 }]);
+    expect((await deliver([added, other])).body).toMatchObject({ wanted: [] });
+    expect(blocksAt(2)).toEqual(added.blocks);
+    expect((await statusOf()).missing).toEqual(NO_GAPS);
+  });
+
   it('Eingepackter Schlüssel überholt: the epoch counts as missing until the right one is there', async () => {
     await write(hermes);
     backup();
@@ -1323,7 +1432,10 @@ describe('what is there and what is not', () => {
     await confirm();
     await deliver([{ entry: list.entry, blocks: [] }]);
     expect(await statusOf()).toMatchObject({ head: { seq: 3 }, missing: { epochs: [1] } });
+    // The old one would look like a forgery to a new computer
+    expect((await send('get', `${entries()}?after=0`, person)).body.keys).toEqual([]);
     await deliver([], person, { keys: list.keys });
+    expect((await send('get', `${entries()}?after=0`, person)).body.keys).toHaveLength(1);
     expect((await statusOf()).missing).toEqual(NO_GAPS);
   });
 
@@ -1345,6 +1457,7 @@ describe('what is there and what is not', () => {
     expect((await close()).body.error).toMatch(/does not name/);
     expect((await close({ number: 4 })).body.error).toMatch(/does not name/);
     expect((await close({ number: 4, dropped: [{ number: 3, hash, common: { seq: 1, hash } }] })).body.error).toMatch(/does not name/);
+    expect((await close({ number: 4, dropped: [{ number: 2, hash, common }] })).body.error).toMatch(/does not name/);
     expect((await close({ number: 4, dropped: [{ number: 3, hash, common }] })).status).toBe(200);
   });
 

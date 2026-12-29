@@ -78,11 +78,24 @@ export class E2eStore {
 
   /** Blocks that are known already, from another history, only get their place. */
   addEntry(entry: Entry, blocks: readonly (Buffer | null)[]): void {
-    const { projectId, seq, operationId, author } = entry;
+    const { projectId, seq, operationId } = entry;
     this.db.prepare('INSERT INTO sealed_entries (project_id, seq, operation_id, entry) VALUES (?, ?, ?, ?)').run(projectId, seq, operationId, JSON.stringify(entry));
+    this.placeBlocks(entry, blocks);
+  }
+
+  private placeBlocks({ projectId, seq, author, blocks: refs }: Entry, blocks: readonly (Buffer | null)[]): void {
     const insert = this.db.prepare(`INSERT INTO sealed_blocks (project_id, id, hash, author, seq, position, data) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT DO UPDATE SET seq = excluded.seq, position = excluded.position, data = COALESCE(data, excluded.data)`);
-    entry.blocks.forEach(({ id, hash }, index) => { insert.run(projectId, id, hash, author, seq, index, blocks[index] ?? null); });
+      ON CONFLICT DO UPDATE SET author = excluded.author, seq = excluded.seq, position = excluded.position, data = COALESCE(data, excluded.data)`);
+    refs.forEach(({ id, hash }, index) => { insert.run(projectId, id, hash, author, seq, index, blocks[index] ?? null); });
+  }
+
+  /** The signed entries say which blocks there are and what they contain, not the rows of a backup. */
+  renewPlaces(projectId: string, others: Iterable<Entry>): void {
+    this.db.prepare('DELETE FROM sealed_blocks WHERE project_id = ? AND data IS NULL').run(projectId);
+    this.db.prepare('UPDATE sealed_blocks SET seq = NULL, position = NULL WHERE project_id = ?').run(projectId);
+    const add = this.db.prepare('INSERT OR IGNORE INTO sealed_blocks (project_id, id, hash, author) VALUES (?, ?, ?, ?)');
+    for (const { author, blocks } of others) for (const { id, hash } of blocks) add.run(projectId, id, hash, author);
+    for (const entry of this.chain(projectId)) this.placeBlocks(entry, []);
   }
 
   /** Removes the entries after `seq`. Their blocks stay for the other history. */

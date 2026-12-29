@@ -194,8 +194,9 @@ function checkRemoval({ blocks, rejected }: NonNullable<Admin['remove']>, { seq,
 /**
  * Returns the state after this entry, or throws and leaves the given one untouched.
  * `placeOf` finds blocks of earlier entries, and also tells whether an id was used before.
+ * `isVerified`: this program has checked the signature before.
  */
-export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, placeOf: PlaceOf): AccessState {
+export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, placeOf: PlaceOf, isVerified = false): AccessState {
   const { admin = {}, seq, prev, epoch, author, time } = entry;
   if (entry.projectId !== state.projectId) throw new E2eError('Entry belongs to another project');
   if (seq !== state.head.seq + 1 || prev !== state.head.hash) throw new E2eError('Entries are missing or were changed');
@@ -203,7 +204,7 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
   const isOwner = author === keyId(owner);
   const keys = isOwner ? owner : state.members.find((member) => keyId(member.keys) === author)?.keys;
   if (keys === undefined) throw new E2eError('Entry was written by an unknown member');
-  if (!isEntrySigned(entry, keys)) throw new E2eError('Signature of the entry is invalid');
+  if (!isVerified && !isEntrySigned(entry, keys)) throw new E2eError('Signature of the entry is invalid');
   const head = { seq, hash: entryHash(entry) };
   if (entry.blocks.some(({ id }) => placeOf(id) !== undefined || state.removed.has(id))) throw new E2eError('A block was already used');
 
@@ -213,7 +214,7 @@ export function applyAccess(state: AccessState, entry: Entry, line: OwnerLine, p
   checkForm(entry, state);
   rule(isOwner || state.takeover?.status !== 'running', 'takeover_running', 'This project is still being taken over. Nothing can be changed until the owner releases it');
   // Its board was written down before the takeover was complete, so nothing more can be added to either
-  rule(state.takeover?.status !== 'running' || state.takeover.interrupted !== true || entry.admin !== undefined, 'takeover_running', 'A backup was restored during this takeover. It can only be rejected and started again');
+  rule(state.takeover?.status !== 'running' || state.takeover.interrupted !== true || entry.blocks.length === 0 || isBoardWritten(entry), 'takeover_running', 'A backup was restored during this takeover. It can only be rejected and started again');
   rule(card === undefined || (card.format === FORMAT && isCardSigned(card, state.projectId, owner)), 'invalid', 'The project card is not signed by the owner');
 
   const isNewEpoch = admin.owner === true || close !== undefined;

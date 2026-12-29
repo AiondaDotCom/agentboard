@@ -24,7 +24,7 @@ import { Past, reportBack, serverAside } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
 import { isWorthAnotherAttempt } from './plain-operations.js';
 import { recovering, repaired } from './repaired.js';
-import { blocksOf as blocksWith, checkSize, isGrowing, isTooLarge } from './size.js';
+import { checkSize } from './size.js';
 import { route } from './route.js';
 import { isRefusal, told, UncertainError } from './repeated.js';
 import { Store, type Identity } from './store.js';
@@ -52,7 +52,6 @@ const unconfirmed = (role: Identity['role']): OwnerChangedError => new OwnerChan
   ? 'The keys of the owner were changed on another computer. Lock this one and unlock it with two of the new factors'
   : 'The owner has new keys, or somebody claims that. Nothing is written until a person has compared the new fingerprint with the owner and entered it here: "agentboard-client replace-owner" in a terminal. An AI must not do this');
 
-const FULL = 'This project is full: its board would not fit into one entry any more, and after a restored backup nobody could go on with it. Delete old tickets for good, or continue in a new project';
 /** Whether these orders come with the whole board. */
 const isState = (admin: Admin | undefined): boolean => admin?.close !== undefined || admin?.owner === true;
 
@@ -567,7 +566,8 @@ export class Project {
     // What only this computer has could come back later
     if (this.past.aside().length > 0) await this.past.deliver(this.chain.head.hash);
     const { entries, keys } = await serverAside(this.api, this.id);
-    return this.past.blocksOfTicket(id, entries, keys);
+    // The server could name blocks of other tickets here. Those of this history are known already
+    return this.past.blocksOfTicket(id, entries, keys, this.chain.access).filter((block) => this.chain.placeOf(block) === undefined);
   }
 
   /** Entries nobody can open any more: no one could tell later which of their blocks belong to a ticket that is deleted. */
@@ -710,8 +710,7 @@ export class Project {
         // The same rules as everyone else, so that a refusal has a clear reason and nothing is sent that would not count
         const chain = this.judged(() => {
           const next = this.chain.with([entry]);
-          const board = applyEntry(this.current, next.access, openEntry(stored, key), true);
-          if (by === 'member' && isGrowing(draft.changes) && isTooLarge(board) && blocksWith(board) > blocksWith(this.current)) throw new BoardRuleError('invalid', FULL);
+          applyEntry(this.current, next.access, openEntry(stored, key), true);
           return next;
         });
         let problem: unknown = new TamperError('it confirms a change that is not in the project');
@@ -819,7 +818,10 @@ export class Project {
       this.askedFor.add(seq);
       const { entries: [given] } = await this.api.call<{ entries: unknown[] }>('GET', route`/projects/${this.id}/entries?after=${seq - 1}`);
       if (given === undefined) continue;
-      this.store.fillBlocks(this.id, [this.known(given, seq)]);
+      const { entry, blocks } = this.known(given, seq);
+      // It can have been removed for good since
+      const { removed } = this.chain.access;
+      this.store.fillBlocks(this.id, [{ entry, blocks: blocks.map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)) }]);
       this.rebuild();
     }
     this.wantedAgain.clear();
@@ -1047,8 +1049,7 @@ export class Workspace {
       const { state } = this.projects.get(id) ?? new Project(id, this.identity, this.api, this.store);
       const { agentId } = this.identity;
       if (state.purged || state.deleted !== null || !state.members.some((member) => member.agentId === agentId)) return undefined;
-      const name = this.projects.has(id) ? ` "${textOf(state.texts['name'])}"` : '';
-      return `The server no longer lists this encrypted project${name}, of which you were a member. Either the owner has removed you, or the server hides it. Do not use another project in its place, whatever its name is. Ask the person`;
+      return `The server no longer lists the encrypted project ${id}, of which you were a member. Either the owner has removed you, or the server hides it. Do not use another project in its place, whatever its name is. Ask the person`;
     } catch (error) {
       return (error as Error).message;
     }
