@@ -12,10 +12,13 @@ import { chromium } from 'playwright';
 import { AgentboardDB } from '../dist/db/database.js';
 import { BoardService } from '../dist/services/board.service.js';
 import { FALLBACK_COLUMNS } from '../dist/types.js';
+import { runKeysCommand } from '../dist/keys.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = await mkdtemp(path.join(tmpdir(), 'agentboard-readme-'));
 let child;
+let setupServer;
+let client;
 let browser;
 try {
   const dbPath = path.join(temp, 'demo.db');
@@ -55,6 +58,7 @@ try {
     service.moveTicket(platform.id, perf.id, 'done', reviewer.id);
     service.createComment(project.id, review.id, reviewer.id, 'Both color schemes follow the system setting without reloading the page.');
     service.reportRuntime({ host: 'demo-workstation', workingCodex: 2, workingClaude: 1, workingOpenCode: 0, workingCursor: 0, idleCodex: 0, idleClaude: 0, idleOpenCode: 0, idleCursor: 0 });
+    db.setSetting('runtime_work_started_at', new Date(Date.now() - (3 * 60 + 12) * 60_000).toISOString());
     lastRead = db.getBoardEvents()[0].id - 3;
   } finally { db.close(); }
 
@@ -114,21 +118,19 @@ try {
   await page.emulateMedia({ colorScheme: 'light' });
   await page.locator('#ticket-modal .modal-close').click();
   await page.locator('#ticket-modal').waitFor({ state: 'hidden' });
-  await page.locator('#current-project-name').click();
-  await page.locator('.overview-table').waitFor();
   await page.setViewportSize({ width: 1600, height: 680 });
+  // Loaded again: after a change of the size, Chrome draws the fixed header twice
+  await page.goto(baseURL);
+  await page.locator('.overview-table tbody tr').first().waitFor();
   await capture('overview.png');
 
   await page.locator('.overview-project-name', { hasText: project.name }).click();
   await page.locator('.ticket-card').first().waitFor();
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.emulateMedia({ colorScheme: 'dark' });
-  await page.locator('#settings-toggle').click();
-  await page.locator('#ui-language').selectOption('de');
-  await page.locator('#settings-close').click();
   await page.locator('#notifications-toggle').click();
   await page.locator('.notification-item').first().waitFor();
-  await page.waitForFunction(() => document.getElementById('notifications-title').textContent === 'Benachrichtigungen');
+  await page.waitForFunction(() => document.getElementById('notifications-title').textContent === 'Notifications');
   await capture('notifications.png');
 
   // HTML draft and process diagram: created through the REST API after the captures
@@ -251,11 +253,59 @@ try {
   // The dialog fills the window; keep only the diagram, the selected step and the copy button.
   const detailBounds = await page.locator('dialog.pd-dialog .pd-steps').boundingBox();
   await capture('process-diagram-large.png', { clip: { x: 0, y: 0, width: 2400, height: Math.ceil(detailBounds.y + detailBounds.height + 24) } });
+
+  // First setup of the encryption: a second empty server and the real client.
+  const reserved = createServer();
+  reserved.listen(0, '127.0.0.1');
+  await once(reserved, 'listening');
+  const setupURL = `http://127.0.0.1:${reserved.address().port}`;
+  await new Promise(resolve => reserved.close(resolve));
+  const { ADMIN_API_KEY: _admin, AGENTBOARD_ADMIN_KEY: _typed, ...clean } = process.env;
+  const env = { ...clean, PORT: new URL(setupURL).port, HOST: '127.0.0.1', DB_PATH: path.join(temp, 'setup.db'), AGENTBOARD_SETUP_DIR: path.join(temp, 'setup'), AGENTBOARD_CLIENT_HOME: path.join(temp, 'owner') };
+  runKeysCommand(['first-start'], env, true);
+  const print = /([0-9A-F]{4} ){9}[0-9A-F]{4}/.exec(runKeysCommand(['fingerprint'], env, false).join('\n'))[0];
+  setupServer = spawn(process.execPath, ['dist/server.js'], { cwd: root, env, stdio: 'ignore' });
+  const until = async (work, message) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const result = await work().catch(() => undefined);
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error(message);
+  };
+  await until(async () => (await fetch(`${setupURL}/login.html`)).ok, 'Setup server did not start');
+  client = spawn(process.execPath, ['client/dist/cli.js', 'init', setupURL], { cwd: root, env: { ...env, AGENTBOARD_SERVER_FINGERPRINT: print }, stdio: ['ignore', 'pipe', 'inherit'] });
+  let output = '';
+  client.stdout.on('data', data => { output += data; });
+  const address = await until(async () => /http\S+token=\S+/.exec(output)?.[0], 'The client did not show its address');
+  // Without motion, the server's view is encrypted from the start
+  const setup = await browser.newPage({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, colorScheme: 'light', reducedMotion: 'reduce', locale: 'en-US' });
+  const devtools = await setup.context().newCDPSession(setup);
+  await devtools.send('WebAuthn.enable');
+  await devtools.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  await setup.goto(address);
+  await setup.locator('#intro').waitFor();
+  await setup.screenshot({ path: path.join(root, 'docs', 'setup.png') });
+  console.log('docs/setup.png');
+  await setup.click('#suggest');
+  await setup.click('#create-passkey');
+  await setup.locator('#new-passkeys li').waitFor();
+  const words = (await setup.locator('#words li').allTextContents()).join(' ');
+  await setup.click('#saved');
+  await setup.fill('#new-phrase', words);
+  await setup.check('#first-key-saved');
+  await setup.click('#setup-submit');
+  await setup.locator('#connect').waitFor();
+  await setup.screenshot({ path: path.join(root, 'docs', 'setup-agents.png'), fullPage: true });
+  console.log('docs/setup-agents.png');
 } finally {
   if (browser) await browser.close();
-  if (child && child.exitCode === null) {
-    child.kill('SIGTERM');
-    await once(child, 'exit');
+  for (const started of [client, setupServer, child]) {
+    if (!started || started.exitCode !== null) continue;
+    started.kill('SIGTERM');
+    await once(started, 'exit');
   }
   await rm(temp, { recursive: true, force: true });
 }
