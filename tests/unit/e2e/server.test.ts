@@ -3,20 +3,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import request from 'supertest';
+import { anyBody } from '../../../src/api/middleware/json-bodies.js';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
 import { AgentboardDB } from '../../../src/db/database.js';
 import { createResolvers } from '../../../src/graphql/resolvers.js';
 import { BoardService } from '../../../src/services/board.service.js';
+import { E2eProjectService } from '../../../src/services/e2e-projects.js';
 import type { Agent } from '../../../src/types.js';
+import { signCard, type BlockRef, type Entry } from '../../../src/e2e/entry.js';
 import { generateKeyPair, keyId, sign, type KeyPair } from '../../../src/e2e/keys.js';
 import { isPairingProof, newPairingNonce, newPairingSecret, pairingCommitment, pairingProof } from '../../../src/e2e/pairing.js';
+import { decodeBody } from '../../../src/e2e/wire.js';
 import { EVENTS, pubsub } from '../../../src/graphql/pubsub.js';
-import { Forge, type Submission, type Wish } from './forge.js';
+import { callServer, idsOf, SealedForge, type Member, type StoredEntry, type Submission, type Wish } from './sealed-forge.js';
 
 const ADMIN_KEY = 'a'.repeat(40);
 const owner = generateKeyPair();
-const [hermes, iris] = [generateKeyPair(), generateKeyPair()];
+const [hermes, iris, laptop] = [generateKeyPair(), generateKeyPair(), generateKeyPair()];
 
 let dir: string;
 let db: AgentboardDB;
@@ -24,22 +27,26 @@ let service: BoardService;
 let app: express.Express;
 let person: { 'X-Admin-Key': string };
 let agents: { hermes: Agent; iris: Agent };
-let forge: Forge;
+let forge: SealedForge;
 
-const send = async (method: 'get' | 'post' | 'put', route: string, headers: object, body?: object): Promise<request.Response> =>
-  request(app)[method](`/api/e2e${route}`).set(headers).send(body);
+const send = (method: 'get' | 'post' | 'put', route: string, headers: object, body?: object): ReturnType<typeof callServer> => callServer(app, method, route, headers, body);
 const as = (agent: Agent): object => ({ 'X-Api-Key': agent.apiKey });
-const members = (): { agentId: string; name: string; keys: KeyPair['publicKeys'] }[] => [
+const members = (): Member[] => [
   { agentId: agents.hermes.id, name: 'Hermes', keys: hermes.publicKeys }, { agentId: agents.iris.id, name: 'Iris', keys: iris.publicKeys },
 ];
 const entries = (): string => `/projects/${forge.projectId}/entries`;
 /** Sends a submission and, if the server takes it, applies it on this side too. */
-const submit = async (submission: Submission, headers: object): Promise<request.Response> => {
+const submit = async (submission: Submission, headers: object): ReturnType<typeof callServer> => {
   const response = await send('post', entries(), headers, submission);
   if (response.status === 200) forge.accept(submission);
   return response;
 };
-const ticket = (id: string, text = id): Wish => ({ kind: 'ticket.create', id, texts: { title: text }, values: { column: 'todo' } });
+const write = async (wish: Wish = {}): Promise<Submission> => {
+  const submission = forge.sign(hermes, wish);
+  expect((await submit(submission, as(agents.hermes))).status).toBe(200);
+  return submission;
+};
+const onDisk = (data: Buffer | undefined): boolean => fs.readdirSync(dir).some((name) => fs.readFileSync(path.join(dir, name)).includes((data as Buffer).subarray(0, 64)));
 
 beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentboard-e2e-'));
@@ -48,17 +55,18 @@ beforeEach(async () => {
   service.applyEnvironmentKeys({ admin: ADMIN_KEY });
   person = { 'X-Admin-Key': ADMIN_KEY };
   app = express();
-  app.use(express.json({ limit: '12mb' }));
+  app.use(anyBody({ limit: 72 * 1024 * 1024 }));
   app.use('/api/e2e', createE2eRoutes(service));
   agents = { hermes: service.createAgent('Hermes'), iris: service.createAgent('Iris') };
   await send('put', '/owner', person, { keys: owner.publicKeys });
-  forge = new Forge(owner);
+  forge = new SealedForge(owner);
   const creation = forge.creation(members());
   expect((await send('post', '/projects', person, creation)).status).toBe(200);
   forge.accept(creation);
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -85,269 +93,304 @@ describe('owner key', () => {
 
 describe('writing entries', () => {
   it('stores changes of members and shows them to members only', async () => {
-    expect((await submit(forge.sign(hermes, [ticket('ticket-0001')]), as(agents.hermes))).body).toEqual(forge.state.head);
+    const submission = forge.sign(hermes);
+    expect((await submit(submission, as(agents.hermes))).body).toEqual(forge.state.head);
     const outsider = service.createAgent('Outsider');
     const read = await send('get', `${entries()}?after=1`, as(agents.iris));
-    expect(read.body).toMatchObject({ head: forge.state.head, entries: [{ entry: { seq: 2 } }], keys: [{ epoch: 1, recipient: keyId(iris.publicKeys) }, { epoch: 1, recipient: keyId(owner.publicKeys) }] });
+    expect(read.body).toMatchObject({ head: forge.state.head, keys: [{ epoch: 1, recipient: keyId(iris.publicKeys) }, { epoch: 1, recipient: keyId(owner.publicKeys) }] });
+    expect(read.body.entries).toEqual([{ entry: submission.entry, blocks: submission.blocks }]);
     expect((await send('get', entries(), person)).body.keys[0].recipient).toBe(keyId(owner.publicKeys));
     expect((await send('get', entries(), as(outsider))).status).toBe(404);
-    expect((await submit(forge.sign(hermes, [ticket('ticket-0002')]), as(outsider))).status).toBe(404);
+    expect((await submit(forge.sign(hermes), as(outsider))).status).toBe(404);
     expect((await send('get', '/projects', as(outsider))).body).toEqual([]);
-    expect((await send('get', '/projects', as(agents.iris))).body).toEqual([{ id: forge.projectId, head: forge.state.head, deleted: false, purged: false }]);
+    expect((await send('get', '/projects', as(agents.iris))).body).toEqual([{ id: forge.projectId, format: 2, card: forge.sent[0]?.entry.admin?.card, head: forge.state.head, deleted: false, purged: false }]);
     expect((await send('get', `${entries()}?after=x`, person)).status).toBe(400);
     expect((await send('get', `${entries()}?after=-1`, person)).status).toBe(400);
   });
 
+  it('offers no way to ask for a single block', async () => {
+    const [id] = idsOf(await write());
+    for (const route of [`/blocks/${String(id)}`, `/files/${String(id)}`, `/entries/${String(id)}`]) expect((await send('get', `/projects/${forge.projectId}${route}`, person)).status).toBe(404);
+  });
+
   it('refuses entries signed with the key of somebody else', async () => {
-    expect((await submit(forge.sign(iris, [ticket('ticket-0001')]), as(agents.hermes))).status).toBe(409);
-    expect((await submit(forge.sign(owner, [ticket('ticket-0001')]), as(agents.hermes))).status).toBe(409);
-    expect((await submit(forge.sign(hermes, [ticket('ticket-0001')]), person)).status).toBe(409);
-    expect((await submit(forge.sign(generateKeyPair(), [ticket('ticket-0001')]), person)).status).toBe(409);
+    expect((await submit(forge.sign(iris), as(agents.hermes))).status).toBe(409);
+    expect((await submit(forge.sign(owner), as(agents.hermes))).status).toBe(409);
+    expect((await submit(forge.sign(hermes), person)).status).toBe(409);
+    expect((await submit(forge.sign(generateKeyPair()), person)).status).toBe(409);
+  });
+
+  it('takes entries of a person with the key of a computer of the owner', async () => {
+    expect((await submit(forge.membership([...members(), { agentId: 'laptop-01', name: 'Laptop', keys: laptop.publicKeys, computer: true }]), person)).status).toBe(200);
+    expect((await submit(forge.sign(laptop), person)).status).toBe(200);
+    expect((await submit(forge.sign(laptop), as(agents.hermes))).status).toBe(409);
   });
 
   it('executes a repeated request once and names a changed project', async () => {
-    const first = forge.sign(hermes, [ticket('ticket-0001')]);
-    const late = forge.sign(iris, [ticket('ticket-0002')]);
-    const stolen = forge.sign(iris, [ticket('ticket-0003')], { operationId: first.entry.operationId });
+    const first = forge.sign(hermes);
+    const late = forge.sign(iris);
+    const stolen = forge.sign(iris, { operationId: first.entry.operationId });
     const answer = await send('post', entries(), as(agents.hermes), first);
     expect((await submit(first, as(agents.hermes))).body).toEqual(answer.body);
     expect((await submit(late, as(agents.iris))).body).toMatchObject({ code: 'version_conflict' });
     expect((await submit(stolen, as(agents.iris))).body.error).toMatch(/operation id/);
-    expect(db.e2e.entries(forge.projectId, 0, 10)).toHaveLength(2);
+    expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(2);
   });
 
-  it('stores only what belongs to a change', async () => {
-    const submission = forge.sign(hermes, [ticket('ticket-0001')]);
-    const [content] = submission.contents;
-    const smuggled = { ...content, list: 1, note: 'plain text', plain: { column: { ...content?.plain?.['column'], note: 'plain text' } } };
-    expect((await submit({ ...submission, contents: [smuggled as never] }, as(agents.hermes))).status).toBe(200);
-    expect(JSON.stringify(db.e2e.entries(forge.projectId, 1, 10))).not.toMatch(/plain text|"list"/);
-    for (const wrong of [{ sealed: null }, { plain: { column: null } }, 'x']) {
-      expect((await send('post', entries(), as(agents.hermes), { ...forge.sign(hermes, [ticket('ticket-0002')]), contents: [wrong] })).status).toBe(400);
+  it('stores only what is signed', async () => {
+    const { entry, blocks } = forge.sign(hermes);
+    const smuggled = { ...entry, note: 'plain text', blocks: entry.blocks.map((block) => ({ ...block, ticket: 'plain text' })) };
+    expect((await send('post', entries(), as(agents.hermes), { entry: smuggled, blocks, keys: [] })).status).toBe(200);
+    forge.accept({ entry, blocks, keys: [] });
+    const change = forge.membership(members());
+    expect((await submit({ ...change, keys: change.keys.map((key) => ({ ...key, note: 'plain text', kem: { ...key.kem, note: 'plain text' } })) }, person)).status).toBe(200);
+    expect(JSON.stringify([db.e2e.entries(forge.projectId, 0), db.e2e.wrappedKeys(forge.projectId)])).not.toMatch(/plain text/);
+  });
+
+  it('stores exactly the blocks that are signed, each id once', async () => {
+    const good = forge.sign(hermes, { count: 4 });
+    const [first, second, ...rest] = good.blocks as [Buffer, Buffer, ...Buffer[]];
+    for (const blocks of [[], [second, first, ...rest], [first, second], [first, second, ...rest, first], [first, second.subarray(1), ...rest], [first, null, ...rest], ['x', second, ...rest], 'x', undefined]) {
+      const answer = await send('post', entries(), as(agents.hermes), { ...good, blocks });
+      expect([answer.status, answer.body.error]).toEqual([400, expect.stringMatching(/block|Malformed/)]);
+    }
+    expect((await submit(good, as(agents.hermes))).status).toBe(200);
+    // Also not one that was removed for good
+    expect((await submit(forge.removal(idsOf(good).slice(1)), person)).status).toBe(200);
+    for (const index of [0, 1]) {
+      const { entry, blocks } = forge.sign(hermes);
+      const reused = forge.signWith(hermes, [good.entry.blocks[index] as BlockRef, entry.blocks[1] as BlockRef], [good.blocks[index] as Buffer, blocks[1] as Buffer]);
+      expect((await submit(reused, as(agents.hermes))).body.error).toMatch(/already used/);
     }
   });
 
   it('keeps a damaged project away from all others', async () => {
-    const healthy = new Forge(owner);
+    const healthy = new SealedForge(owner);
     expect((await send('post', '/projects', person, healthy.creation())).status).toBe(200);
-    db.e2e.removeContents(forge.projectId, null);
-    vi.spyOn(db.e2e, 'entries').mockImplementationOnce(() => { throw new Error('unreadable'); });
+    const chain = db.e2e.chain.bind(db.e2e);
+    vi.spyOn(db.e2e, 'chain').mockImplementation(function* (id, after) { for (const entry of chain(id, after)) yield id === forge.projectId ? { ...entry, time: 1 } : entry; });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const restarted = new BoardService(db);
-    expect(restarted.e2e.list('person').map(({ id }) => id)).toHaveLength(1);
-    const broken = [forge.projectId, healthy.projectId].filter((id) => !restarted.e2e.list('person').some((project) => project.id === id));
-    expect(() => restarted.e2e.read(broken[0] as string, 0, 'person')).toThrow(/damaged/);
+    for (let round = 0; round < 2; round++) expect(restarted.e2e.list('person').map(({ id }) => id)).toEqual([healthy.projectId]);
+    expect(() => restarted.e2e.read(forge.projectId, 0, 'person')).toThrow(/damaged/);
+    expect([restarted.e2e.isCheckable(forge.projectId), restarted.e2e.isCheckable(healthy.projectId)]).toEqual([false, true]);
     expect(errors).toHaveBeenCalledTimes(1);
-    vi.restoreAllMocks();
   });
 
   it('explains why a change is refused', async () => {
-    const status = async (wishes: Wish[], overrides = {}): Promise<number> => (await submit(forge.sign(hermes, wishes, overrides), as(agents.hermes))).status;
-    expect(await status([{ kind: 'ticket.delete', id: 'ticket-0009' }])).toBe(404);
-    expect(await status([{ kind: 'members.update', members: members() }])).toBe(409);
-    expect(await status([{ ...ticket('ticket-0001'), values: { column: 'nowhere' } }])).toBe(400);
-    expect(await status([ticket('ticket-0001')], { time: Date.now() - 600_000 })).toBe(400);
-    expect(await status([ticket('ticket-0001')], { projectId: 'another-project' })).toBe(400);
-    const { entry, contents } = forge.sign(hermes, [ticket('ticket-0001')]);
-    for (const body of [{ entry, contents: [null] }, { entry }, { entry, contents, keys: {} }, { entry, contents: [{ sealed: { title: 'plain text' } }] }, { entry, contents: [{ sealed: 5 }] }, {}]) {
+    const answer = async (wish: Wish): Promise<[number, unknown]> => { const { status, body } = await submit(forge.sign(hermes, wish), as(agents.hermes)); return [status, body.code]; };
+    expect(await answer({ admin: { rules: 2 } })).toEqual([409, undefined]);
+    expect(await answer({ time: Date.now() - 600_000 })).toEqual([400, undefined]);
+    expect(await answer({ projectId: 'another-project' })).toEqual([400, undefined]);
+    expect(await answer({ epoch: 2 })).toEqual([400, undefined]);
+    expect((await submit(forge.sign(owner, { admin: { project: { step: 'restore' } } }), person)).status).toBe(400);
+    const { entry, blocks } = forge.sign(hermes);
+    for (const body of [{ entry }, { entry, blocks, keys: {} }, { entry, blocks, keys: [null] }, { entry: { ...entry, author: 'x' }, blocks }, {}]) {
       expect((await send('post', entries(), as(agents.hermes), body)).status).toBe(400);
     }
+    expect((await send('post', entries(), as(agents.hermes), { entry: { ...entry, format: 3 }, blocks })).body).toEqual({ error: expect.stringContaining('format 3') as string, code: 'server_outdated' });
     expect(() => service.e2e.append(forge.projectId, undefined, 'person')).toThrow(/Malformed/);
   });
 
   it('passes on unexpected errors as such', () => {
     vi.spyOn(db.e2e, 'entryOf').mockImplementation(() => { throw new Error('disk full'); });
-    expect(() => service.e2e.append(forge.projectId, forge.sign(owner, [ticket('ticket-0001')]), 'person')).toThrow('disk full');
+    expect(() => service.e2e.append(forge.projectId, forge.sign(owner), 'person')).toThrow('disk full');
     expect(() => service.e2e.setOwner({ get x25519(): string { throw new RangeError('too large'); } })).toThrow('too large');
-    vi.restoreAllMocks();
   });
 
   it('creates projects for the owner only and never reuses an id', async () => {
-    const another = new Forge(owner);
+    const another = new SealedForge(owner);
     const creation = another.creation();
     expect((await send('post', '/projects', as(agents.hermes), creation)).status).toBe(409);
     expect((await send('post', `/projects/${another.projectId}/entries`, as(agents.hermes), creation)).status).toBe(404);
     const plain = service.createProject('Plain');
-    const clash = new Forge(owner);
-    Object.assign(clash, { projectId: plain.id });
-    clash.state = { ...clash.state, projectId: plain.id };
-    expect((await send('post', '/projects', person, clash.creation())).status).toBe(409);
+    expect((await send('post', '/projects', person, new SealedForge(owner, plain.id).creation())).status).toBe(409);
     expect((await send('post', '/projects', person, creation)).status).toBe(200);
     // The answer was lost and the client asks again
     expect((await send('post', '/projects', person, creation)).status).toBe(200);
     another.accept(creation);
-    expect((await send('post', '/projects/project-unknown/entries', person, another.sign(owner, [ticket('ticket-0001')]))).status).toBe(404);
+    expect((await send('post', '/projects/project-unknown/entries', person, another.sign(owner))).status).toBe(404);
   });
 
-  it('takes a new member list only with a signed key for everyone', async () => {
-    const wishes: Wish[] = [{ kind: 'members.update', members: members().slice(0, 1) }];
-    const good = forge.sign(owner, wishes, { epoch: 2 });
+  it('takes a new access list only with a signed key for everyone', async () => {
+    const good = forge.membership(members().slice(0, 1));
     const [first, second] = good.keys;
-    const other = forge.sign(owner, wishes, { epoch: 2 });
-    for (const keys of [[], [first], [first, other.keys[1]], [first, second, forge.sign(owner, wishes, { epoch: 3 }).keys[0]], [null]]) {
+    const other = forge.membership(members().slice(0, 1));
+    for (const keys of [[], [first], [first, other.keys[1]], [first, second, other.keys[0]], [null]]) {
       expect((await send('post', entries(), person, { ...good, keys })).status).toBe(400);
     }
-    const [hermesOnly] = members();
-    const forgotten = forge.sign(owner, [{ kind: 'members.update', members: [hermesOnly as never], forgotten: hermesOnly as never }], { epoch: 2 });
-    expect((await send('post', entries(), person, forgotten)).body.error).toMatch(/would not get the project key/);
-    const { entry, contents } = forge.sign(owner, [ticket('ticket-0001')]);
-    expect((await send('post', entries(), person, { entry, contents, keys: [first] })).status).toBe(400);
+    const { entry, blocks } = forge.sign(owner);
+    expect((await send('post', entries(), person, { entry, blocks, keys: [first] })).status).toBe(400);
     expect((await submit(good, person)).status).toBe(200);
     expect((await send('get', entries(), as(agents.iris))).status).toBe(404);
-    expect((await submit(forge.sign(iris, [ticket('ticket-0001')]), as(agents.iris))).status).toBe(404);
+    expect((await submit(forge.sign(iris), as(agents.iris))).status).toBe(404);
   });
 
-  it('continues after a restart and with more entries than one page', async () => {
-    await submit(forge.sign(hermes, [ticket('ticket-0001')]), as(agents.hermes));
-    const restarted = new BoardService(db);
-    expect(restarted.e2e.list('person')).toEqual([{ id: forge.projectId, head: forge.state.head, deleted: false, purged: false }]);
+  it('continues after a restart', async () => {
+    await write();
+    expect(new BoardService(db).e2e.list('person')).toMatchObject([{ id: forge.projectId, head: forge.state.head, deleted: false, purged: false }]);
+  });
+
+  it('logs the number of an entry and what the server carries out, nothing else', async () => {
+    const [head] = idsOf(await write());
+    await submit(forge.sign(hermes, { admin: { project: { step: 'delete' } } }), as(agents.hermes));
+    expect(service.getAuditEntriesByAgent(agents.hermes.id).filter(({ method }) => method === 'ENCRYPTED').map(({ requestBody }) => requestBody).sort()).toEqual(['entry 2', 'entry 3, project delete']);
+    expect(JSON.stringify(service.getAllAuditEntries(1000))).not.toContain(head);
+  });
+});
+
+describe('other formats', () => {
+  it('names a newer one with its card, and one of the first version to people', async () => {
+    const card = signCard('project-of-tomorrow', owner, 3);
+    db.e2e.createProject(card.projectId, card);
+    const raw = (db as unknown as { db: { exec: (sql: string) => void } }).db;
+    raw.exec("CREATE TABLE e2e_projects (id TEXT PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now'))); INSERT INTO e2e_projects (id) VALUES ('project-of-yesterday')");
+    const newer = { id: card.projectId, format: 3, card };
+    expect((await send('get', '/projects', as(agents.iris))).body).toEqual([expect.objectContaining({ id: forge.projectId }), newer]);
+    expect((await send('get', '/projects', person)).body).toEqual([expect.objectContaining({ id: forge.projectId }), newer, { id: 'project-of-yesterday', format: 1, card: null }]);
+    expect((await send('get', `/projects/${card.projectId}/entries`, person)).status).toBe(404);
+    // Neither of them loses its id
+    for (const id of [card.projectId, 'project-of-yesterday']) expect((await send('post', '/projects', person, new SealedForge(owner, id).creation())).status).toBe(409);
+    db.close();
+    db = new AgentboardDB(path.join(dir, 'board.db'));
+    expect(db.e2e.unreadableIds()).toEqual(['project-of-yesterday']);
+  });
+});
+
+describe('what one agent may store', () => {
+  const limited = (blocksPerMinute: number, blocksPerProject: number): E2eProjectService => {
+    const { audit, access, createAgent, sources } = service.e2e as unknown as { audit: never; access: never; createAgent: never; sources: never };
+    return new E2eProjectService(db, audit, access, createAgent, sources, { blocksPerMinute, blocksPerProject });
+  };
+  const by = (e2e: E2eProjectService, author: KeyPair, actor: Agent | 'person', wish?: Wish): void => {
+    const submission = forge.sign(author, wish);
+    e2e.append(forge.projectId, submission, actor === 'person' ? actor : { agentId: actor.id });
+    forge.accept(submission);
+  };
+
+  it('is limited in time, but not for others and not for the owner', () => {
+    vi.useFakeTimers({ now: 1_900_000_000_000, toFake: ['Date'] });
+    const e2e = limited(8, 1000);
+    // The first one always, however large
+    by(e2e, hermes, agents.hermes, { count: 16 });
+    expect(() => { by(e2e, hermes, agents.hermes); }).toThrow(expect.objectContaining({ code: 'too_fast' }) as Error);
+    by(e2e, iris, agents.iris, { count: 4 });
+    by(e2e, iris, agents.iris, { count: 4 });
+    for (let round = 0; round < 3; round++) by(e2e, owner, 'person', { count: 8 });
+    vi.setSystemTime(Date.now() + 60_000);
+    by(e2e, hermes, agents.hermes);
+    vi.useRealTimers();
+  });
+
+  it('is limited in a project, until the owner deletes something of it for good', () => {
+    const e2e = limited(1000, 6);
+    by(e2e, hermes, agents.hermes, { count: 4 });
+    const large = forge.sent.at(-1) as Submission;
+    expect(() => { by(e2e, hermes, agents.hermes, { count: 4 }); }).toThrow(expect.objectContaining({ code: 'quota_exceeded' }) as Error);
+    for (let round = 0; round < 3; round++) by(e2e, owner, 'person', { count: 8 });
+    const removal = forge.removal(idsOf(large).slice(1));
+    e2e.append(forge.projectId, removal, 'person');
+    forge.accept(removal);
+    by(e2e, hermes, agents.hermes, { count: 4 });
   });
 });
 
 describe('deleting for good', () => {
-  it('removes the content of a ticket from the database file, but keeps the chain', async () => {
-    const written = forge.sign(hermes, [ticket('ticket-0001'), ticket('ticket-0002')]);
-    await submit(written, as(agents.hermes));
-    const comment = forge.sign(iris, [{ kind: 'comment.create', id: 'comment-01', parentId: 'ticket-0001', texts: { body: 'x' } }]);
-    await submit(comment, as(agents.iris));
-    await submit(forge.sign(hermes, [{ kind: 'ticket.delete', id: 'ticket-0001' }]), as(agents.hermes));
-    expect((await submit(forge.sign(owner, [{ kind: 'ticket.purge', id: 'ticket-0001', refers: forge.state.head }]), person)).status).toBe(200);
-    const raw = fs.readdirSync(dir).map((name) => fs.readFileSync(path.join(dir, name), 'latin1')).join('');
-    expect(raw.includes(written.contents[0]?.sealed?.['title']?.ct ?? '-')).toBe(false);
-    expect(raw.includes(comment.contents[0]?.sealed?.['body']?.ct ?? '-')).toBe(false);
-    expect(raw.includes(written.contents[1]?.sealed?.['title']?.ct ?? '-')).toBe(true);
-    const restarted = new BoardService(db);
-    expect(restarted.e2e.list('person')[0]?.head).toEqual(forge.state.head);
+  it('removes blocks from the database file, but keeps the chain', async () => {
+    const [first, second] = [await write({ count: 4 }), await write()];
+    const [head, ...content] = idsOf(first);
+    expect((await submit(forge.removal([head as string]), person)).body.error).toMatch(/head of an entry/);
+    expect((await submit(forge.sign(hermes, { admin: { remove: { blocks: content, rejected: [] } } }), as(agents.hermes))).status).toBe(409);
+    expect((await submit(forge.removal(content, [3]), person)).status).toBe(200);
+    expect(first.blocks.map(onDisk)).toEqual([true, false, false, false]);
+    expect(second.blocks.map(onDisk)).toEqual([true, true]);
+    expect((await send('get', `${entries()}?after=1`, as(agents.iris))).body.entries[0]).toEqual({ entry: first.entry, blocks: [first.blocks[0], null, null, null] });
+    // An entry that does not count can be emptied completely, also later
+    expect((await submit(forge.removal(idsOf(second)), person)).status).toBe(200);
+    expect(second.blocks.map(onDisk)).toEqual([false, false]);
+    expect(new BoardService(db).e2e.list('person')).toMatchObject([{ head: forge.state.head }]);
+    expect(service.e2e.missingParts(forge.state)).toEqual({ blocks: [], epochs: [] });
   });
 
   it('removes a whole project with its keys', async () => {
-    const written = forge.sign(hermes, [ticket('ticket-0001')]);
-    await submit(written, as(agents.hermes));
-    await submit(forge.sign(hermes, [{ kind: 'project.delete' }]), as(agents.hermes));
-    await submit(forge.sign(owner, [{ kind: 'project.purge', refers: forge.state.head }]), person);
-    expect((await send('get', entries(), person)).body.keys).toEqual([]);
-    const contents = db.e2e.entries(forge.projectId, 0, 10).flatMap((stored) => stored.contents);
-    expect(contents.filter((content) => content !== null)).toEqual([{ list: expect.anything() as unknown }]);
+    const written = await write();
+    await submit(forge.sign(hermes, { admin: { project: { step: 'delete' } } }), as(agents.hermes));
+    expect((await submit(forge.purge(), person)).status).toBe(200);
+    const { body } = await send('get', entries(), person);
+    expect(body.keys).toEqual([]);
+    expect(body.entries.map(({ entry }: StoredEntry) => entry)).toEqual(forge.sent.map(({ entry }) => entry));
+    expect(body.entries.flatMap(({ blocks }: StoredEntry) => blocks).filter((block: unknown) => block !== null)).toEqual([]);
+    expect(written.blocks.map(onDisk)).toEqual([false, false]);
+    expect(db.e2e.wrappedKeys(forge.projectId)).toEqual([]);
     expect(new BoardService(db).e2e.list('person')[0]).toMatchObject({ deleted: true, purged: true });
+    expect((await submit(forge.sign(hermes), as(agents.hermes))).status).toBe(409);
+  });
+
+  it('is made up for later if the file is in use', async () => {
+    const written = await write();
+    vi.spyOn(db, 'scrubIfPending').mockReturnValue(false);
+    await submit(forge.removal(idsOf(written).slice(1)), person);
+    expect(db.getSetting('scrub_pending')).toBe('1');
+    vi.restoreAllMocks();
+    expect(db.scrubIfPending()).toBe(true);
+    expect(onDisk(written.blocks[1])).toBe(false);
   });
 });
 
-describe('drafts and process diagrams', () => {
-  const [T, DRAFT, SHOT, DIAGRAM] = ['ticket-0001', 'draft-0001', 'shot-0001', 'diagram-0001'];
-  const draft = (version = 1, content: Uint8Array = Buffer.from('<p>secret</p>')): Wish => ({ kind: 'draft.save', id: DRAFT, parentId: T, texts: { title: 'Screen' }, versions: { title: version, html: version }, file: { field: 'html', content } });
-  const shot = (content: Uint8Array): Wish => ({ kind: 'draft.screenshot', id: SHOT, parentId: T, texts: { info: '{}' }, values: { draft: DRAFT }, refers: forge.state.head, file: { field: 'png', content } });
-  const file = async (hash: string | undefined, headers: object): Promise<request.Response> => send('get', `/projects/${forge.projectId}/files/${String(hash)}`, headers);
-
-  beforeEach(async () => { await submit(forge.sign(hermes, [ticket(T)]), as(agents.hermes)); });
-
-  it('keeps large content beside the entries, for members only', async () => {
-    const submission = forge.sign(hermes, [draft()]);
-    expect((await submit(submission, as(agents.hermes))).status).toBe(200);
-    const hash = submission.entry.changes[0]?.sealed?.['html'];
-    expect((await file(hash, as(agents.iris))).body).toEqual(submission.files[0]);
-    expect((await file(hash, person)).status).toBe(200);
-    expect((await file('a'.repeat(64), person)).status).toBe(404);
-    expect((await file(hash, as(service.createAgent('Outsider')))).status).toBe(404);
-    expect((await file(hash, {})).status).toBe(401);
-    // The entry itself stays small enough for a live message
-    const { body } = await send('get', `${entries()}?after=2`, as(agents.iris));
-    expect(Object.keys(body.entries[0].contents[0].sealed)).toEqual(['title']);
-    const log = JSON.stringify(service.getAuditEntriesByAgent(agents.hermes.id));
-    expect(log).toContain('draft.save draft-0001');
-    expect(log).not.toContain(submission.files[0]?.ct);
-  });
-
-  it('takes a screenshot of the largest size, and nothing larger', async () => {
-    await submit(forge.sign(hermes, [draft()]), as(agents.hermes));
-    const limit = 6 * 1024 * 1024;
-    const tooLarge = await submit(forge.sign(hermes, [shot(Buffer.alloc(limit + 1))]), as(agents.hermes));
-    expect([tooLarge.status, tooLarge.body.error]).toEqual([400, '"png" is too large']);
-    expect((await submit(forge.sign(hermes, [shot(Buffer.alloc(limit))]), as(agents.hermes))).status).toBe(200);
-  });
-
-  it('refuses the approval of an agent, other versions and wrong files', async () => {
-    await submit(forge.sign(hermes, [draft()]), as(agents.hermes));
-    const first = forge.state.head;
-    const approval: Wish = { kind: 'draft.approve', id: DRAFT, parentId: T, refers: first };
-    const forged = await submit(forge.sign(hermes, [approval]), as(agents.hermes));
-    expect([forged.status, forged.body.error]).toEqual([409, 'Only the owner may do this']);
-    // Signed by the agent, but sent with the session of the person
-    expect((await submit(forge.sign(hermes, [approval]), person)).status).toBe(409);
-    const outdated = await submit(forge.sign(hermes, [draft(1)]), as(agents.hermes));
-    expect([outdated.status, outdated.body.code]).toEqual([409, 'version_conflict']);
-    const second = forge.sign(hermes, [draft(2)]);
-    for (const files of [[], 'x', undefined, [second.contents[0]?.sealed?.['title']]]) {
-      expect((await send('post', entries(), as(agents.hermes), { ...second, files })).status).toBe(400);
-    }
-    expect((await submit(second, as(agents.hermes))).status).toBe(200);
-    expect((await submit(forge.sign(owner, [approval]), person)).body.code).toBe('version_conflict');
-    expect((await submit(forge.sign(owner, [{ ...approval, refers: forge.state.head }]), person)).status).toBe(200);
-  });
-
-  it('sends as many entries as fit into one answer', async () => {
-    const large = (version: number): Wish => ({ kind: 'diagram.save', id: DIAGRAM, parentId: T, texts: { title: 'Flow', diagram: 'x'.repeat(256 * 1024) }, versions: { title: version, diagram: version } });
-    for (let version = 1; version <= 14; version++) expect((await submit(forge.sign(hermes, [large(version)]), as(agents.hermes))).status).toBe(200);
+describe('answers', () => {
+  it('hold as many entries as fit into one', async () => {
+    for (let round = 0; round < 9; round++) await write({ count: 64 });
     const seen: number[] = [];
     let answers = 0;
     while (seen.at(-1) !== forge.state.head.seq) {
-      const { body, text } = await send('get', `${entries()}?after=${String(seen.at(-1) ?? 0)}`, as(agents.iris));
-      expect(text.length).toBeLessThan(5 * 1024 * 1024);
-      seen.push(...(body.entries as { entry: { seq: number } }[]).map(({ entry }) => entry.seq));
+      const { body, size } = await send('get', `${entries()}?after=${String(seen.at(-1) ?? 0)}`, as(agents.iris));
+      expect(size).toBeLessThan(4 * 1024 * 1024 - 1024);
+      seen.push(...(body.entries as StoredEntry[]).map(({ entry }) => entry.seq));
       answers++;
     }
-    expect(seen).toEqual(Array.from({ length: 16 }, (_, index) => index + 1));
+    expect(seen).toEqual(Array.from({ length: 10 }, (_, index) => index + 1));
     expect(answers).toBe(2);
-    // The server reads its own entries the same way after a restart
-    expect(new BoardService(db).e2e.read(forge.projectId, 0, 'person').head).toEqual(forge.state.head);
-  });
-
-  it('removes files for good with their ticket or project', async () => {
-    const submission = forge.sign(hermes, [draft(), { kind: 'ticket.create', id: 'ticket-0002', texts: { title: 'Two' } }, { ...draft(), id: 'draft-0002', parentId: 'ticket-0002' }]);
-    await submit(submission, as(agents.hermes));
-    const [first, second] = [0, 2].map((index) => submission.entry.changes[index]?.sealed?.['html']);
-    await submit(forge.sign(hermes, [{ kind: 'ticket.delete', id: T }]), as(agents.hermes));
-    expect((await file(first, person)).status).toBe(200);
-    await submit(forge.sign(owner, [{ kind: 'ticket.purge', id: T, refers: forge.state.head }]), person);
-    expect((await file(first, person)).status).toBe(404);
-    expect((await file(second, person)).status).toBe(200);
-    const stored = fs.readdirSync(dir).map((name) => fs.readFileSync(path.join(dir, name), 'latin1')).join('');
-    expect(stored).not.toContain(submission.files[0]?.ct);
-    expect(stored).toContain(submission.files[1]?.ct);
-    await submit(forge.sign(hermes, [{ kind: 'project.delete' }]), as(agents.hermes));
-    await submit(forge.sign(owner, [{ kind: 'project.purge', refers: forge.state.head }]), person);
-    expect((await file(second, person)).status).toBe(404);
+    // Without blocks far more fit, but not without end
+    const [entry] = db.e2e.signedPage(forge.projectId, 1);
+    expect(db.e2e.signedPage(forge.projectId, 0)).toHaveLength(10);
+    vi.spyOn(db.e2e, 'chain').mockImplementation(function* () { for (let count = 0; count < 3; count++) yield { ...(entry as Entry), operationId: 'x'.repeat(3_000_000) }; });
+    expect(db.e2e.signedPage(forge.projectId, 0)).toHaveLength(1);
+    vi.restoreAllMocks();
+    // One that is larger comes alone
+    const large = await write({ count: 512 });
+    expect((await send('get', `${entries()}?after=10`, person)).body.entries).toEqual([{ entry: large.entry, blocks: large.blocks }]);
   });
 });
 
 describe('events', () => {
-  it('leave out large texts, which everybody fetches', async () => {
+  interface Payload { projectId: string; head: { seq: number; hash: string }; stored: StoredEntry | null }
+  const resolver = (): { subscribe: (root: unknown, args: { projectId: string }, context: object) => AsyncIterableIterator<Payload>; resolve: (payload: Payload) => { seq: number; hash: string; stored: string | null } } =>
+    (createResolvers(db) as { Subscription: { encryptedEntryAdded: never } }).Subscription.encryptedEntryAdded;
+
+  it('leave out large entries, which everybody fetches', async () => {
     const publish = vi.spyOn(pubsub, 'publish');
-    const contents = (): unknown => publish.mock.calls.filter(([name]) => name === EVENTS.ENCRYPTED_ENTRY_ADDED).map(([, payload]) => (payload as { stored: { contents: unknown[] } }).stored.contents.map((content) => content !== null));
-    await submit(forge.sign(hermes, [ticket('ticket-0001'), ticket('ticket-0002')]), as(agents.hermes));
-    await submit(forge.sign(hermes, [ticket('ticket-0003'), ticket('ticket-0004', 'x'.repeat(1024 * 1024))]), as(agents.hermes));
-    expect(contents()).toEqual([[true, true], [false, false]]);
-    publish.mockRestore();
+    await write({ count: 32 });
+    await write({ count: 64 });
+    const sent = publish.mock.calls.filter(([name]) => name === EVENTS.ENCRYPTED_ENTRY_ADDED).map(([, payload]) => resolver().resolve(payload as unknown as Payload));
+    expect(sent.map(({ seq, stored }) => [seq, stored !== null])).toEqual([[2, true], [3, false]]);
+    expect(sent[1]?.hash).toBe(forge.state.head.hash);
   });
 
-  it('sends new entries to whoever may read them', async () => {
-    const { Subscription: { encryptedEntryAdded } } = createResolvers(db) as { Subscription: { encryptedEntryAdded: {
-      subscribe: (root: unknown, args: { projectId: string }, context: object) => AsyncIterableIterator<{ projectId: string; stored: never }>;
-      resolve: (payload: { projectId: string; stored: never }) => { seq: number; entry: string; contents: string };
-    } } };
+  it('send new entries to whoever may read them', async () => {
+    const encryptedEntryAdded = resolver();
     const args = { projectId: forge.projectId };
     expect(() => encryptedEntryAdded.subscribe(null, args, {})).toThrow(/not found/);
     expect(() => encryptedEntryAdded.subscribe(null, args, { canReadEncrypted: () => false })).toThrow(/not found/);
     let allowed = true;
     const events = encryptedEntryAdded.subscribe(null, args, { canReadEncrypted: () => allowed });
     const next = events.next();
-    const submission = forge.sign(hermes, [ticket('ticket-0001')]);
-    await submit(submission, as(agents.hermes));
-    const event = encryptedEntryAdded.resolve((await next).value as { projectId: string; stored: never });
-    expect(event).toMatchObject({ projectId: forge.projectId, seq: 2 });
-    expect(JSON.parse(event.entry)).toEqual(submission.entry);
+    const { entry, blocks } = await write();
+    const event = encryptedEntryAdded.resolve((await next).value as Payload);
+    expect(event).toMatchObject({ projectId: forge.projectId, ...forge.state.head });
+    expect(decodeBody(Buffer.from(event.stored as string, 'base64'))).toEqual({ entry, blocks });
     allowed = false;
     const silent = events.next();
-    await submit(forge.sign(hermes, [ticket('ticket-0002')]), as(agents.hermes));
+    await write();
     expect(await Promise.race([silent.then(() => 'sent'), new Promise((resolve) => setTimeout(resolve, 30, 'silent'))])).toBe('silent');
   });
 });

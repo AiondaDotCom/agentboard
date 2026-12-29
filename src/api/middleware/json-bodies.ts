@@ -17,8 +17,8 @@ export function anyBody({ limit }: { limit: number }): RequestHandler {
     bytes(req, res, (error) => {
       if (error !== undefined) { next(error); return; }
       try {
-        // Without any body, the parser leaves an object
-        const body = Buffer.isBuffer(req.body) ? decodeBody(req.body) : {};
+        // Like JSON: no body at all is not an error
+        const body = Buffer.isBuffer(req.body) && req.body.length > 0 ? decodeBody(req.body) : {};
         if (typeof body !== 'object' || body === null) throw new E2eError('Malformed message');
         req.body = body;
       } catch (problem) {

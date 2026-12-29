@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { HeldParts } from '../../../src/api/held-parts.js';
-import { jsonBodies } from '../../../src/api/middleware/json-bodies.js';
+import { anyBody, jsonBodies } from '../../../src/api/middleware/json-bodies.js';
 import { StrangerMessages } from '../../../src/api/strangers.js';
-import { toBase64 } from '../../../src/e2e/encoding.js';
 import { inParts, Joined, parsePart, PART_SIZE, type Part } from '../../../src/e2e/parts.js';
+import { BODY_TYPE, encodeBody } from '../../../src/e2e/wire.js';
 
 const ID = '0'.repeat(36);
 const body = Buffer.alloc(PART_SIZE * 2 + 1, 'ab');
-const small = (index: number, count = 2, id = ID): [Part, string] => [{ id, index, count }, toBase64(Buffer.from(String(index)))];
+const small = (index: number, count = 2, id = ID): [Part, Buffer] => [{ id, index, count }, Buffer.from(String(index))];
 
 describe('parts of a large message', () => {
   it('make up the same body again', () => {
@@ -24,10 +24,10 @@ describe('parts of a large message', () => {
   it('are refused in another order, with another id or number, or too large', () => {
     for (const [first, ...rest] of [[small(1)], [small(0), small(0)], [small(0), small(1, 3)], [small(0), small(1, 2, '1'.repeat(36))]]) {
       const joined = new Joined(ID, 2);
-      const add = (): void => { for (const [part, piece] of [first, ...rest] as [Part, string][]) joined.add(part, piece); };
+      const add = (): void => { for (const [part, piece] of [first, ...rest] as [Part, Buffer][]) joined.add(part, piece); };
       expect(add).toThrow(/missing/);
     }
-    expect(() => new Joined(ID, 2).add(small(0)[0], toBase64(Buffer.alloc(PART_SIZE + 1)))).toThrow(/Too large/);
+    expect(() => new Joined(ID, 2).add(small(0)[0], Buffer.alloc(PART_SIZE + 1))).toThrow(/Too large/);
     for (const wrong of [null, undefined, {}, { id: 'x', index: 0, count: 1 }, { id: ID, index: 1, count: 1 }, { id: ID, index: -1, count: 1 }, { id: ID, index: 0.5, count: 1 }, { id: ID, index: 0, count: '1' }]) expect(() => parsePart(wrong, 5)).toThrow(/Malformed/);
     expect(() => parsePart({ id: ID, index: 0, count: 6 }, 5)).toThrow(/Too large/);
   });
@@ -49,7 +49,7 @@ describe('what the server holds', () => {
     held.keep('one', ID, body);
     expect(held.next('two', ID, 1)).toBeUndefined();
     expect(held.next('one', ID, 1)?.part).toEqual({ id: ID, index: 1, count: 3 });
-    expect(held.next('one', ID, 2)?.body).toBe(toBase64(body.subarray(-1)));
+    expect(held.next('one', ID, 2)?.body).toEqual(body.subarray(-1));
     expect(held.next('one', ID, 2)).toBeUndefined();
     held.keep('one', ID, body);
     expect(held.next('one', ID, 3)).toBeUndefined();
@@ -58,7 +58,7 @@ describe('what the server holds', () => {
   it('is given up after a wrong part, after a while, and for something newer', () => {
     const held = new HeldParts(limits);
     held.collect('one', ...small(0));
-    expect(() => held.collect('one', small(1)[0], 'no Base64')).toThrow(/Base64/);
+    expect(() => held.collect('one', small(1)[0], 'no bytes')).toThrow(/Malformed part/);
     expect(() => held.collect('one', ...small(1))).toThrow(/missing/);
 
     held.collect('one', ...small(0, 3));
@@ -93,7 +93,7 @@ describe('what the server holds', () => {
     expect(() => held.collect('attacker', ...small(1, 3, id(0)))).toThrow(/missing/);
     expect(held.collect('attacker', ...small(1, 3, id(99)))).toBeUndefined();
     // And so much
-    const large = (index: number): [Part, string] => [{ id: ID, index, count: 3 }, toBase64(Buffer.alloc(PART_SIZE))];
+    const large = (index: number): [Part, Buffer] => [{ id: ID, index, count: 3 }, Buffer.alloc(PART_SIZE)];
     held.collect('attacker', ...large(0));
     held.keep('attacker', id(1), body);
     held.keep('attacker', id(2), body);
@@ -125,5 +125,24 @@ describe('the size of a request', () => {
     expect(await send('/api/projects/abc/tickets', 'k', some)).toBe(200);
     expect(await send('/api/projects/abc/tickets', 'wrong', some)).toBe(413);
     expect(await send('/api/auth/login', 'wrong', JSON.stringify({ text: 'x'.repeat(64 * 1024) }))).toBe(200);
+  });
+
+  it('takes bytes for encrypted projects only', async () => {
+    const send = async (path: string, body: Buffer, key = 'k'): Promise<number> => (await request(app).post(path).set({ 'Content-Type': BODY_TYPE, 'X-Api-Key': key }).send(body)).status;
+    const bytes = (length: number): Buffer => encodeBody({ text: Buffer.alloc(length) });
+    expect(await send('/api/e2e/projects/abc/entries', bytes(13 * 1024 * 1024))).toBe(200);
+    expect(await send('/api/e2e/projects/abc/entries', bytes(13 * 1024 * 1024), 'wrong')).toBe(413);
+    expect(await send('/api/e2e/directory', bytes(10))).toBe(200);
+    expect(await send('/api/e2e/directory', bytes(13 * 1024 * 1024))).toBe(413);
+    for (const wrong of [Buffer.from('xx'), encodeBody(null), encodeBody('x'), bytes(10).subarray(0, -1)]) expect(await send('/api/e2e/projects', wrong)).toBe(400);
+  });
+
+  it('lets a request without any body through', async () => {
+    const empty = express();
+    empty.use(anyBody({ limit: 1000 }));
+    empty.use((req, res) => { res.json({ body: req.body as unknown }); });
+    for (const method of ['get', 'post'] as const) expect((await request(empty)[method]('/api/e2e/projects').set('Content-Type', BODY_TYPE)).text).toBe('{"body":{}}');
+    // Elsewhere nobody reads it
+    expect((await request(empty).post('/api/projects').set('Content-Type', BODY_TYPE).send(encodeBody({ a: 1 }))).text).toBe('{"body":{}}');
   });
 });

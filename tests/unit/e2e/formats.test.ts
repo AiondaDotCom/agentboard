@@ -1,73 +1,21 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { appendEntry, commit, EMPTY_CHAIN, entryHash, isEntrySigned, openingHash, parseEntry, verifyEntry, type ChainEntry, type ChainHead } from '../../../src/e2e/chain.js';
+import { applyAccess, emptyAccess, type OwnerLine, type PlaceOf } from '../../../src/e2e/access.js';
+import { blockHash } from '../../../src/e2e/block.js';
 import { newKey } from '../../../src/e2e/cipher.js';
 import { parseDirectory } from '../../../src/e2e/directory.js';
 import { toBase64, type Encodable } from '../../../src/e2e/encoding.js';
-import {
-  envelopeHash, isEnvelopeSigned, openText, openUnchecked, openUncheckedBytes, parseEnvelope, sealText, unwrapProjectKey, wrapProjectKey, wrappedKeyHash, type Envelope, type FieldContext,
-} from '../../../src/e2e/wrapped-key.js';
+import { parseEntry, type ChainHead } from '../../../src/e2e/entry.js';
+import { buildBoard, openEntry, type Step } from '../../../src/e2e/history.js';
 import { generateKeyPair, isSigned, keyId, keyPairFromSecret, sign, type KeyPair, type PublicKeys, type Signature } from '../../../src/e2e/keys.js';
 import { formerOwners, isOwnerChangeSigned } from '../../../src/e2e/owner-change.js';
-import { isListedKey, memberListHash, signMemberList, verifyMemberList, type Member, type MemberList } from '../../../src/e2e/membership.js';
 import {
   formatPairingCode, isPairingProof, newPairingNonce, newPairingSecret, pairingCommitment, pairingNumber, pairingProof, parsePairingCode,
 } from '../../../src/e2e/pairing.js';
+import { unwrapProjectKey, wrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../../src/e2e/wrapped-key.js';
 
 const [owner, hermes, thief] = [generateKeyPair(), generateKeyPair(), generateKeyPair()];
 const projectKey = newKey();
-const field: FieldContext = { projectId: 'p1', objectType: 'ticket', objectId: 't1', field: 'title' };
-const flip = (base64: string): string => { const bytes = Buffer.from(base64, 'base64'); bytes[0] = (bytes[0] ?? 0) ^ 1; return toBase64(bytes); };
-
-describe('envelopes', () => {
-  it('opens for a rescue whoever signed it, but only with the right key and place', () => {
-    const [key, place] = [newKey(), { projectId: 'p', objectType: 'ticket', objectId: 't', field: 'title' }];
-    const envelope = sealText('Grüße', place, 1, 1, key, thief);
-    expect(() => openText(envelope, place, key, owner.publicKeys)).toThrow('Signature');
-    expect(openUnchecked(envelope, place, key)).toBe('Grüße');
-    expect(openUncheckedBytes(envelope, place, key)).toEqual(Buffer.from('Grüße'));
-    expect(() => openUnchecked(envelope, place, newKey())).toThrow();
-    expect(() => openUnchecked(envelope, { ...place, objectId: 'other' }, key)).toThrow();
-  });
-
-  const envelope = sealText('Geheim 🔐 \ufeff', field, 1, 3, projectKey, hermes);
-  const open = (changed: Partial<Record<keyof Envelope, unknown>>, where = field, key = projectKey, author = hermes.publicKeys): string =>
-    openText({ ...envelope, ...changed } as Envelope, where, key, author);
-
-  it('return the exact text to members', () => {
-    expect(open({})).toBe('Geheim 🔐 \ufeff');
-    expect(open({}, field, projectKey)).toBe(openText(JSON.parse(JSON.stringify(envelope)) as Envelope, field, projectKey, hermes.publicKeys));
-    expect(openText(sealText('', field, 1, 1, projectKey, hermes), field, projectKey, hermes.publicKeys)).toBe('');
-    expect(JSON.stringify(envelope)).not.toContain('Geheim');
-  });
-
-  it('refuse any change, other place, key or author', () => {
-    for (const changed of [
-      { epoch: 4 }, { version: 2 }, { author: keyId(thief.publicKeys) }, { salt: flip(envelope.salt) }, { nonce: flip(envelope.nonce) }, { ct: flip(envelope.ct) },
-      { sig: { ...envelope.sig, ed25519: flip(envelope.sig.ed25519) } }, { sig: { ...envelope.sig, mldsa65: flip(envelope.sig.mldsa65) } },
-    ]) expect(() => open(changed)).toThrow('Signature');
-    for (const name of ['projectId', 'objectType', 'objectId', 'field'] as const) expect(() => open({}, { ...field, [name]: 'x' })).toThrow('Signature');
-    expect(() => open({}, field, newKey())).toThrow('key does not match');
-    expect(() => open({}, field, projectKey, thief.publicKeys)).toThrow('Signature');
-    expect(isEnvelopeSigned(envelope, field, hermes.publicKeys)).toBe(true);
-  });
-
-  it('must have exactly the known form', () => {
-    for (const changed of [{ v: 2 }, { epoch: 0 }, { epoch: 1.5 }, { version: 0 }, { version: '1' }, { author: 'x' }, { author: 5 }, { salt: 'AA==' }, { nonce: '' }, { ct: 'AA==' }, { sig: null }, { sig: {} }, { sig: 'x' }]) {
-      expect(() => parseEnvelope({ ...envelope, ...changed })).toThrow();
-    }
-    expect(() => parseEnvelope('plain text')).toThrow('Expected an encrypted envelope');
-    expect(() => parseEnvelope(null)).toThrow('Expected an encrypted envelope');
-    expect(parseEnvelope({ ...envelope, extra: 'x' })).toEqual(envelope);
-    expect(() => sealText('\ud800', field, 1, 1, projectKey, hermes)).toThrow('Unicode');
-  });
-
-  it('never reuse salt, nonce or ciphertext', () => {
-    const again = sealText('Geheim 🔐 \ufeff', field, 1, 3, projectKey, hermes);
-    for (const name of ['salt', 'nonce', 'ct'] as const) expect(again[name]).not.toBe(envelope[name]);
-    expect(envelopeHash(again)).not.toBe(envelopeHash(envelope));
-  });
-});
 
 describe('wrapped project keys', () => {
   const wrapped = wrapProjectKey(projectKey, 'p1', 2, hermes.publicKeys);
@@ -79,88 +27,6 @@ describe('wrapped project keys', () => {
     // An old key presented as a new one
     expect(() => unwrapProjectKey({ ...wrapped, epoch: 3 }, 'p1', 3, hermes)).toThrow();
     expect(() => unwrapProjectKey(wrapProjectKey(Buffer.alloc(16), 'p1', 2, hermes.publicKeys), 'p1', 2, hermes)).toThrow('key length');
-  });
-});
-
-describe('chain', () => {
-  const add = (head: ChainHead, author: KeyPair = hermes, kind = 'ticket.create'): ChainEntry =>
-    appendEntry(head, { projectId: 'p1', epoch: 1, time: 1000, operationId: `op-${String(head.seq)}`, changes: [{ kind, objectId: 't1', sealed: { title: 'aa' }, plain: { column: 'bb' } }] }, author);
-  const first = add(EMPTY_CHAIN);
-  const one = verifyEntry(EMPTY_CHAIN, first, 'p1', hermes.publicKeys);
-  const second = add(one);
-
-  it('links entries and accepts them after transport', () => {
-    expect(verifyEntry(one, JSON.parse(JSON.stringify(second)) as ChainEntry, 'p1', hermes.publicKeys)).toEqual({ seq: 2, hash: entryHash(second) });
-  });
-
-  it('notices missing, repeated, reordered and foreign entries', () => {
-    expect(() => verifyEntry(EMPTY_CHAIN, second, 'p1', hermes.publicKeys)).toThrow('missing');
-    expect(() => verifyEntry(one, first, 'p1', hermes.publicKeys)).toThrow('missing');
-    expect(() => verifyEntry(one, add({ seq: 1, hash: entryHash(add(EMPTY_CHAIN)) }), 'p1', hermes.publicKeys)).toThrow('missing');
-    expect(() => verifyEntry(one, second, 'p2', hermes.publicKeys)).toThrow('another project');
-    expect(() => verifyEntry(one, second, 'p1', undefined)).toThrow('unknown member');
-    expect(() => verifyEntry(one, second, 'p1', thief.publicKeys)).toThrow('unknown member');
-    expect(() => verifyEntry(one, { ...second, changes: [] }, 'p1', hermes.publicKeys)).toThrow('without a change');
-    expect(() => verifyEntry(one, { ...second, v: 2 as 1 }, 'p1', hermes.publicKeys)).toThrow('version');
-  });
-
-  it('signs every part', () => {
-    const [change] = second.changes;
-    for (const changed of [
-      { epoch: 2 }, { time: 1 }, { operationId: 'x' }, { changes: [{ ...change, kind: 'x' }] }, { changes: [{ ...change, objectId: 'x' }] },
-      { changes: [{ ...change, sealed: { title: 'x' } }] }, { changes: [{ ...change, plain: {} }] }, { changes: [{ ...change, refers: { seq: 1, hash: 'x' } }] },
-      { changes: [change, change] },
-    ]) expect(() => verifyEntry(one, { ...second, ...changed } as ChainEntry, 'p1', hermes.publicKeys)).toThrow('Signature');
-  });
-
-  it('commits to readable values without revealing them', () => {
-    const context = { projectId: 'p1', objectId: 't1', field: 'column' };
-    const { opening, commitment } = commit('done', context);
-    expect(openingHash(opening, context)).toBe(commitment);
-    expect(openingHash({ ...opening, value: 'backlog' }, context)).not.toBe(commitment);
-    expect(openingHash(opening, { ...context, objectId: 't2' })).not.toBe(commitment);
-    expect(commit('done', context).commitment).not.toBe(commitment);
-  });
-});
-
-describe('member lists', () => {
-  const member = (agentId: string, pair: KeyPair): Member => ({ agentId, name: agentId, keys: pair.publicKeys });
-  const wrapped = wrapProjectKey(projectKey, 'p1', 1, hermes.publicKeys);
-  const list = signMemberList({ projectId: 'p1', epoch: 1, members: [member('o', owner), member('h', hermes)], wrapped: [wrapped] }, null, owner);
-  const next = (values: Partial<{ epoch: number; members: Member[] }>, signer = owner): MemberList =>
-    signMemberList({ projectId: 'p1', epoch: 1, members: [...list.members], wrapped: [], ...values }, list, signer);
-  const check = (value: MemberList, before: MemberList | null = list) => (): void => { verifyMemberList(value, before, 'p1', owner.publicKeys); };
-
-  it('are accepted from the owner in order', () => {
-    expect(check(list, null)).not.toThrow();
-    expect(check(JSON.parse(JSON.stringify(list)) as MemberList, null)).not.toThrow();
-    expect(check(next({ members: [...list.members, member('n', thief)] }))).not.toThrow();
-    expect(check(next({ epoch: 2, members: [member('o', owner)] }))).not.toThrow();
-    expect(memberListHash(list)).toHaveLength(64);
-  });
-
-  it('are refused when forged, out of order or unsafe', () => {
-    expect(check(next({}, thief))).toThrow('owner');
-    expect(check({ ...list, members: [member('t', thief)] }, null)).toThrow('owner');
-    expect(check({ ...list, encrypted: false as unknown as true }, null)).toThrow('Unknown kind');
-    expect(check({ ...list, v: 2 as unknown as 1 }, null)).toThrow('Unknown kind');
-    expect(() => { verifyMemberList(list, null, 'p2', owner.publicKeys); }).toThrow('another project');
-    expect(check(list)).toThrow('does not follow');
-    expect(check(next({}), null)).toThrow('does not follow');
-    expect(check({ ...next({}), prev: 'x' })).toThrow('owner');
-    expect(check(next({ epoch: 3 }))).toThrow('epoch');
-    expect(check(next({ members: [member('h', hermes), member('o', owner), member('h', thief)] }))).toThrow('twice');
-    expect(check(next({ members: [member('h', hermes), member('o', owner), member('x', hermes)] }))).toThrow('twice');
-    expect(check(next({ members: [member('o', owner)] }))).toThrow('new epoch');
-    // Same agent with other keys: the old ones are gone as well
-    expect(check(next({ members: [member('o', owner), member('h', thief)] }))).toThrow('new epoch');
-  });
-
-  it('name the only valid wrapped keys', () => {
-    expect(isListedKey(list, wrapped)).toBe(true);
-    expect(isListedKey(list, wrapProjectKey(newKey(), 'p1', 1, hermes.publicKeys))).toBe(false);
-    expect(isListedKey(list, { ...wrapped, epoch: 2 })).toBe(false);
-    expect(wrappedKeyHash(wrapped)).toHaveLength(64);
   });
 });
 
@@ -200,55 +66,57 @@ describe('pairing', () => {
 });
 
 it('a signature for one purpose is worthless for another', () => {
-  const signature = sign('chain-entry', { a: 1 }, owner.secretKeys);
-  expect(signature).not.toEqual(sign('member-list', { a: 1 }, owner.secretKeys));
+  const signature = sign('entry', { a: 1 }, owner.secretKeys);
+  expect(signature).not.toEqual(sign('project-card', { a: 1 }, owner.secretKeys));
 });
 
-describe('fixed vectors of format 1', () => {
+describe('fixed vectors', () => {
+  type Statement = { value: Encodable; signature: Signature };
   const vectors = JSON.parse(fs.readFileSync(new URL('../../fixtures/e2e-vectors.json', import.meta.url), 'utf8')) as {
-    owner: KeyPair; agent: KeyPair; projectKey: string; field: FieldContext; text: string; envelope: Envelope; envelopeHash: string;
-    wrapped: Parameters<typeof wrappedKeyHash>[0]; list: MemberList; listHash: string; entry: ChainEntry; entryHash: string;
-    ownerChange: { before: PublicKeys; after: PublicKeys; line: unknown; approval: Signature; list: MemberList; listHash: string; entry: ChainEntry; entryHash: string };
-    ownerChangeLost: { after: PublicKeys; entry: ChainEntry; hash: string };
-    deleteSource: ChainEntry; deleteSourceHash: string;
+    owner: KeyPair; agent: KeyPair; projectKey: string; wrapped: WrappedKey; wrappedHash: string;
+    ownerChange: { before: PublicKeys; after: PublicKeys; line: unknown; approval: Signature };
+    statements: Record<'unblock' | 'restart' | 'directory', Statement>;
     pairing: { id: string; agentNonce: string; ownerNonce: string; number: string };
+    project: {
+      id: string; line: OwnerLine; keys: string[]; wrappedKeys: WrappedKey[]; head: ChainHead; board: unknown;
+      entries: { entry: unknown; blocks: (string | null)[]; changes: { head: object; content?: object; file?: string }[] }[];
+    };
   };
-  const { agent, pairing } = vectors;
+  const { agent, owner: signer, pairing, project, statements } = vectors;
 
   it('stay readable', () => {
     expect(keyPairFromSecret(agent.secretKeys)).toEqual(agent);
-    const key = unwrapProjectKey(vectors.wrapped, 'project-1', 1, agent);
-    expect(toBase64(key)).toBe(vectors.projectKey);
-    expect(openText(vectors.envelope, vectors.field, key, agent.publicKeys)).toBe(vectors.text);
-    expect(envelopeHash(vectors.envelope)).toBe(vectors.envelopeHash);
-    verifyMemberList(vectors.list, null, 'project-1', vectors.owner.publicKeys);
-    expect(memberListHash(vectors.list)).toBe(vectors.listHash);
-    expect(isListedKey(vectors.list, vectors.wrapped)).toBe(true);
-    expect(verifyEntry(EMPTY_CHAIN, vectors.entry, 'project-1', agent.publicKeys)).toEqual({ seq: 1, hash: vectors.entryHash });
-    const { deleteSource } = vectors;
-    expect(verifyEntry({ seq: 7, hash: deleteSource.prev }, deleteSource, 'project-1', vectors.owner.publicKeys)).toEqual({ seq: 8, hash: vectors.deleteSourceHash });
-    expect(() => verifyEntry({ seq: 7, hash: deleteSource.prev }, { ...deleteSource, changes: [{ ...deleteSource.changes[0] as ChainEntry['changes'][number], parentId: 'another-project' }] }, 'project-1', vectors.owner.publicKeys)).toThrow();
-    expect(pairingNumber(pairing.id, agent.publicKeys, keyId(vectors.owner.publicKeys), pairing.agentNonce, pairing.ownerNonce)).toBe(pairing.number);
-    const { before, after, line, approval, list, listHash, entry, entryHash } = vectors.ownerChange;
+    expect(toBase64(unwrapProjectKey(vectors.wrapped, 'project-1', 1, agent))).toBe(vectors.projectKey);
+    expect(wrappedKeyHash(vectors.wrapped)).toBe(vectors.wrappedHash);
+    expect(pairingNumber(pairing.id, agent.publicKeys, keyId(signer.publicKeys), pairing.agentNonce, pairing.ownerNonce)).toBe(pairing.number);
+    const { before, after, line, approval } = vectors.ownerChange;
     expect(formerOwners(after, line)).toEqual([before]);
     expect(isOwnerChangeSigned(approval, before, after, [before])).toBe(true);
-    verifyMemberList(list, null, 'project-1', after);
-    expect(memberListHash(list)).toBe(listHash);
-    expect(verifyEntry({ seq: 1, hash: entry.prev }, entry, 'project-1', after)).toEqual({ seq: 2, hash: entryHash });
-    const { ownerChangeLost: lost } = vectors;
-    expect(verifyEntry({ seq: 1, hash: lost.entry.prev }, parseEntry(lost.entry), 'project-1', lost.after)).toEqual({ seq: 2, hash: lost.hash });
-  });
-
-  it('stay readable: what follows a restored backup', () => {
-    const { restored, owner } = vectors as unknown as { owner: KeyPair; restored: Record<'closing' | 'withEpochs' | 'purged', { entry: ChainEntry; hash: string }> & Record<'unblock' | 'restart' | 'directory', { value: Encodable; signature: Signature }> };
-    for (const { entry, hash } of [restored.closing, restored.withEpochs, restored.purged]) {
-      const parsed = parseEntry(entry);
-      expect([entryHash(parsed), isEntrySigned(parsed, owner.publicKeys)]).toEqual([hash, true]);
-    }
-    expect(restored.closing.entry.changes[0]?.closing?.purges.every((order) => isEntrySigned(order, owner.publicKeys))).toBe(true);
-    for (const [purpose, { value, signature }, keys] of [['agent-unblock', restored.unblock, owner], ['access-restart', restored.restart, agent], ['project-directory', restored.directory, owner]] as const) {
+    for (const [purpose, { value, signature }, keys] of [['agent-unblock', statements.unblock, signer], ['access-restart', statements.restart, agent], ['project-directory', statements.directory, signer]] as const) {
       expect(isSigned(purpose, value, signature, keys.publicKeys)).toBe(true);
     }
-    expect(parseDirectory(restored.directory.value)).toEqual(restored.directory.value);
+    expect(parseDirectory(statements.directory.value)).toEqual(statements.directory.value);
+  });
+
+  it('of a whole project in format 2 give the same board', () => {
+    let access = emptyAccess(project.id, project.line[0]);
+    const steps: Step[] = [];
+    const placeOf: PlaceOf = (id) => steps.map(({ entry: { seq, blocks } }) => ({ seq, index: blocks.findIndex((block) => block.id === id) })).find(({ index }) => index >= 0);
+    for (const { entry: given, blocks, changes } of project.entries) {
+      const entry = parseEntry(given);
+      const data = blocks.map((block) => (block === null ? null : Buffer.from(block, 'base64')));
+      expect(entry.blocks.every(({ hash }, index) => data[index] === null || blockHash(data[index] as Buffer) === hash)).toBe(true);
+      access = applyAccess(access, entry, project.line, placeOf);
+      const opened = openEntry({ entry, blocks: data }, Buffer.from(project.keys[entry.epoch - 1] as string, 'base64'));
+      expect(opened.content).toMatchObject({ changes: changes.map(({ head }) => ({ head })) });
+      steps.push({ ...opened, access });
+    }
+    expect(access.head).toEqual(project.head);
+    for (const wrapped of project.wrappedKeys.filter(({ recipient }) => recipient === keyId(agent.publicKeys))) {
+      expect(access.wrappedKeys.get(`${String(wrapped.epoch)}/${wrapped.recipient}`)).toBe(wrappedKeyHash(wrapped));
+      expect(toBase64(unwrapProjectKey(wrapped, project.id, wrapped.epoch, agent))).toBe(project.keys[wrapped.epoch - 1]);
+    }
+    const { columns, texts, tickets, refused } = buildBoard(project.id, project.line[0], steps);
+    expect({ columns, texts, tickets: [...tickets.values()], refused: [...refused.keys()] }).toEqual(project.board);
   });
 });

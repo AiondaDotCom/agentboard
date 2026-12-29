@@ -259,9 +259,11 @@ export class RestoreService {
     const { restores, e2e } = this.db;
     const aside = restores.aside(projectId);
     const added = new Map<string, StoredEntry>();
+    // Damaged: a whole copy is kept, for the owner to choose
+    const isReadable = this.stateOf(projectId) !== undefined;
     for (const stored of delivered) {
       const hash = entryHash(stored.entry);
-      const counting = e2e.entryAt(projectId, stored.entry.seq);
+      const counting = isReadable ? e2e.entryAt(projectId, stored.entry.seq) : undefined;
       if (!aside.has(hash) && (counting === undefined || entryHash(counting) !== hash)) added.set(hash, stored);
     }
     if (agentId === undefined) {

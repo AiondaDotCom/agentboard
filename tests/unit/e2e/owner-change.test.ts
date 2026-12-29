@@ -1,22 +1,22 @@
 import { beforeEach, describe, expect, it, vi, afterEach } from 'vitest';
 import express from 'express';
-import request from 'supertest';
+import { anyBody } from '../../../src/api/middleware/json-bodies.js';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
 import { AgentboardDB } from '../../../src/db/database.js';
-import { applyEntry, emptyBoard } from '../../../src/e2e/board.js';
-import { parseEntry } from '../../../src/e2e/chain.js';
+import { applyAccess, emptyAccess, type AccessState, type OwnerLine } from '../../../src/e2e/access.js';
 import type { Encodable } from '../../../src/e2e/encoding.js';
+import { signCard, signEntry, type Admin, type Entry, type Member } from '../../../src/e2e/entry.js';
+import { stateChanges } from '../../../src/e2e/history.js';
 import { generateKeyPair, keyId, sign, type KeyPair } from '../../../src/e2e/keys.js';
-import type { Member } from '../../../src/e2e/membership.js';
 import { formerOwners, isOutdated, OwnerChangedError, signOwnerChange, signOwnerLine } from '../../../src/e2e/owner-change.js';
 import { BoardService } from '../../../src/services/board.service.js';
 import { exampleVault } from './example-vault.js';
-import { Forge, type Submission, type Wish } from './forge.js';
+import { callServer, SealedForge } from './sealed-forge.js';
+import { change, World } from './world.js';
 
 const [first, second, third, hermes, laptop, thief] = Array.from({ length: 6 }, () => generateKeyPair()) as [KeyPair, KeyPair, KeyPair, KeyPair, KeyPair, KeyPair];
 const HERMES: Member = { agentId: 'agent-hermes', name: 'Hermes', keys: hermes.publicKeys };
 const LAPTOP: Member = { agentId: 'laptop-0001', name: 'Laptop', keys: laptop.publicKeys, computer: true };
-const ticket = (id: string, values: Wish['values'] = {}): Wish => ({ kind: 'ticket.create', id, texts: { title: id }, values });
 
 describe('the line of owner keys', () => {
   const former = [second.publicKeys, first.publicKeys];
@@ -40,145 +40,138 @@ describe('the line of owner keys', () => {
 });
 
 describe('the change in a project', () => {
-  let forge: Forge;
-  const refused = (submission: Submission, reason: RegExp): void => {
-    const before = forge.state;
-    expect(() => forge.accept(submission)).toThrow(reason);
-    expect(forge.state).toBe(before);
+  let world: World;
+  const line = (...pairs: KeyPair[]): OwnerLine => pairs.map(({ publicKeys }) => publicKeys) as unknown as OwnerLine;
+  const refused = (act: () => void, reason: RegExp): void => {
+    const { access } = world;
+    expect(act).toThrow(reason);
+    expect(world.access).toBe(access);
   };
+  const changeTo = (next: KeyPair, members: readonly Member[] = [HERMES], more: Partial<Admin> = {}): Entry => {
+    const epoch = world.access.epoch + 1;
+    const removed = world.access.members.map(({ agentId }) => agentId).filter((id) => !members.some(({ agentId }) => agentId === id));
+    return world.write(next, { epoch, admin: { owner: true, card: signCard(world.projectId, next), access: world.members(members, epoch, removed, next), ...more } });
+  };
+  const ticket = (id: string, content: Record<string, unknown> = {}): { changes: ReturnType<typeof change>[] } => ({ changes: [change('ticket.create', id, { title: id, ...content })] });
   beforeEach(() => {
-    forge = new Forge(first);
-    forge.accept(forge.creation([HERMES, LAPTOP]));
-    forge.do(hermes, ticket('ticket-0001', { assignee: HERMES.agentId }));
+    world = new World(first).start([HERMES, LAPTOP]);
+    world.write(hermes, ticket('ticket-0001', { assignee: HERMES.agentId }));
   });
 
   it('ends what the old key may do, and keeps its history readable', () => {
-    forge.confirm(second);
-    expect(isOutdated(forge.state, forge.owner.publicKeys)).toBe(true);
-    forge.accept(forge.ownerChange([HERMES]));
-    expect(isOutdated(forge.state, forge.owner.publicKeys)).toBe(false);
-    expect(forge.state).toMatchObject({ epoch: 2, owner: second.publicKeys });
-    expect(forge.state.authors.get(keyId(first.publicKeys))).toMatchObject({ agentId: null });
-    refused(forge.sign(first, [ticket('ticket-0002')]), /not a member|member/i);
-    refused(forge.sign(first, [{ kind: 'members.update', members: [HERMES] }], { epoch: 3 }), /member/i);
-    refused(forge.sign(laptop, [ticket('ticket-0002')]), /member/i);
-    forge.do(hermes, ticket('ticket-0002'));
-    forge.do(second, ticket('ticket-0003'));
+    world.line = line(second, first);
+    expect(isOutdated(world.access, second.publicKeys)).toBe(true);
+    changeTo(second);
+    expect(isOutdated(world.access, second.publicKeys)).toBe(false);
+    expect(world.access).toMatchObject({ epoch: 2, owner: second.publicKeys });
+    expect(world.access.authors.get(keyId(first.publicKeys))).toMatchObject({ agentId: null });
+    refused(() => world.write(first, ticket('ticket-0002')), /unknown member/);
+    refused(() => world.write(first, { admin: { access: world.members([HERMES]) } }), /unknown member/);
+    refused(() => world.write(laptop, ticket('ticket-0002')), /unknown member/);
+    world.write(hermes, ticket('ticket-0002'));
+    world.write(second, ticket('ticket-0003'));
+    expect([...world.board.tickets.keys()]).toEqual(['ticket-0001', 'ticket-0002', 'ticket-0003']);
+    expect(world.board.refused.size).toBe(0);
   });
 
   it('only confirms the chain of a project that was removed for good', () => {
-    forge.do(first, { kind: 'project.delete' });
-    const { seq, hash } = forge.state.deleted as NonNullable<typeof forge.state.deleted>;
-    forge.do(first, { kind: 'project.purge', refers: { seq, hash } });
-    forge.confirm(second);
-    refused(forge.ownerChange([HERMES]), /removed for good/);
-    refused(forge.sign(second, [{ kind: 'owner.change' }, { kind: 'project.update' }]), /removed for good/);
-    refused(forge.sign(thief, [{ kind: 'owner.change' }]), /new ones|keys of the owner/);
-    forge.accept(forge.sign(second, [{ kind: 'owner.change' }]));
-    expect(forge.state).toMatchObject({ purged: true, epoch: 1, owner: second.publicKeys });
-    refused(forge.sign(second, [{ kind: 'project.restore' }]), /removed for good/);
-    // Not a second time, and never without the new list while there is content
-    refused(forge.sign(second, [{ kind: 'owner.change' }]), /./);
+    world.write(first, { admin: { project: { step: 'delete' } } });
+    const { seq, hash } = world.access.deleted as NonNullable<AccessState['deleted']>;
+    world.write(first, { admin: { project: { step: 'purge', refers: { seq, hash } } } });
+    world.line = line(second, first);
+    const card = signCard(world.projectId, second);
+    refused(() => changeTo(second), /removed for good/);
+    refused(() => world.write(second, { admin: { owner: true, card }, changes: [change('project.update', world.projectId, { name: 'x' })] }), /removed for good/);
+    refused(() => world.write(thief, { admin: { owner: true, card } }), /keys of the owner/);
+    world.write(second, { admin: { owner: true, card } });
+    expect(world.access).toMatchObject({ purged: true, epoch: 1, owner: second.publicKeys });
+    refused(() => world.write(second, { admin: { project: { step: 'restore' } } }), /removed for good/);
+    refused(() => world.write(second, { admin: { owner: true, card } }), /Only the new key/);
   });
 
   it('needs a person who has confirmed the new key', () => {
-    forge.confirm(second);
-    const change = forge.ownerChange([HERMES]);
-    Object.assign(forge, { owner: first, former: [] });
-    expect(() => forge.accept(change)).toThrow(OwnerChangedError);
+    expect(() => changeTo(second)).toThrow(OwnerChangedError);
     // Not even an agreement of the old key helps
-    refused(forge.ownerChange([HERMES], [], 2, first), /Only the new key/);
-    refused(forge.ownerChange([HERMES], [], 2, hermes), /Only the new key/);
-    forge.confirm(second);
-    forge.accept(change);
+    refused(() => changeTo(first), /Only the new key/);
+    refused(() => changeTo(hermes), /Only the new key/);
+    world.line = line(second, first);
+    changeTo(second);
   });
 
   it('may skip keys, but never goes back', () => {
-    forge.confirm(second);
-    const skipped = forge.ownerChange([HERMES]);
-    forge.confirm(third);
-    const earlier = forge.state;
-    forge.accept(skipped);
-    forge.accept(forge.ownerChange([HERMES]));
-    expect(forge.state).toMatchObject({ epoch: 3, owner: third.publicKeys });
-    refused(forge.ownerChange([HERMES], [], 4, second), /Only the new key/);
-    refused(forge.ownerChange([HERMES], [], 4, first), /Only the new key/);
-    refused(forge.ownerChange([HERMES], [], 4, third), /Only the new key/);
-    forge.state = earlier;
-    forge.accept(forge.ownerChange([HERMES]));
-    expect(forge.state.owner).toEqual(third.publicKeys);
+    world.line = line(third, second, first);
+    changeTo(second);
+    changeTo(third);
+    expect(world.access).toMatchObject({ epoch: 3, owner: third.publicKeys });
+    for (const pair of [second, first, third]) refused(() => changeTo(pair), /Only the new key/);
+    world = new World(first).start([HERMES]);
+    world.line = line(third, second, first);
+    changeTo(third);
+    expect(world.access.owner).toEqual(third.publicKeys);
   });
 
-  it('is complete or refused', () => {
-    forge.confirm(second);
-    const epochs = [1];
-    const list: Wish = { kind: 'members.update', members: [HERMES], allKeysFor: { keys: second.publicKeys, epochs } };
-    const change: Wish = { kind: 'owner.change', bare: true };
-    refused(forge.sign(second, [change]), /new member list in the same entry/);
-    refused(forge.sign(second, [list, change], { epoch: 2 }), /member list/i);
-    refused(forge.ownerChange([HERMES], [ticket('ticket-0002')]), /and nothing else/);
-    refused(forge.ownerChange([HERMES, LAPTOP], [], 1), /new epoch/);
-    refused(forge.sign(second, [change, { kind: 'members.update', members: [HERMES] }], { epoch: 2 }), /not get all project keys/);
-    refused(forge.ownerChange([LAPTOP]), /assign/i);
-    forge.accept(forge.ownerChange([LAPTOP], [{ kind: 'ticket.update', id: 'ticket-0001', values: { assignee: null } }]));
-    expect(forge.state.tickets.get('ticket-0001')?.assignee).toBeNull();
+  it('ends the assignments of whoever is left out', () => {
+    world.line = line(second, first);
+    changeTo(second, [LAPTOP]);
+    expect(world.ticket('ticket-0001').assignee).toBeNull();
   });
 
   it('goes on without a project key that is gone, if the owner names it', () => {
-    forge.confirm(second);
-    refused(forge.changeWithout([1], [HERMES], [2]), /Only the key of an earlier epoch/);
-    refused(forge.changeWithout([1], [HERMES], [0]), /Only the key of an earlier epoch/);
-    const change = forge.changeWithout([1], [HERMES]);
-    expect(parseEntry(change.entry)).toEqual(change.entry);
-    for (const epochs of [[], ['1'], 1]) expect(() => parseEntry({ ...change.entry, changes: [{ ...change.entry.changes[0], epochs }] })).toThrow(/Malformed/);
-    expect(() => parseEntry({ ...change.entry, changes: [{ ...change.entry.changes[1], epochs: [1] }] })).toThrow(/Malformed/);
-    // It is part of what is signed
-    refused({ ...change, entry: { ...change.entry, changes: change.entry.changes.map(({ epochs: _, ...rest }) => rest) } }, /Signature/);
-    forge.accept(change);
-    expect([...forge.state.lostEpochs]).toEqual([1]);
-    forge.confirm(third);
-    forge.accept(forge.changeWithout([1], [HERMES], [1]));
+    world.line = line(second, first);
+    const lost = (next: KeyPair, lostEpochs: readonly number[]): Entry => {
+      const epoch = world.access.epoch + 1;
+      const access = world.members([HERMES], epoch, world.access.members.some(({ agentId }) => agentId === LAPTOP.agentId) ? [LAPTOP.agentId] : [], next);
+      const keys = Object.fromEntries(Object.entries(access.keys).filter(([place]) => !place.startsWith('1/')));
+      return world.write(next, { epoch, changes: stateChanges(world.board), admin: { owner: true, card: signCard(world.projectId, next), access: { ...access, keys }, lostEpochs } });
+    };
+    refused(() => lost(second, [2]), /Only the key of an earlier epoch/);
+    refused(() => lost(second, [0]), /Only the key of an earlier epoch/);
+    lost(second, [1]);
+    expect([...world.access.lostEpochs]).toEqual([1]);
+    world.line = line(third, second, first);
+    const epoch = 3;
+    const access = world.members([HERMES], epoch, [], third);
+    // Named once is enough
+    world.write(third, { epoch, admin: { owner: true, card: signCard(world.projectId, third), access: { ...access, keys: Object.fromEntries(Object.entries(access.keys).filter(([place]) => !place.startsWith('1/'))) } } });
+    expect(world.ticket('ticket-0001').texts['title']).toBe('ticket-0001');
   });
 
   it('reads a chain from its beginning, also one created by the new key', () => {
-    forge = new Forge(first);
-    const chain = [forge.creation([HERMES])];
-    forge.accept(chain[0] as Submission);
-    forge.confirm(second);
-    const change = forge.ownerChange([HERMES]);
-    let state = emptyBoard(forge.projectId, second.publicKeys);
-    for (const { entry, contents } of [chain[0] as Submission, change]) state = applyEntry(state, entry, contents, second.publicKeys, [first.publicKeys]);
-    expect(state.owner).toEqual(second.publicKeys);
+    world.line = line(second, first);
+    changeTo(second);
+    const read = (trusted: OwnerLine): AccessState => {
+      const places = world.placeOf;
+      let state = emptyAccess(world.projectId, trusted[0]);
+      for (const { entry } of world.stored) state = applyAccess(state, entry, trusted, (id) => { const place = places(id); return place !== undefined && place.seq < entry.seq ? place : undefined; });
+      return state;
+    };
+    expect(read(line(second, first)).owner).toEqual(second.publicKeys);
     // Without the line, the beginning is from a stranger
-    const [{ entry, contents }] = chain as [Submission];
-    expect(() => applyEntry(emptyBoard(forge.projectId, second.publicKeys), entry, contents, second.publicKeys)).toThrow();
-    const fresh = new Forge(second);
-    fresh.former = [first.publicKeys];
-    fresh.accept(fresh.creation());
-    expect(fresh.state.owner).toEqual(second.publicKeys);
+    expect(() => read(line(second))).toThrow(/unknown member/);
+    const fresh = new World(second, line(second, first)).start();
+    expect(fresh.access.owner).toEqual(second.publicKeys);
   });
 
   it('is possible for a deleted project', () => {
-    forge.do(first, { kind: 'project.delete' });
-    forge.confirm(second);
-    forge.accept(forge.ownerChange([HERMES]));
-    expect(forge.state).toMatchObject({ epoch: 2 });
-    expect(forge.state.deleted).not.toBeNull();
+    world.write(first, { admin: { project: { step: 'delete' } } });
+    world.line = line(second, first);
+    changeTo(second);
+    expect(world.access).toMatchObject({ epoch: 2 });
+    expect(world.access.deleted).not.toBeNull();
   });
 });
 
 describe('a computer of the owner', () => {
-  it('writes content, but decides nothing and gets no tickets', () => {
-    const forge = new Forge(first);
-    forge.accept(forge.creation([HERMES, LAPTOP]));
-    forge.do(laptop, ticket('ticket-0001'));
-    expect(forge.state.authors.get(keyId(laptop.publicKeys))).toMatchObject({ computer: true });
-    expect(() => forge.do(laptop, { kind: 'members.update', members: [LAPTOP] })).toThrow(/Only the owner/);
-    expect(() => forge.do(first, { kind: 'ticket.update', id: 'ticket-0001', values: { assignee: LAPTOP.agentId } })).toThrow(/assigned to members/);
+  it('writes content, but decides nothing', () => {
+    const world = new World(first).start([HERMES, LAPTOP]);
+    world.write(laptop, { changes: [change('ticket.create', 'ticket-0001', { title: 'x' })] });
+    expect(world.access.authors.get(keyId(laptop.publicKeys))).toMatchObject({ computer: true });
+    expect(() => world.write(laptop, { admin: { access: world.members([LAPTOP]) } })).toThrow(/Only the owner/);
     // The mark is signed: an agent cannot be passed off as a computer
-    const { entry, contents } = forge.sign(first, [{ kind: 'members.update', members: [HERMES, LAPTOP] }]);
-    const list = contents[0]?.list;
-    expect(() => forge.accept({ entry, contents: [{ list: { ...list, members: list?.members.map((member) => ({ ...member, computer: true })) } as never }] })).toThrow();
+    const access = world.members([HERMES, LAPTOP]);
+    const entry = signEntry(world.head, { projectId: world.projectId, epoch: 1, time: 1, operationId: 'operation', blocks: [], admin: { access } }, first);
+    const forged = { ...entry, admin: { access: { ...access, members: access.members.map((member) => ({ ...member, computer: true as const })) } } };
+    expect(() => applyAccess(world.access, forged, world.line, world.placeOf)).toThrow(/Signature/);
   });
 });
 
@@ -188,8 +181,8 @@ describe('the server', () => {
   let db: AgentboardDB;
   let service: BoardService;
   let app: express.Express;
-  let forge: Forge;
-  const send = async (method: 'get' | 'post' | 'put', route: string, body?: object, headers: object = admin): Promise<request.Response> => request(app)[method](`/api/e2e${route}`).set(headers).send(body);
+  let forge: SealedForge;
+  const send = async (method: 'get' | 'post' | 'put', route: string, body?: object, headers: object = admin): ReturnType<typeof callServer> => callServer(app, method, route, headers, body);
   const changeTo = (next: KeyPair, before: KeyPair[], number: number): Record<string, unknown> => {
     const former = before.map(({ publicKeys }) => publicKeys);
     const vault = exampleVault(number);
@@ -202,12 +195,12 @@ describe('the server', () => {
     service = new BoardService(db);
     service.applyEnvironmentKeys({ admin: ADMIN_KEY });
     app = express();
-    app.use(express.json({ limit: '12mb' }));
+    app.use(anyBody({ limit: 72 * 1024 * 1024 }));
     app.use('/api/e2e', createE2eRoutes(service));
     await send('put', '/owner', { keys: first.publicKeys });
     const vault = exampleVault(1);
     await send('put', '/owner/vault', { vault, signature: sign('owner-vault', vault as unknown as Encodable, first.secretKeys) });
-    forge = new Forge(first);
+    forge = new SealedForge(first);
     const creation = forge.creation([LAPTOP]);
     expect((await send('post', '/projects', creation)).status).toBe(200);
     forge.accept(creation);
@@ -233,7 +226,7 @@ describe('the server', () => {
     expect((await send('put', '/owner/change', changeTo(second, [third, first], 3))).status).toBe(200);
     expect(service.e2e.formerOwners().map(keyId)).toEqual([third, first].map(({ publicKeys }) => keyId(publicKeys)));
     // A project of the third key counts now
-    const theirs = new Forge(third).creation([LAPTOP]);
+    const theirs = new SealedForge(third).creation([LAPTOP]);
     expect((await send('post', '/projects', theirs)).body.code).toBe('owner_changed');
   });
 
@@ -255,14 +248,14 @@ describe('the server', () => {
   });
 
   it('takes only the change in projects of the old key', async () => {
-    const early = forge.sign(first, [ticket('ticket-0001')]);
+    const early = forge.sign(first);
     await send('put', '/owner/change', changeTo(second, [first], 2));
     const answer = await send('post', entries(), early);
     expect([answer.status, answer.body.code]).toEqual([409, 'owner_changed']);
-    expect((await send('post', entries(), forge.sign(laptop, [ticket('ticket-0001')]))).status).toBe(409);
+    expect((await send('post', entries(), forge.sign(laptop))).status).toBe(409);
     // The former key opens the project until then
     expect((await send('get', `${entries()}?after=0`)).body.keys).toMatchObject([{ recipient: keyId(first.publicKeys) }]);
-    const trap = new Forge(first).creation([LAPTOP]);
+    const trap = new SealedForge(first).creation([LAPTOP]);
     expect((await send('post', '/projects', trap)).body.code).toBe('owner_changed');
     forge.confirm(second);
     const agent = service.createAgent('Hermes');
@@ -272,10 +265,10 @@ describe('the server', () => {
     forge.accept(change);
     expect((await send('get', `${entries()}?after=0`)).body.keys).toHaveLength(2);
     // A person writes with the key of a computer, too
-    const written = forge.sign(laptop, [ticket('ticket-0001')]);
+    const written = forge.sign(laptop);
     expect((await send('post', entries(), written)).status).toBe(200);
     forge.accept(written);
-    expect((await send('post', entries(), forge.sign(first, [ticket('ticket-0002')]))).body.error).toMatch(/member/i);
+    expect((await send('post', entries(), forge.sign(first))).body.error).toMatch(/member/i);
     expect(new BoardService(db).e2e.list('person')).toHaveLength(1);
   });
 

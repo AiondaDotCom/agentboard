@@ -11,7 +11,8 @@ import { TransportEndpoint, type TransportLimits } from '../../../src/api/transp
 import { PART_LIMITS } from '../../../src/api/held-parts.js';
 import { inParts, Joined } from '../../../src/e2e/parts.js';
 import { generateKeyPair, keyId } from '../../../src/e2e/keys.js';
-import { LARGEST_FIRST_MESSAGE, Session, startHandshake, type HelloAnswer } from '../../../src/e2e/transport.js';
+import { decodeFrame, encodeFrame, LARGEST_FIRST_MESSAGE, Session, startHandshake, type Frame, type HelloAnswer } from '../../../src/e2e/transport.js';
+import { BODY_TYPE, decodeBody, encodeBody } from '../../../src/e2e/wire.js';
 
 const keys = generateKeyPair();
 const signIn = (session: SignInSession, input: unknown): { version: number; token: string } => {
@@ -51,8 +52,9 @@ beforeEach(async ({ task }) => {
   app.use(express.json({ limit: '30mb' }));
   app.use((req, _res, next) => { seen.push({ inner: endpoint.isInner(req), headers: req.headers }); next(); });
   app.all('/api/echo', (req, res) => { res.status(req.method === 'DELETE' ? 409 : 200).setHeader('Set-Cookie', 'a=b').json({ method: req.method, query: req.query, body: req.body as unknown }); });
+  app.get('/api/bytes', (_req, res) => { res.type(BODY_TYPE).send(encodeBody({ blocks: [Buffer.from([0, 255])] })); });
   app.get('/api/large', (_req, res) => { res.send('x'.repeat(17 * 1024 * 1024)); });
-  app.get('/api/quotes', (_req, res) => { res.send('"'.repeat(10_000_000)); });
+  app.get('/api/almost', (_req, res) => { res.send('x'.repeat(16 * 1024 * 1024 - 100)); });
   app.get('/api/huge', (_req, res) => { res.send('x'.repeat(40 * 1024 * 1024)); });
   app.get('/api/empty', (_req, res) => { res.removeHeader('Content-Type'); res.status(204).end(); });
   app.get('/api/broken', (req) => { req.socket.destroy(); });
@@ -69,7 +71,16 @@ const post = async (path: string, body: unknown, headers: Record<string, string>
   const response = await fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
   return { status: response.status, body: await response.json() };
 };
-const exchange = (id: string, frame: unknown): ReturnType<typeof post> => post('/e', { frame }, { 'Agentboard-Session': id });
+/** The body is a frame if the server took the message, otherwise an error. */
+const exchange = async (id: string, message: Frame | Buffer): Promise<{ status: number; body: any }> => { // eslint-disable-line @typescript-eslint/no-explicit-any
+  const response = await fetch(`${base}/e`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Agentboard-Session': id }, body: Buffer.isBuffer(message) ? message : encodeFrame(message) });
+  return { status: response.status, body: response.status === 200 ? decodeFrame(Buffer.from(await response.arrayBuffer())) : await response.json() };
+};
+/** What is inside of a message. Bodies are bytes. */
+const inside = (request: object): Buffer => {
+  const { body } = request as { body?: unknown };
+  return encodeBody(typeof body === 'string' ? { ...request, body: Buffer.from(body) } : request);
+};
 /** Announces a body of 20 MB and sends the beginning of it. The answer, if there is one before the rest arrives. */
 async function announce(headers: string, start = ''): Promise<{ socket: Socket; answer: Promise<string> }> {
   const socket = connectTcp((http.address() as AddressInfo).port, '127.0.0.1');
@@ -83,11 +94,12 @@ async function connect(address = '10.0.0.1', credential?: string): Promise<Sessi
   return finish((await post('/e/handshake', hello, { 'X-Forwarded-For': address })).body as HelloAnswer, keyId(keys.publicKeys));
 }
 async function send(session: Session, request: unknown): Promise<{ status: number; headers: Record<string, unknown>; body: any }> { // eslint-disable-line @typescript-eslint/no-explicit-any
-  const frame = session.seal('request', Buffer.from(typeof request === 'string' ? request : JSON.stringify(request)));
+  const frame = session.seal('request', typeof request === 'string' ? Buffer.from(request) : inside(request as object));
   const { status, body } = await exchange(session.id, frame);
   expect(status).toBe(200);
-  const inner = JSON.parse(session.open('request', body.frame, frame.n).content.toString()) as { status: number; headers: Record<string, unknown>; body: string };
-  return { ...inner, body: inner.body.startsWith('{') ? JSON.parse(inner.body) as unknown : inner.body };
+  const inner = decodeBody(session.open('request', body as Frame, frame.n).content) as { status: number; headers: Record<string, unknown>; body: Buffer; part?: unknown };
+  const text = inner.body.length < 10_000 ? inner.body.toString() : '';
+  return { ...inner, body: 'part' in inner || inner.headers['content-type'] === BODY_TYPE ? inner.body : text.startsWith('{') ? JSON.parse(text) as unknown : text };
 }
 
 describe('/e', () => {
@@ -103,6 +115,24 @@ describe('/e', () => {
     expect(await send(session, { method: 'GET', path: '/api/empty' })).toEqual({ status: 204, headers: {}, body: '' });
     await fetch(`${base}/api/echo`);
     expect(seen.at(-1)?.inner).toBe(false);
+  });
+
+  it('carries bytes as they are', async () => {
+    const { headers, body } = await send(await connect(), { method: 'GET', path: '/api/bytes' });
+    expect([headers['content-type'], decodeBody(body as Buffer)]).toEqual([BODY_TYPE, { blocks: [Buffer.from([0, 255])] }]);
+  });
+
+  it('says who has to be updated', async () => {
+    const { formats, ...rest } = startHandshake().hello;
+    // The first published client: no formats, and another number
+    for (const old of [{ ...rest, v: 1 }, rest]) expect(await post('/e/handshake', old)).toMatchObject({ status: 426, body: { code: 'client_outdated', error: expect.stringMatching(/Update agentboard-client/) } });
+    expect(await post('/e/handshake', { ...rest, v: 3, formats })).toMatchObject({ status: 426, body: { code: 'server_outdated' } });
+    const { hello, finish } = startHandshake(undefined, undefined, [9]);
+    const { status, body } = await post('/e/handshake', hello);
+    expect(status).toBe(200);
+    expect(() => finish(body, keyId(keys.publicKeys))).toThrow(expect.objectContaining({ code: 'server_outdated' }) as Error);
+    // It has an id, but no connection
+    expect((await exchange((body as HelloAnswer).sessionId, Buffer.alloc(40))).body).toMatchObject({ code: 'session_unknown' });
   });
 
   it('uses the token of a sign-in from then on, and only in this connection', async () => {
@@ -127,7 +157,7 @@ describe('/e', () => {
     for (const path of ['/e', '/mcp', '/graphql', '/api/../mcp', '/api/%2e%2e/mcp', 'http://example.org/api/x', '//example.org/api/', '', 5]) {
       expect(await send(session, { method: 'GET', path }), String(path)).toMatchObject({ status: 400 });
     }
-    for (const wrong of ['no json', { method: 'TRACE', path: '/api/echo' }, { path: '/api/echo' }, { method: 'POST', path: '/api/echo', body: {} }]) {
+    for (const wrong of ['no json', { method: 'TRACE', path: '/api/echo' }, { path: '/api/echo' }, { method: 'POST', path: '/api/echo', body: {} }, { method: 'POST', path: '/api/echo', body: [Buffer.from('x')] }]) {
       expect(await send(session, wrong)).toMatchObject({ status: 400 });
     }
     expect(seen).toHaveLength(0);
@@ -141,8 +171,8 @@ describe('/e', () => {
 
   describe('in parts', () => {
     const key = { 'X-Api-Key': 'k', 'Content-Type': 'application/json' };
-    const large = JSON.stringify({ text: 'ü"'.repeat(5_000_000) });
-    const inside = async (session: Session, headers: object, change = (part: object): object => part): Promise<number[]> => {
+    const large = JSON.stringify({ text: 'ü"'.repeat(6_000_000) });
+    const upload = async (session: Session, headers: object, change = (part: object): object => part): Promise<number[]> => {
       const answers = [];
       for (const { part, body } of inParts(Buffer.from(large))) answers.push((await send(session, { method: 'POST', path: '/api/echo', headers, part: change(part), body })).status);
       return answers;
@@ -173,14 +203,14 @@ describe('/e', () => {
     it('refuses parts that do not belong together', async () => {
       const session = await connect();
       await send(session, { credentials: key });
-      expect(await inside(session, key, (part) => ({ ...part, index: 1 }))).toEqual([429, 429]);
-      expect(await inside(session, key, (part) => ({ ...part, count: 99 }))).toEqual([400, 400]);
+      expect(await upload(session, key, (part) => ({ ...part, index: 1 }))).toEqual([429, 429]);
+      expect(await upload(session, key, (part) => ({ ...part, count: 99 }))).toEqual([400, 400]);
       expect(seen).toHaveLength(0);
     });
 
-    it('splits an answer that only its spelling makes too large, and gives up on the largest', async () => {
+    it('splits an answer that is too large only together with its headers, and gives up on the largest', async () => {
       const session = await connect();
-      expect(await send(session, { method: 'GET', path: '/api/quotes', headers: key })).toMatchObject({ status: 200, part: { count: 1 } });
+      expect(await send(session, { method: 'GET', path: '/api/almost', headers: key })).toMatchObject({ status: 200, part: { index: 0, count: 2 } });
       expect(await send(session, { method: 'GET', path: '/api/huge', headers: key })).toMatchObject({ status: 500, body: { error: 'The answer is too large' } });
     });
   });
@@ -196,10 +226,10 @@ describe('/e', () => {
 
     it('takes large messages only after valid credentials', async () => {
       const session = await connect();
-      const request = (headers: object, length: number): string => JSON.stringify({ method: 'POST', path: '/api/echo', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify('x'.repeat(length)).replace(/.*/, '{"a":$&}') });
+      const request = (headers: object, length: number): object => ({ method: 'POST', path: '/api/echo', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify('x'.repeat(length)).replace(/.*/, '{"a":$&}') });
       const large = request({ 'X-Api-Key': 'k' }, 1_000_000);
-      const status = async (): Promise<number> => (await exchange(session.id, session.seal('request', Buffer.from(large)))).status;
-      expect(await send(session, request({}, LARGEST_FIRST_MESSAGE - 200))).toMatchObject({ status: 200 });
+      const status = async (): Promise<number> => (await exchange(session.id, session.seal('request', inside(large)))).status;
+      expect(await send(session, request({}, LARGEST_FIRST_MESSAGE - 250))).toMatchObject({ status: 200 });
       expect(await status()).toBe(413);
       for (const credentials of [{ 'X-Api-Key': 'wrong' }, null]) expect(await send(session, { credentials })).toMatchObject({ status: 401 });
       expect(await status()).toBe(413);
@@ -210,7 +240,7 @@ describe('/e', () => {
 
   it('refuses repeated, changed and foreign messages without executing them', async () => {
     const session = await connect();
-    const frame = session.seal('request', Buffer.from('{"method":"POST","path":"/api/echo"}'));
+    const frame = session.seal('request', inside({ method: 'POST', path: '/api/echo' }));
     expect((await exchange(session.id, { ...frame, n: 2 })).body).toMatchObject({ code: 'refused' });
     expect((await exchange((await connect()).id, frame)).status).toBe(400);
     expect((await exchange(session.id, frame)).status).toBe(200);
@@ -221,13 +251,13 @@ describe('/e', () => {
   it('ends connections after an hour', async () => {
     const session = await connect();
     now += 60 * 60 * 1000;
-    const frame = session.seal('request', Buffer.from('{}'));
+    const frame = session.seal('request', encodeBody({}));
     for (const id of [session.id, 'unknown', '']) expect(await exchange(id, frame)).toMatchObject({ status: 401, body: { code: 'session_unknown' } });
     await connect();
   });
 
   it('refuses malformed and oversized handshakes', async () => {
-    expect((await post('/e/handshake', { v: 2 })).status).toBe(400);
+    expect((await post('/e/handshake', { v: 2, formats: [2] })).status).toBe(400);
     expect((await post('/e/handshake', '{')).body).toEqual({ error: 'Malformed request' });
     expect((await post('/e/handshake', { v: 1, random: 'x'.repeat(9000) })).status).toBe(413);
     expect((await fetch(`${base}/e`, { method: 'POST' })).status).toBe(401);
@@ -235,10 +265,12 @@ describe('/e', () => {
 
   it('survives messages that are not what they should be', async () => {
     const session = await connect();
-    const frame = session.seal('request', Buffer.from('{}'));
+    const frame = session.seal('request', encodeBody({}));
     for (const id of ['__proto__', 'size', `${session.id}, ${session.id}`]) expect((await exchange(id, frame)).status).toBe(401);
-    expect((await post('/e', { session: session.id, frame })).status).toBe(401);
-    for (const wrong of [null, 'x', { n: { valueOf: 1 } }, { n: 1, ct: { toString: 1 } }]) expect((await exchange(session.id, wrong)).status).toBe(400);
+    expect((await post('/e', { session: session.id })).status).toBe(401);
+    for (const wrong of [Buffer.alloc(0), Buffer.alloc(15), Buffer.alloc(40, 255), Buffer.concat([encodeFrame(frame), Buffer.from('x')])]) expect((await exchange(session.id, wrong)).status).toBe(400);
+    // Of the first version
+    expect((await post('/e', { frame: { n: 1, ct: 'AAAA' } }, { 'Agentboard-Session': session.id })).status).toBe(400);
     const seal = vi.spyOn(Session.prototype, 'seal').mockImplementation(() => { throw new Error('unexpected'); });
     try {
       expect(await exchange(session.id, frame)).toEqual({ status: 500, body: { error: 'The request failed' } });
@@ -265,7 +297,7 @@ describe('/e', () => {
   });
 
   it('limits open connections by ending those that never signed in', async () => {
-    const alive = async (session: Session): Promise<boolean> => (await exchange(session.id, session.seal('request', Buffer.from('{}')))).status === 200;
+    const alive = async (session: Session): Promise<boolean> => (await exchange(session.id, session.seal('request', encodeBody({})))).status === 200;
     const signIn = (session: Session): Promise<unknown> => send(session, { method: 'GET', path: '/api/echo', headers: { 'X-Api-Key': 'k' } });
     const known = await connect();
     await signIn(known);
@@ -292,8 +324,8 @@ describe('/e', () => {
     // Only its own later ones have pushed it out, not the repetitions
     const next = await connect('10.0.0.3', 'k');
     for (let n = 0; n < 4; n++) await shake('10.0.0.4', hello);
-    expect((await exchange(next.id, next.seal('request', Buffer.from('{}')))).status).toBe(200);
-    expect((await exchange(mine.id, mine.seal('request', Buffer.from('{}')))).status).toBe(401);
+    expect((await exchange(next.id, next.seal('request', encodeBody({})))).status).toBe(200);
+    expect((await exchange(mine.id, mine.seal('request', encodeBody({})))).status).toBe(401);
   });
 
   it('limits: a client with a wrong clock connects as a stranger', async () => {
@@ -306,7 +338,7 @@ describe('/e', () => {
   });
 
   it('limits: a flood of connections does not end those of others', async () => {
-    const alive = async (session: Session): Promise<boolean> => (await exchange(session.id, session.seal('request', Buffer.from('{}')))).status === 200;
+    const alive = async (session: Session): Promise<boolean> => (await exchange(session.id, session.seal('request', encodeBody({})))).status === 200;
     // Has not sent anything yet, but has shown its credentials
     const agent = await connect('10.0.0.1', 'k');
     const victim = await connect('10.0.0.2');
@@ -323,6 +355,7 @@ describe('/e', () => {
   });
 
   describe('live', () => {
+    const message = (session: Session, text: string): Buffer => Buffer.concat([Buffer.from(session.id), encodeFrame(session.seal('live', Buffer.from(text)))]);
     interface Line { socket: WebSocket; send: (text: string) => void; next: () => Promise<string>; closed: Promise<number> }
     /** A client that only trusts what it can open. */
     async function live(session: Session, first: unknown = { headers: { 'X-Api-Key': 'k', Origin: 'http://other.example' } }): Promise<Line> {
@@ -330,13 +363,13 @@ describe('/e', () => {
       const waiting: string[] = [];
       const readers: ((text: string) => void)[] = [];
       socket.on('message', (data: Buffer) => {
-        const text = session.open('live', (JSON.parse(data.toString()) as { frame: unknown }).frame).content.toString();
+        const text = session.open('live', decodeFrame(data)).content.toString();
         const reader = readers.shift();
         if (reader === undefined) waiting.push(text); else reader(text);
       });
       const closed = new Promise<number>((resolve) => { socket.on('close', resolve); });
       await once(socket, 'open');
-      const send = (text: string): void => { socket.send(JSON.stringify({ session: session.id, frame: session.seal('live', Buffer.from(text)) })); };
+      const send = (text: string): void => { socket.send(message(session, text)); };
       send(JSON.stringify(first));
       return { socket, send, closed, next: () => new Promise((resolve) => { const text = waiting.shift(); if (text === undefined) readers.push(resolve); else resolve(text); }) };
     }
@@ -367,9 +400,9 @@ describe('/e', () => {
 
     it('ends when a message is repeated, missing, changed or too large', async () => {
       const breaks: ((line: Line, session: Session) => void)[] = [
-        (line, session): void => { const text = JSON.stringify({ frame: session.seal('live', Buffer.from('twice')) }); line.socket.send(text); line.socket.send(text); },
+        (line, session): void => { const text = message(session, 'twice'); line.socket.send(text); line.socket.send(text); },
         (line, session): void => { session.seal('live', Buffer.from('dropped')); line.send('after'); },
-        (line): void => { line.socket.send('{"frame":{"n":2,"ct":"AAAA"}}'); },
+        (line): void => { line.socket.send(Buffer.concat([Buffer.alloc(36), encodeFrame({ n: 2, ct: Buffer.from('AAAA') })])); },
         (line): void => { line.socket.send('no json'); },
         (line): void => { line.socket.send('x'.repeat(200 * 1024)); },
         (line): void => { line.send('large'); },
@@ -388,8 +421,6 @@ describe('/e', () => {
       const line = await live(session);
       await line.next();
       expect(await (await live(session)).closed).toBe(4401);
-      const { hello } = startHandshake();
-      expect(hello.v).toBe(1);
       const other = await connect();
       now += 60 * 60 * 1000;
       expect(await (await live(other)).closed).toBe(4401);
