@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { boundsOf, HISTORY, instructionField, ORIGIN, titleField, type BoardTicket } from '../../src/e2e/board.js';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { ColumnDef } from '../../src/types.js';
 import { ownValue } from './own-value.js';
 import { message, type Message } from './message.js';

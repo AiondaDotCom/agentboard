@@ -13,7 +13,7 @@ import { Restore, type ReviewedHead, type ProjectRestore } from '../src/restore.
 import { lostChanges } from '../src/after-restore.js';
 import { Invitation, pairAgent } from '../src/pairing.js';
 import { replaceOwner } from '../src/replace-owner.js';
-import { appendEntry, type ChainEntry } from '../../src/e2e/chain.js';
+import { appendEntry, type ChainEntry } from '../../src/e2e/entry.js';
 import { closingOf } from '../../src/e2e/restore.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import type { Identity } from '../src/store.js';

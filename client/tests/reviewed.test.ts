@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChainEntry } from '../../src/e2e/chain.js';
+import type { ChainEntry } from '../../src/e2e/entry.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { Workspace, type Project } from '../src/project.js';

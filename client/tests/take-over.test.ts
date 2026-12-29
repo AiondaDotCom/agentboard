@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request } from 'express';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { TamperError, Workspace, type Project } from '../src/project.js';
 import { format, MessageError } from '../src/message.js';

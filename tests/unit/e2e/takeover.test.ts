@@ -14,7 +14,7 @@ import { createTicketTrashRoutes } from '../../../src/api/routes/trash.js';
 import { AgentboardDB } from '../../../src/db/database.js';
 import type { ChainEntry } from '../../../src/e2e/chain.js';
 import { generateKeyPair, keyId, type KeyPair } from '../../../src/e2e/keys.js';
-import type { TakeoverSource } from '../../../src/e2e/takeover.js';
+import type { TakeoverSource } from '../../../src/e2e/takeover-source.js';
 import { EVENTS, pubsub } from '../../../src/graphql/pubsub.js';
 import { registerMcpTools } from '../../../src/mcp-server.js';
 import { BoardService } from '../../../src/services/board.service.js';

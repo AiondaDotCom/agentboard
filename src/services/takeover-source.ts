@@ -1,5 +1,5 @@
 import type { AgentboardDB } from '../db/database.js';
-import type { SourceDiagram, SourceDraft, SourceTicket, TakeoverSource } from '../e2e/takeover.js';
+import type { SourceDiagram, SourceDraft, SourceTicket, TakeoverSource } from '../e2e/takeover-source.js';
 import type { DeletedTicket, Project, Ticket } from '../types.js';
 import { ConflictError, NotFoundError } from './errors.js';
 

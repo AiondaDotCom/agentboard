@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { appendEntry, commit, EMPTY_CHAIN, entryHash, type ChainEntry, type Closing } from '../src/e2e/chain.js';
 import { encode, toBase64 } from '../src/e2e/encoding.js';
-import { envelopeHash, sealText, wrapProjectKey, wrappedKeyHash } from '../src/e2e/envelope.js';
+import { envelopeHash, sealText, wrapProjectKey, wrappedKeyHash } from '../src/e2e/wrapped-key.js';
 import { generateKeyPair, keyId, sign } from '../src/e2e/keys.js';
 import { memberListHash, signMemberList } from '../src/e2e/membership.js';
 import { signOwnerChange, signOwnerLine } from '../src/e2e/owner-change.js';

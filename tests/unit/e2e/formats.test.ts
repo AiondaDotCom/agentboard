@@ -6,7 +6,7 @@ import { parseDirectory } from '../../../src/e2e/directory.js';
 import { toBase64, type Encodable } from '../../../src/e2e/encoding.js';
 import {
   envelopeHash, isEnvelopeSigned, openText, openUnchecked, openUncheckedBytes, parseEnvelope, sealText, unwrapProjectKey, wrapProjectKey, wrappedKeyHash, type Envelope, type FieldContext,
-} from '../../../src/e2e/envelope.js';
+} from '../../../src/e2e/wrapped-key.js';
 import { generateKeyPair, isSigned, keyId, keyPairFromSecret, sign, type KeyPair, type PublicKeys, type Signature } from '../../../src/e2e/keys.js';
 import { formerOwners, isOwnerChangeSigned } from '../../../src/e2e/owner-change.js';
 import { isListedKey, memberListHash, signMemberList, verifyMemberList, type Member, type MemberList } from '../../../src/e2e/membership.js';

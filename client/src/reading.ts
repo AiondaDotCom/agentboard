@@ -1,6 +1,6 @@
 import { parseChange, ticketIdOf, type BoardState, type BoardTicket, type Change, type FileRef, type Text } from '../../src/e2e/board.js';
 import { entryHash, type Entry } from '../../src/e2e/entry.js';
-import { unwrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/envelope.js';
+import { unwrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { buildBoard, openEntry, type OpenedEntry, type Step } from '../../src/e2e/history.js';
 import { keyId, type KeyPair } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
@@ -135,7 +135,7 @@ const known = (texts: Readonly<Record<string, Text | undefined>>): Record<string
 /** The written down state of a ticket as the changes that lead to it. Whoever wrote each of them is only said by the owner. */
 function unfold(ticket: BoardTicket, by: Pick<Read, 'seq' | 'hash' | 'author' | 'time'>): Read[] {
   const { id, texts, comments, drafts, diagrams, deleted } = ticket;
-  type Written = { readonly author: string; readonly time: number; readonly seq?: number; readonly hash?: string };
+  interface Written { readonly author: string; readonly time: number; readonly seq?: number; readonly hash?: string }
   const read = (kind: string, { author, time, seq = by.seq, hash = by.hash }: Written, about: { objectId?: string; refers?: Change['refers']; file?: FileRef; texts?: Readonly<Record<string, Text | undefined>>; values?: Record<string, unknown> }): Read => ({
     seq, hash, author, time: iso(time), ticketId: id, texts: known(about.texts ?? {}), values: about.values ?? {}, unreadable: Object.values(about.texts ?? {}).includes(null),
     change: { kind, objectId: about.objectId ?? id, ...(about.objectId === undefined ? {} : { parentId: id }), ...(about.refers === undefined ? {} : { refers: about.refers }), ...(about.file === undefined ? {} : { file: about.file }) },

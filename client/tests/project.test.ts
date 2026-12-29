@@ -5,13 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Request } from 'express';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
+import type { Entry } from '../../src/e2e/entry.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { serverAddress } from '../src/api.js';
 import { OwnerDoor } from '../src/owner.js';
-import { ownerOf, TamperError, UNREADABLE, Workspace, type Project } from '../src/project.js';
-import { projectView } from '../src/view.js';
+import { ownerOf, TamperError, Workspace, type Project } from '../src/project.js';
+import { projectView, refusedViews } from '../src/view.js';
 import { Store } from '../src/store.js';
-import { ADMIN_KEY, TestServer } from './server.js';
+import { submit } from './forge.js';
+import { ADMIN_KEY, TestServer, titles } from './server.js';
 
 let server: TestServer;
 let owner: Workspace;
@@ -30,7 +32,6 @@ const restarted = async (name = 'owner'): Promise<Project> => {
   const store = server.store(name);
   return new Workspace(store.requireIdentity(), store).open(project.id);
 };
-const titles = (opened: Project): string[] => [...opened.state.tickets.values()].map((ticket) => opened.text(ticket.sealed['title'], 'ticket', ticket.id, 'title'));
 
 describe('setting up', () => {
   it('keeps API keys away from readable connections', () => {
@@ -51,7 +52,7 @@ describe('setting up', () => {
   });
 
   it('keeps private files private', () => {
-    for (const file of ['identity.json', `projects/${project.id}.jsonl`]) expect(fs.statSync(path.join(server.directory, 'owner', file)).mode & 0o777).toBe(0o600);
+    for (const file of ['identity.json', `projects/${project.id}.chain`]) expect(fs.statSync(path.join(server.directory, 'owner', file)).mode & 0o777).toBe(0o600);
     expect(fs.statSync(path.join(server.directory, 'owner')).mode & 0o777).toBe(0o700);
     expect(() => server.store('owner').entries('../identity')).toThrow(/Invalid project id/);
   });
@@ -141,14 +142,15 @@ describe('working together', () => {
   it('removes content for good from the local copy too', async () => {
     const id = await project.createTicket({ title: 'Gone' });
     await project.createTicket({ title: 'Stays' });
-    const file = path.join(server.directory, 'owner/projects', `${project.id}.jsonl`);
-    const cipherText = project.state.tickets.get(id)?.sealed['title']?.ct ?? '-';
-    expect(fs.readFileSync(file, 'utf8')).toContain(cipherText);
+    const entry = project.entries[1] as Entry;
+    const blocks = (): (Buffer | null)[] => server.store('owner').blocks(project.id, { entry });
+    expect(blocks()).not.toContain(null);
     await project.deleteTicket(id);
     await project.restoreTicket(id);
     await project.deleteTicket(id);
     await project.purgeTicket(id, project.state.head);
-    expect(fs.readFileSync(file, 'utf8')).not.toContain(cipherText);
+    // Only the head stays, which says that something was there
+    expect(blocks().map((data) => data !== null)).toEqual([true, false]);
     expect(titles(await restarted())).toEqual(['Stays']);
     await project.delete();
     await project.restore();
@@ -160,34 +162,34 @@ describe('working together', () => {
 });
 
 describe('a malicious member', () => {
-  it('cannot stop others with a text nobody can decrypt', async () => {
+  it('cannot stop others with content nobody can decrypt, or that breaks a rule', async () => {
     const agent = await server.agent(owner, 'Hermes', [project.id]);
     const other = await owner.create('Other', '', DEFAULT_COLUMNS);
     const theirs = await agent.open(project.id);
     const id = await theirs.createTicket({ title: 'Fine' });
-    const keys = (theirs as unknown as { projectKeys: Map<number, Uint8Array> }).projectKeys;
-    const right = keys.get(1) as Uint8Array;
-    keys.set(1, new Uint8Array(32));
     // Signed correctly, encrypted with a wrong key
-    await theirs.updateProject({ name: 'Broken' });
-    await theirs.updateTicket(id, { title: 'Broken' });
-    keys.set(1, right);
+    await submit(agent, theirs, { changes: [{ head: { kind: 'project.update', objectId: project.id }, content: { name: 'Broken' } }], key: new Uint8Array(32) });
+    await theirs.sync();
+    await submit(agent, theirs, { changes: [{ head: { kind: 'ticket.update', objectId: id }, content: { column: 'nowhere' } }] });
     const opened = await owner.refresh();
-    expect(opened).toHaveLength(2);
-    expect(opened.map((found) => projectView(found).name).sort()).toEqual(['Other', UNREADABLE]);
-    expect(titles(project)).toEqual([UNREADABLE]);
-    await project.updateProject({ name: 'Repaired' });
-    await project.updateTicket(id, { title: 'Repaired' });
-    expect(projectView(project).name).toBe('Repaired');
-    expect(titles(project)).toEqual(['Repaired']);
+    expect(opened.map((found) => projectView(found).name).sort()).toEqual(['Other', 'Secret']);
+    await theirs.sync();
+    for (const each of [project, theirs]) {
+      expect(titles(each)).toEqual(['Fine']);
+      expect(refusedViews(each).map(({ seq, author }) => ({ seq, author }))).toEqual([{ seq: 5, author: 'Hermes' }, { seq: 4, author: 'Hermes' }]);
+      expect(each.changesAt(5)).toEqual([]);
+    }
+    await project.updateTicket(id, { title: 'Goes on' });
+    await theirs.sync();
+    expect(titles(theirs)).toEqual(['Goes on']);
     expect(other.state.deleted).toBeNull();
   });
 
   it('cannot make a ticket unreachable with a similar id', async () => {
     const id = await project.createTicket({ title: 'Victim' });
     const similar = `${id}x`;
-    const draft = project as unknown as { write: (build: (draft: unknown) => unknown) => Promise<void>; add: (...args: unknown[]) => void };
-    await draft.write((given) => { draft.add(given, 'ticket.create', 'ticket', similar, { title: 'Similar' }, { column: 'backlog' }); return given; });
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.create', objectId: similar }, content: { title: 'Similar', column: 'backlog' } }] });
+    await project.sync();
     expect(project.requireTicket(id).id).toBe(id);
     expect(project.requireTicket(similar).id).toBe(similar);
     expect(() => project.requireTicket(id.slice(0, 8))).toThrow(/not found/);
@@ -196,8 +198,8 @@ describe('a malicious member', () => {
 
   it('cannot get what was meant for another ticket by choosing the beginning of its id', async () => {
     const id = await project.createTicket({ title: 'Victim' });
-    const draft = project as unknown as { write: (build: (draft: unknown) => unknown) => Promise<void>; add: (...args: unknown[]) => void };
-    await draft.write((given) => { draft.add(given, 'ticket.create', 'ticket', id.slice(0, 13).replace(/-$/, ''), { title: 'Trap' }, { column: 'backlog' }); return given; });
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.create', objectId: id.slice(0, 13).replace(/-$/, '') }, content: { title: 'Trap', column: 'backlog' } }] });
+    await project.sync();
     expect(() => project.findTicket(id.slice(0, 13))).toThrow(/Several tickets begin with/);
     expect(project.findTicket(id).id).toBe(id);
   });
@@ -205,9 +207,9 @@ describe('a malicious member', () => {
 
 it('opens the other projects when one fails', async () => {
   const other = await owner.create('Other', '', DEFAULT_COLUMNS);
-  const file = path.join(server.directory, 'owner/projects', `${project.id}.jsonl`);
+  const file = path.join(server.directory, 'owner/projects', `${project.id}.chain`);
   const lines = fs.readFileSync(file, 'utf8').split('\n');
-  fs.writeFileSync(file, [JSON.stringify({ ...JSON.parse(lines[0] as string), contents: [null, null] }), ...lines.slice(1)].join('\n'));
+  fs.writeFileSync(file, [JSON.stringify({ ...JSON.parse(lines[0] as string), time: 1 }), ...lines.slice(1)].join('\n'));
   const store = server.store('owner');
   const again = new Workspace(store.requireIdentity(), store);
   expect((await again.refresh()).map(({ id }) => id)).toEqual([other.id]);
@@ -221,9 +223,9 @@ describe('a server that cannot be trusted', () => {
     ['drops the last entry', (answer): unknown => ({ ...answer, entries: answer.entries.slice(0, -1) })],
     ['drops an entry in between', (answer): unknown => ({ ...answer, entries: answer.entries.filter((stored: { entry: { seq: number } }) => stored.entry.seq !== 3) })],
     ['exchanges the order', (answer): unknown => ({ ...answer, entries: [...answer.entries].reverse() })],
-    ['hides content', (answer): unknown => ({ ...answer, entries: answer.entries.map((stored: object) => ({ ...stored, contents: [null] })) })],
-    ['changes the text', (answer): unknown => { answer.entries.at(-1).contents[0].sealed.title.ct = 'AAAA'; return answer; }],
-    ['changes the column', (answer): unknown => { answer.entries.at(-1).contents[0].plain.column.value = 'done'; return answer; }],
+    ['hides content', (answer): unknown => ({ ...answer, entries: answer.entries.map((stored: object) => ({ ...stored, blocks: [null, null] })) })],
+    ['changes the content', (answer): unknown => { answer.entries.at(-1).blocks[1][100] ^= 1; return answer; }],
+    ['exchanges two blocks', (answer): unknown => { answer.entries.at(-1).blocks.reverse(); return answer; }],
     ['changes the time', (answer): unknown => { answer.entries.at(-1).entry.time += 1; return answer; }],
     ['sends something else', (answer): unknown => { answer.entries.at(-1).entry = { seq: 9 }; return answer; }],
   ];
@@ -298,22 +300,22 @@ describe('a server that cannot be trusted', () => {
 describe('the local copy', () => {
   it('survives an interruption while writing', async () => {
     await project.createTicket({ title: 'One' });
-    const file = path.join(server.directory, 'owner/projects', `${project.id}.jsonl`);
+    const file = path.join(server.directory, 'owner/projects', `${project.id}.chain`);
     fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(0, -20));
     const again = await restarted();
     expect(titles(again)).toEqual(['One']);
     await again.createTicket({ title: 'Two' });
-    expect(server.store('owner').entries(project.id).map(({ entry }) => entry.seq)).toEqual([1, 2, 3]);
+    expect(server.store('owner').entries(project.id).map(({ seq }) => seq)).toEqual([1, 2, 3]);
   });
 
   it('is shared by several clients of one computer', async () => {
     const second = await restarted();
     await Promise.all(['A', 'B', 'C', 'D'].map((title, index) => (index % 2 === 0 ? project : second).createTicket({ title })));
-    expect(server.store('owner').entries(project.id).map(({ entry }) => entry.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(server.store('owner').entries(project.id).map(({ seq }) => seq)).toEqual([1, 2, 3, 4, 5]);
   });
 
   it('takes over a lock that a crash left behind', async () => {
-    const lock = path.join(server.directory, 'owner/projects', `${project.id}.jsonl.lock`);
+    const lock = path.join(server.directory, 'owner/projects', `${project.id}.chain.lock`);
     const { pid } = spawnSync(process.execPath, ['--version']);
     fs.writeFileSync(lock, `${String(pid)} ${os.hostname()} x`);
     await project.createTicket({ title: 'One' });
@@ -322,11 +324,11 @@ describe('the local copy', () => {
 
   it('says which lock it cannot read instead of waiting forever', async () => {
     const store = server.store('locked');
-    const lock = path.join(store.directory, 'projects', `${project.id}.jsonl.lock`);
+    const lock = path.join(store.directory, 'projects', `${project.id}.chain.lock`);
     fs.mkdirSync(lock);
     const wait = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
     try {
-      expect(() => { store.appendEntries(project.id, []); }).toThrow(/Cannot read .*lock/);
+      expect(() => { store.append(project.id, []); }).toThrow(/Cannot read .*lock/);
     } finally {
       wait.mockRestore();
     }
@@ -339,7 +341,7 @@ describe('the local copy', () => {
     await project.createTicket({ title: 'Two' });
     const all = server.store('owner').entries(project.id);
     const store = server.store('sleeper');
-    const file = path.join(store.directory, 'projects', `${project.id}.jsonl`);
+    const file = path.join(store.directory, 'projects', `${project.id}.chain`);
     const other = `${String(process.pid)} ${os.hostname()} other`;
     const append = fs.appendFileSync;
     const stopped = vi.spyOn(fs, 'appendFileSync').mockImplementationOnce((...given) => {
@@ -350,12 +352,12 @@ describe('the local copy', () => {
       vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => { fs.rmSync(`${file}.lock`); return 'timed-out'; });
     });
     try {
-      store.appendEntries(project.id, all);
+      store.append(project.id, all.map((entry) => ({ entry, blocks: entry.blocks.map(() => null) })));
     } finally {
       stopped.mockRestore();
       vi.restoreAllMocks();
     }
-    expect(store.entries(project.id).map(({ entry }) => entry.seq)).toEqual([1, 2, 3]);
+    expect(store.entries(project.id).map(({ seq }) => seq)).toEqual([1, 2, 3]);
     expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
   });
 

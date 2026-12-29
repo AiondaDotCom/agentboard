@@ -3,7 +3,7 @@ import path from 'node:path';
 import { PNG } from 'pngjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fileHashOf, type DraftVersion } from '../../src/e2e/attachments.js';
-import type { ChainChange } from '../../src/e2e/chain.js';
+import type { ChainChange } from '../../src/e2e/entry.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { pngOf } from '../src/attachment-view.js';
 import { addScreenshot, saveDraft } from '../src/attachments.js';

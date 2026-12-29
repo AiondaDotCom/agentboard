@@ -1,5 +1,5 @@
 import { HISTORY, ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { message, MessageError, type Message } from './message.js';
 import { textOf, type Project, type Workspace } from './project.js';
 import { begunCopy, seedOf } from './save-copy.js';

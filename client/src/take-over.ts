@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { keyId } from '../../src/e2e/keys.js';
 import { BoardRuleError } from '../../src/e2e/board.js';
 import type { Member } from '../../src/e2e/entry.js';

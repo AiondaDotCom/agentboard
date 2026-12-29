@@ -1,5 +1,5 @@
 import { entryHash, isEntrySigned, type Entry } from '../../src/e2e/entry.js';
-import { wrappedKeyHash, type WrappedKey } from '../../src/e2e/envelope.js';
+import { wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { keyId } from '../../src/e2e/keys.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { RestoreProject } from '../../src/services/restore.js';

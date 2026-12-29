@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { keyId } from '../../src/e2e/keys.js';
-import type { TakeoverSource } from '../../src/e2e/takeover.js';
+import type { TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { DEFAULT_COLUMNS, type ColumnDef } from '../../src/types.js';
 import { Workspace, type Project } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';

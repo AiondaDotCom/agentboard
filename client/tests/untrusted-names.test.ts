@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fileHashOf } from '../../src/e2e/attachments.js';
-import type { ChainChange, ChainEntry } from '../../src/e2e/chain.js';
+import type { ChainChange, ChainEntry } from '../../src/e2e/entry.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { saveDraft } from '../src/attachments.js';

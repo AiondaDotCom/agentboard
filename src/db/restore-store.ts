@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import { hashSecret } from '../credentials.js';
 import type { Decided, ProjectDirectory } from '../e2e/directory.js';
 import { entryHash, type Entry } from '../e2e/entry.js';
-import { wrappedKeyHash, type WrappedKey } from '../e2e/envelope.js';
+import { wrappedKeyHash, type WrappedKey } from '../e2e/wrapped-key.js';
 
 const SET = 'data_set';
 

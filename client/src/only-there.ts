@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ORIGIN } from '../../src/e2e/board.js';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { ServerError, type Api } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import type { Project, Workspace } from './project.js';

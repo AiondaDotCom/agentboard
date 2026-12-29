@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { FORMAT } from '../e2e/block.js';
 import type { BlockRef, Entry, ProjectCard } from '../e2e/entry.js';
-import type { WrappedKey } from '../e2e/envelope.js';
+import type { WrappedKey } from '../e2e/wrapped-key.js';
 import type { StoredEntry } from '../e2e/wire.js';
 
 export interface StoredProject { readonly id: string; readonly format: number; readonly card: ProjectCard }

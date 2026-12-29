@@ -4,7 +4,7 @@ import { AccessError, applyAccess, emptyAccess, type AccessState, type OwnerLine
 import { blockHash, FORMAT, SEALED_BLOCK_SIZE } from '../e2e/block.js';
 import { E2eError, fromBase64 } from '../e2e/encoding.js';
 import { entryHash, isEntrySigned, NewerFormatError, parseEntry, type Admin, type ChainHead, type Entry, type ProjectCard } from '../e2e/entry.js';
-import { wrappedKeyHash, type WrappedKey } from '../e2e/envelope.js';
+import { wrappedKeyHash, type WrappedKey } from '../e2e/wrapped-key.js';
 import { generateKeyPair, isSigned, keyId, keyPairFromSecret, parsePublicKeys, type KeyPair, type PublicKeys, type SecretKeys, type Signature } from '../e2e/keys.js';
 import { continuesLine, formerOwners, isOutdated, isOwnerChangeSigned, type OwnerLine } from '../e2e/owner-change.js';
 import type { StoredEntry, Submission } from '../e2e/wire.js';

@@ -9,7 +9,7 @@ import {
 import { newKey } from '../../src/e2e/cipher.js';
 import { E2eError, type Encodable } from '../../src/e2e/encoding.js';
 import { entryHash, isCardSigned, NewerFormatError, parseCard, signCard, signEntry, type Admin, type ChainHead, type Entry, type Member } from '../../src/e2e/entry.js';
-import { unwrapProjectKey, wrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/envelope.js';
+import { unwrapProjectKey, wrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { applyEntry, buildBoard, openEntry, stateChanges, type Step } from '../../src/e2e/history.js';
 import { keyId, parsePublicKeys, type KeyPair, type PublicKeys } from '../../src/e2e/keys.js';
 import { OwnerChangedError } from '../../src/e2e/owner-change.js';
@@ -825,9 +825,9 @@ export class Project {
   heldBack(): string[] {
     if (!this.isOutdated) return [];
     const isHere = (id: string): boolean => !this.absent.has(id);
-    return this.chain.entries.flatMap(({ seq, admin = {} }) => {
-      if (admin.project?.step === 'purge') return this.chain.entries.some(({ blocks }) => blocks.some(({ id }) => isHere(id))) ? [this.id] : [];
-      return admin.remove?.blocks.some(isHere) === true ? this.changesAt(seq).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId) : [];
+    return this.chain.entries.flatMap(({ seq, admin }) => {
+      if (admin?.project?.step === 'purge') return this.chain.entries.some(({ blocks }) => blocks.some(({ id }) => isHere(id))) ? [this.id] : [];
+      return admin?.remove?.blocks.some(isHere) === true ? this.changesAt(seq).filter(({ kind }) => kind === 'ticket.purge').map(({ objectId }) => objectId) : [];
     });
   }
 

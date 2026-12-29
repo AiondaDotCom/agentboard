@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendEntry, entryHash } from '../../src/e2e/chain.js';
+import { appendEntry, entryHash } from '../../src/e2e/entry.js';
 import { fingerprint, keyId } from '../../src/e2e/keys.js';
 import { PNG } from 'pngjs';
 import { DEFAULT_COLUMNS } from '../../src/types.js';

@@ -4,7 +4,7 @@ import { E2eError } from '../../src/e2e/encoding.js';
 import { entryHash, isEntrySigned, type ChainHead, type DroppedClosing, type Entry, type Member } from '../../src/e2e/entry.js';
 import { fingerprint, keyId, parsePublicKeys, sign, type PublicKeys } from '../../src/e2e/keys.js';
 import type { Step } from '../../src/e2e/history.js';
-import type { WrappedKey } from '../../src/e2e/envelope.js';
+import type { WrappedKey } from '../../src/e2e/wrapped-key.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import type { RestoreProject, RestoreStatus } from '../../src/services/restore.js';
 import { Chain, parseStored } from './chain.js';

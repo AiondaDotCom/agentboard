@@ -1,7 +1,7 @@
 import type { AccessState } from '../../src/e2e/access.js';
 import type { BoardState } from '../../src/e2e/board.js';
 import { entryHash, parseEntry, type ChainHead, type Entry } from '../../src/e2e/entry.js';
-import { wrappedKeyHash, type WrappedKey } from '../../src/e2e/envelope.js';
+import { wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
 import { type Api, ServerError } from './api.js';
 import { Chain, parseStored } from './chain.js';

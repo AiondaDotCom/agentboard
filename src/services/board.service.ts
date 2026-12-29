@@ -20,7 +20,7 @@ import { fingerprint, keyId } from '../e2e/keys.js';
 import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
 import type { Takeover } from '../e2e/access.js';
 import type { ChainHead } from '../e2e/entry.js';
-import type { TakeoverSource } from '../e2e/takeover.js';
+import type { TakeoverSource } from '../e2e/takeover-source.js';
 import { reopenColumn, waitingColumns, withoutShownInstruction } from '../columns.js';
 import type { AgentboardDB } from '../db/database.js';
 import { pubsub, EVENTS } from '../graphql/pubsub.js';

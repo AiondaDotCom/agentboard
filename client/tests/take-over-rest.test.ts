@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Request } from 'express';
 import { PNG } from 'pngjs';
-import type { TakeoverSource } from '../../src/e2e/takeover.js';
+import type { TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { diagramVersions, draftView } from '../src/attachment-view.js';
 import type { Project, Workspace } from '../src/project.js';

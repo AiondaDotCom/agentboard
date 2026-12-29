@@ -7,7 +7,7 @@ import { onlyThere } from '../src/only-there.js';
 import { Workspace } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';
 import { Restore, type ProjectRestore } from '../src/restore.js';
-import { appendEntry } from '../../src/e2e/chain.js';
+import { appendEntry } from '../../src/e2e/entry.js';
 import { closingOf } from '../../src/e2e/restore.js';
 import { TestServer } from './server.js';
 

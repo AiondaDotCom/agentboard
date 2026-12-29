@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendEntry, entryHash, type ChainEntry } from '../../src/e2e/chain.js';
+import { appendEntry, entryHash, type ChainEntry } from '../../src/e2e/entry.js';
 import { fingerprint, generateKeyPair, keyId, sign, type KeyPair, type PublicKeys } from '../../src/e2e/keys.js';
-import type { Member } from '../../src/e2e/membership.js';
+import type { Member } from '../../src/e2e/entry.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { DIRECTORY_PURPOSE } from '../../src/e2e/directory.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';

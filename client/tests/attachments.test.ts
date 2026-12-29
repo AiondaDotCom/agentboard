@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { PNG } from 'pngjs';
-import { appendEntry } from '../../src/e2e/chain.js';
+import { appendEntry } from '../../src/e2e/entry.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { addScreenshot, approveDraft, saveDiagram, saveDraft } from '../src/attachments.js';
 import { createMcpServer } from '../src/mcp.js';

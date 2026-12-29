@@ -3,7 +3,7 @@ import { applyEntry, emptyBoard, type BoardState, type ChangeContent } from '../
 import { appendEntry, commit, type ChainChange, type ChainEntry, type Closing } from '../../../src/e2e/chain.js';
 import { newKey } from '../../../src/e2e/cipher.js';
 import type { Encodable } from '../../../src/e2e/encoding.js';
-import { envelopeHash, sealBytes, sealText, type Envelope, wrapProjectKey, type WrappedKey } from '../../../src/e2e/envelope.js';
+import { envelopeHash, sealBytes, sealText, type Envelope, wrapProjectKey, type WrappedKey } from '../../../src/e2e/wrapped-key.js';
 import { generateKeyPair, type KeyPair, type PublicKeys } from '../../../src/e2e/keys.js';
 import { memberListHash, signMemberList, type Member } from '../../../src/e2e/membership.js';
 

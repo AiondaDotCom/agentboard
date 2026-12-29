@@ -2,7 +2,7 @@ import type { AgentboardDB } from '../db/database.js';
 import { applyAccess, emptyAccess, type AccessState, type PlaceOf, type Takeover } from '../e2e/access.js';
 import { E2eError } from '../e2e/encoding.js';
 import { entryHash, parseEntry, type ChainHead, type Entry } from '../e2e/entry.js';
-import type { WrappedKey } from '../e2e/envelope.js';
+import type { WrappedKey } from '../e2e/wrapped-key.js';
 import { keyId } from '../e2e/keys.js';
 import { isOutdated } from '../e2e/owner-change.js';
 import type { StoredEntry } from '../e2e/wire.js';

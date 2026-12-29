@@ -1,6 +1,6 @@
 import { E2eError } from './encoding.js';
 import type { Entry } from './entry.js';
-import type { WrappedKey } from './envelope.js';
+import type { WrappedKey } from './wrapped-key.js';
 
 /**
  * How values with binary parts travel and are stored: JSON, then all bytes one after

@@ -1,6 +1,6 @@
 import type { BoardDiagram, BoardDraft, BoardScreenshot, DraftVersion } from '../../src/e2e/attachments.js';
 import { ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
-import type { SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover.js';
+import type { SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover-source.js';
 import { checkScreenshot, text, type DraftReview, type DraftScreenshot, type ScreenshotInput } from '../../src/services/html-drafts.js';
 import { label, LIMITS, validateDiagram, type ProcessDiagramInput } from '../../src/services/process-diagrams.js';
 import type { Api } from './api.js';

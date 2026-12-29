@@ -20,10 +20,11 @@ import { AgentboardDB } from '../../src/db/database.js';
 import { createResolvers } from '../../src/graphql/resolvers.js';
 import { typeDefs } from '../../src/graphql/schema.js';
 import { fingerprint, generateKeyPair, keyId, type KeyPair } from '../../src/e2e/keys.js';
+import { BODY_TYPE, decodeBody, encodeBody } from '../../src/e2e/wire.js';
 import { BoardService } from '../../src/services/board.service.js';
 import { Api } from '../src/api.js';
 import { Invitation, pairAgent } from '../src/pairing.js';
-import { Workspace } from '../src/project.js';
+import { textOf, Workspace, type Project } from '../src/project.js';
 import { Store, type Identity } from '../src/store.js';
 import { format } from '../src/message.js';
 import type { Dialog } from '../src/take-over.js';
@@ -33,6 +34,9 @@ export const ADMIN_KEY = 'a'.repeat(40);
 
 /** The newest code the terminal has shown. */
 export const codeOf = (announced: readonly string[]): string => (/\d{3} \d{3}/.exec(announced.at(-1) ?? '') as RegExpExecArray)[0];
+
+/** Titles on the board, in the order of the tickets. */
+export const titles = ({ state }: Project): string[] => [...state.tickets.values()].map((ticket) => textOf(ticket.texts['title']));
 
 /** Lets the owner in without asking. Unlocking itself has its own tests. */
 export const openDoor = (owner: Workspace): Door =>
@@ -102,6 +106,13 @@ export class TestServer {
         this.connection?.destroy();
         return json(answer);
       };
+      const send = res.send.bind(res);
+      res.send = (answer: unknown): Response => {
+        if (!Buffer.isBuffer(answer) || this.tamper === undefined || !String(res.getHeader('Content-Type')).startsWith(BODY_TYPE)) return send(answer);
+        const changed = this.tamper(req, decodeBody(answer));
+        if (changed === null) this.connection?.destroy();
+        return send(changed === null ? answer : encodeBody(changed));
+      };
       next();
     });
     this.mount();
@@ -161,6 +172,9 @@ export class TestServer {
   get address(): string { return `http://127.0.0.1:${String((this.http.address() as AddressInfo).port)}`; }
 
   get fingerprint(): string { return fingerprint(this.service.e2e.serverKeys().publicKeys); }
+
+  /** Where a client keeps the signed entries of a project. */
+  chainFile(name: string, projectId: string): string { return path.join(this.directory, name, 'projects', `${projectId}.chain`); }
 
   store(name: string): Store { return new Store(path.join(this.directory, name)); }
 

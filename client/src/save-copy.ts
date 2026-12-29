@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { HISTORY, ORIGIN } from '../../src/e2e/board.js';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { message, MessageError } from './message.js';
 import type { Project, Workspace } from './project.js';
 import { parse, type DraftOrigin, type PlannedItem, type SourceFile } from './take-over-attachments.js';

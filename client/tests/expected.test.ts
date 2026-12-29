@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { PNG } from 'pngjs';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
-import { entryHash, type ChainEntry } from '../../src/e2e/chain.js';
+import { entryHash, type Entry } from '../../src/e2e/entry.js';
 import { checkAssignee, versionIdOf } from '../src/expected.js';
 import { boardTools, createMcpServer } from '../src/mcp.js';
 import { Workspace, type Project } from '../src/project.js';
@@ -60,7 +60,7 @@ async function loseAnswers(work: () => Promise<unknown>): Promise<void> {
 /** What the entry this many places after `version` is called. */
 const later = async (places: number, id = target.ticket_id): Promise<string> => {
   const seq = Number(version.split('-')[0]) + places;
-  return versionIdOf({ seq, hash: entryHash((await iris.open(project.id)).entries[seq - 1] as ChainEntry) }, 'ticket', id);
+  return versionIdOf({ seq, hash: entryHash((await iris.open(project.id)).entries[seq - 1] as Entry) }, 'ticket', id);
 };
 const newestDiagram = async (id: string): Promise<string> => (await asIris('list_process_diagrams')).find((diagram: { id: string }) => diagram.id === id).version_id;
 const FLOW = { lanes: [{ id: 'user', name: 'User' }], nodes: [{ id: 'a', type: 'start', lane: 'user', label: 'Open' }, { id: 'b', type: 'end', lane: 'user', label: 'Done' }], flows: [{ from: 'a', to: 'b' }] };

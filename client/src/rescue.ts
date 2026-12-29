@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { BoardRuleError, HISTORY, instructionField, isObjectId, titleField, type FileRef } from '../../src/e2e/board.js';
 import { entryHash, isEntrySigned, type ChainHead, type Entry } from '../../src/e2e/entry.js';
-import type { WrappedKey } from '../../src/e2e/envelope.js';
+import type { WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { keyId } from '../../src/e2e/keys.js';
 import { openFile } from '../../src/e2e/payload.js';
-import type { SourceComment, SourceDiagram, SourceDraft, SourceRevision, SourceTicket } from '../../src/e2e/takeover.js';
+import type { SourceComment, SourceDiagram, SourceDraft, SourceRevision, SourceTicket } from '../../src/e2e/takeover-source.js';
 import { checkScreenshot, checkViewport, text, type DraftReview, type DraftScreenshot } from '../../src/services/html-drafts.js';
 import { validateDiagram } from '../../src/services/process-diagrams.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
