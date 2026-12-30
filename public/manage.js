@@ -309,13 +309,13 @@ bindActions(document.getElementById('rename-dialog'), { 'cancel-rename': () => d
 
 bindActions(document.getElementById('agents-modal'), {
   'close-agents': () => closeAgentsModal(),
-  'copy-new-key': (el) => copyApiKey(el, document.getElementById('new-agent-key-value').textContent),
+  'copy-new-key': (el) => copyText(el, document.getElementById('new-agent-key-value').textContent),
 });
 bindActions(document.getElementById('trash-modal'), { 'close-trash': () => closeDialog('trash-modal') });
 bindActions(document.getElementById('purge-dialog'), { 'cancel-purge': () => document.getElementById('purge-dialog').close() });
 bindActions(document.getElementById('admin-key-dialog'), {
   'close-admin-key': () => document.getElementById('admin-key-dialog').close(),
-  'copy-admin-key': (el) => copyApiKey(el, document.getElementById('admin-key-new').textContent),
+  'copy-admin-key': (el) => copyText(el, document.getElementById('admin-key-new').textContent),
 });
 document.getElementById('show-trash').addEventListener('click', () => { void openTrash(); });
 document.getElementById('change-admin-key').addEventListener('click', openAdminKeyDialog);

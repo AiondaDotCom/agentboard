@@ -1580,15 +1580,14 @@ async function saveColumns() {
 }
 
 
-function copyApiKey(btn, key) {
-  navigator.clipboard.writeText(key).then(() => {
-    btn.textContent = t('Copied!');
-    btn.classList.add('copied');
-    setTimeout(() => {
-      btn.textContent = t('Copy');
-      btn.classList.remove('copied');
-    }, 1500);
-  });
+/** Copies a text and says on the button for a moment whether it worked. */
+function copyText(btn, text) {
+  const show = (label, isCopied) => {
+    btn.textContent = label;
+    btn.classList.toggle('copied', isCopied);
+  };
+  const back = () => { setTimeout(() => { show(t('Copy'), false); }, 2000); };
+  navigator.clipboard.writeText(text).then(() => { show(`✓ ${t('Copied!')}`, true); back(); }, () => { show(t('Copy failed'), false); back(); });
 }
 
 function copyId(fullId, el) {

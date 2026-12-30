@@ -674,6 +674,11 @@ test('a first setup on the computer of the server shows the admin key, and encry
   expect(JSON.parse(await page.locator('#connect-json').textContent() ?? '')).toMatchObject({ mcpServers: { 'agentboard-encrypted': { command: 'npx' } } });
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.click('#copy-codex');
+  // The button says for a moment that it worked
+  await expect(page.locator('#copy-codex')).toHaveClass(/copied/);
+  await expect(page.locator('#copy-codex')).toHaveText(/^✓ /);
+  await expect(page.locator('#copy-codex')).not.toHaveClass(/copied/);
+  await expect(page.locator('#copy-codex')).not.toHaveText(/✓/);
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(await page.locator('#connect-codex').textContent());
   await page.screenshot({ path: test.info().outputPath('done.png'), fullPage: true });
   await page.setViewportSize({ width: 360, height: 740 });
@@ -723,7 +728,18 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await page.locator('#local-invite input[name=project]').first().check();
   await page.click('#local-invite button[type=submit]');
   const prompt = await page.locator('#local-code').textContent() ?? '';
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const copy = page.locator('#local-invitation [data-action=copy]');
+  await copy.click();
+  await expect(copy).toHaveText('✓ Copied!');
+  await expect(copy).toHaveClass(/copied/);
   await page.screenshot({ path: test.info().outputPath('prompt.png') });
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(prompt);
+  await expect(copy).toHaveText('Copy');
+  await page.evaluate(() => { navigator.clipboard.writeText = (): Promise<void> => Promise.reject(new Error('denied')); });
+  await copy.click();
+  await expect(copy).toHaveText('Copy failed');
+  await expect(copy).not.toHaveClass(/copied/);
   const args = (/agentboard-client@\S+ (pair .+)/.exec(prompt)?.[1] ?? '').split(' ');
   expect(args.slice(2)).toEqual(['--as', 'claude-code']);
   const refused = run('first', ...args.slice(0, 2));
@@ -1142,6 +1158,9 @@ test('the owner leads a restored server back, with what the agents still have', 
     await expect(card(name).getByRole('checkbox', { name: 'Secret-Project' })).toBeChecked();
     await shoot(page, `${shot}-projects`, true);
     await card(name).getByRole('button', { name: 'Create code' }).click();
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await card(name).getByRole('button', { name: 'Copy', exact: true }).click();
+    await expect(card(name).locator('button.copied')).toHaveText('✓ Copied to the clipboard');
     const pairing = run(name, 'pair', /ab1\.\S+/.exec(await card(name).locator('.restore-prompt').textContent() ?? '')?.[0] ?? '');
     const shown = (/number (\d{3} \d{3})/.exec(await pairing.line(/number/)) ?? [])[1];
     await expect(card(name).locator('.restore-number')).toHaveText(shown ?? '');

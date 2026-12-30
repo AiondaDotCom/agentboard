@@ -182,7 +182,7 @@
         ${block('Codex', `codex mcp add agentboard-encrypted -- ${mcpCommand(name)}`)}
       </details>
     </details>`);
-    bindActions(help, { 'copy-mcp': (button) => { void navigator.clipboard.writeText(button.previousElementSibling.textContent); } });
+    bindActions(help, { 'copy-mcp': (button) => { copyText(button, button.previousElementSibling.textContent); } });
     return help;
   }
 
@@ -223,7 +223,7 @@
       <div class="dialog-actions"><button type="button" class="btn-copy" data-action="copy">${label('Copy')}</button></div>
       ${warnings(notes)}
       <p id="local-waiting">${label('Waiting for the agent …')}</p>`;
-    bindActions(box, { copy: () => { void navigator.clipboard.writeText(prompt); } });
+    bindActions(box, { copy: (button) => { copyText(button, prompt); } });
     let asked = false;
     polling = setInterval(() => {
       if (asked) return;

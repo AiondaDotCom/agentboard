@@ -80,6 +80,7 @@ button.plain:not(:disabled):hover { background: var(--accent-soft); border-color
 #setup-submit { width: 100%; padding-block: 14px; font-size: 16px; }
 input:focus, textarea:focus { border-color: var(--accent); }
 button.plain { color: var(--text); background: none; border-color: var(--border-light); }
+button.plain.copied, button.plain.copied:not(:disabled):hover { color: var(--on-accent); background: var(--green); border-color: var(--green); }
 button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 code, dd { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
