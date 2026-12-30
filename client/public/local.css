@@ -57,7 +57,18 @@ dialog.key-dialog:has(#local-members) { width: min(620px, calc(100vw - 32px)); m
 #local-members { max-height: none; }
 .agent-row-key.local-code { padding: 12px 14px; color: var(--text); background: var(--inset-bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.55; word-break: normal; overflow-wrap: anywhere; user-select: text; }
 .local-connect { margin: 8px 0 16px; font-size: 13px; }
-.local-connect summary { width: fit-content; cursor: pointer; font-weight: 600; color: var(--accent); }
+.local-connect summary, .local-choose summary { width: fit-content; cursor: pointer; font-weight: 600; color: var(--accent); }
+.local-membership { flex: 1 1 100%; min-width: 0; }
+.local-membership > p { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.local-choose { margin: 8px 0 0; font-size: 13px; }
+.local-membership .dialog-check span { min-width: 0; overflow-wrap: anywhere; }
+.local-membership .local-projects { max-height: 320px; overflow: auto; }
+.local-membership input:disabled + span { color: var(--text-dim); }
+.local-membership .dialog-actions { margin-top: 0; }
+.local-membership [type=submit]:disabled { opacity: .5; cursor: default; }
+.local-membership .local-result { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.local-membership .local-result:empty { display: none; }
+.local-note { display: block; font-size: 12px; font-weight: 400; color: var(--text-dim); }
 .local-connect p { margin: 10px 0 0; font-size: 13px; }
 .local-command { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
 .local-command code { width: 100%; box-sizing: border-box; }

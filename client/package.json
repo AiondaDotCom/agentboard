@@ -8,7 +8,7 @@
   "scripts": { "prepack": "node build.mjs" },
   "publishConfig": { "access": "public" },
   "repository": { "type": "git", "url": "git+https://github.com/AiondaDotCom/agentboard.git", "directory": "client" },
-  "homepage": "https://github.com/AiondaDotCom/agentboard#end-to-end-encrypted-projects-prototype",
+  "homepage": "https://github.com/AiondaDotCom/agentboard#end-to-end-encrypted-projects",
   "bugs": "https://github.com/AiondaDotCom/agentboard/issues",
   "keywords": ["agentboard", "mcp", "kanban", "ai-agents", "end-to-end-encryption", "post-quantum"],
   "engines": { "node": ">=24" },

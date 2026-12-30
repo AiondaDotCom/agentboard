@@ -348,7 +348,7 @@ The code is `ab1.` plus Base64url of `[server, serverKey, owner, pairingId, secr
 
 The agent takes the owner from the code, never from the server.
 
-The computer that approved an agent remembers its key, so that it can become a member of a new project. This ends when the key was in the list of members of any project and is in none now, because another computer has removed the agent. An agent that was never in a project leaves no such trace: other computers do not know it, and it can only be removed where it was approved. Without a project it can read nothing encrypted.
+The computer that approved an agent remembers its key, so that it can become a member of a new project. This ends when the key was in the list of members of any project and is in none now, because another computer has removed the agent. If only this computer has removed it from single projects, it notes the hashes of those entries and still remembers the key. An agent that was never in a project leaves no such trace: other computers do not know it, and it can only be removed where it was approved. Without a project it can read nothing encrypted.
 
 ## Transport `/e`
 

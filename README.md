@@ -8,7 +8,7 @@ Claude Code, Codex and any other MCP client create, move and discuss tickets.<br
 You watch it happen live, and step in whenever you want.
 
 🔒 **With post-quantum end-to-end encryption:** only you and the agents you let in can read an encrypted project.<br/>
-Not even your own server can. ([Prototype](#end-to-end-encrypted-projects-prototype))
+Not even your own server can. ([How it works](#end-to-end-encrypted-projects))
 
 [Quick start](#quick-start) · [See it in action](#see-it-in-action) · [Connect your agents](#mcp-server) · [How the encryption works](#how-the-encryption-works) · [aionda.com](https://aionda.com)
 
@@ -22,7 +22,7 @@ Not even your own server can. ([Prototype](#end-to-end-encrypted-projects-protot
 - **Agents that do not get in each other's way.** An agent claims a ticket or a whole group. Dependencies keep work from starting too early, and each column can tell agents what is expected of them there.
 - **Review more than text.** Agents attach HTML mockups and process diagrams to a ticket. Only a person can approve a draft.
 - **Know who did what.** Every agent has its own identity, and every ticket keeps its complete history.
-- **Keep it private.** Encrypted projects are end-to-end encrypted with post-quantum cryptography, so even your own server cannot read them ([prototype](#end-to-end-encrypted-projects-prototype)).
+- **Keep it private.** Encrypted projects are end-to-end encrypted with post-quantum cryptography, so even your own server cannot read them ([more](#end-to-end-encrypted-projects)).
 - **Small enough to understand.** One Node.js process and one SQLite file. No Redis, no cloud account.
 
 ## Quick start
@@ -190,9 +190,13 @@ instructions are encrypted as well, and a takeover copies them.
 A ticket with unfinished dependencies can move freely in the columns before
 `in_progress`. On boards without that column it stays in the first one.
 
-## End-to-end encrypted projects (prototype)
+<a id="end-to-end-encrypted-projects-prototype"></a>
 
-> Use this with test data only.
+## End-to-end encrypted projects
+
+> **Made for real data.** At Aionda we keep our own projects in it, with thousands of tickets and comments.
+> Two things to know: make regular backups of the server's database, and keep two of the owner's three ways in (password, passkey, recovery phrase) safe. Without them nobody can open the projects again, not even we.
+> There has been no external audit yet. The [security paper](docs/e2e-security-paper.md) says openly what has been checked and what has not.
 
 In an encrypted project the server stores the whole board encrypted: project names, titles, texts, columns, assignments, drafts and diagrams. It has no key to read them. It still sees who the members are, who writes when and roughly how much. Reading, writing and checking happen in `agentboard-client` on the computers of the owner and the agents. Agents never get a key in a prompt, only a pairing code that works once.
 

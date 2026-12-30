@@ -12,7 +12,7 @@
 
   /** Puts "Select all" above the checkboxes of a list. It has no name, so the form does not send it. */
   window.addSelectAll = (list) => {
-    const boxes = [...list.querySelectorAll('input[type=checkbox]')];
+    const boxes = [...list.querySelectorAll('input[type=checkbox]:not(:disabled)')];
     if (boxes.length < 2) return;
     const row = el(`<label class="dialog-check select-all"><input type="checkbox"><span>${label('Select all')}</span></label>`);
     const all = row.querySelector('input');
@@ -126,7 +126,7 @@
   let polling = null;
 
   async function openMembers() {
-    const [projects, existing, door] = await Promise.all([fetchJSON('/api/projects'), fetchJSON('/api/local/server-agents').catch(() => []), fetchJSON('/api/local/door'), loadAgents()]);
+    const [projects, existing, door, memberships] = await Promise.all([fetchJSON('/api/projects'), fetchJSON('/api/local/server-agents').catch(() => []), fetchJSON('/api/local/door'), loadMemberships(), loadAgents()]);
     start = door.start;
     const dialog = el(`<dialog class="language-welcome key-dialog" aria-label="${label('Members')}">
       <div class="settings-heading"><h2>${label('Members')}</h2><button type="button" class="btn-small" data-action="close" aria-label="${label('Close dialog')}">×</button></div>
@@ -150,7 +150,7 @@
     window.addSelectAll(dialog.querySelector('.local-projects'));
     dialog.addEventListener('close', () => { clearInterval(polling); dialog.remove(); });
     bindActions(dialog, { close: () => { dialog.close(); } });
-    renderMembers(dialog);
+    renderMembers(dialog, memberships);
     const chosen = () => existing.find((agent) => agent.id === dialog.querySelector('[name=agent]').value);
     dialog.querySelector('[name=agent]').addEventListener('change', () => {
       const agent = chosen();
@@ -159,7 +159,7 @@
       name.querySelector('input').required = agent === undefined;
       const warning = dialog.querySelector('#local-existing');
       warning.hidden = agent === undefined;
-      warning.innerHTML = agent === undefined ? '' : `<div>ID: ${escapeHtml(agent.id)}</div><p>${label(keyWarning(agent))}</p><p>${label('This name comes from the server. Only the comparison of the numbers shows that the right agent has answered.')}</p>`;
+      warning.innerHTML = agent === undefined ? '' : `<div>ID: ${escapeHtml(agent.id)}</div><p>${label(keyWarning(agent))}</p>${agent.paired ? `<p>${label('Only for further projects you need no code: choose them above under the agent.')}</p>` : ''}<p>${label('This name comes from the server. Only the comparison of the numbers shows that the right agent has answered.')}</p>`;
     });
     dialog.querySelector('#local-invite').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -204,7 +204,88 @@
     return help;
   }
 
-  function renderMembers(dialog) {
+  /** By agent. Without an answer of the server there is nothing to choose from. */
+  const loadMemberships = () => fetchJSON('/api/local/members').then((views) => new Map(views.map((view) => [view.id, view])), () => new Map());
+  const sayMessage = ({ text, values }) => t(text, values);
+
+  /**
+   * In which projects an agent is, with the form to change that. After an attempt, `result` says how it
+   * went, and `wanted` keeps the ticks that could not be saved, so that saving again repeats only those.
+   */
+  function membershipOf(dialog, agent, view, { wanted, result, failed } = {}) {
+    const isWanted = ({ id, member }) => wanted?.has(id) ?? member;
+    const names = view.projects.filter(({ member }) => member).map(({ name }) => name);
+    const rows = view.projects.map((project) => {
+      const isFixed = project.problem !== null || (!project.member && (project.deleted || view.problem !== null));
+      return `<label class="dialog-check"><input type="checkbox" value="${escapeHtml(project.id)}"${(isFixed ? project.member : isWanted(project)) ? ' checked' : ''}${isFixed ? ' disabled' : ''}>
+        <span>${escapeHtml(project.name)}<span class="take-over-id">${escapeHtml(project.id)}</span>${project.deleted ? `<span class="local-note">${label('In the trash')}</span>` : ''}${project.problem ? `<span class="local-note">${escapeHtml(sayMessage(project.problem))}</span>` : ''}</span></label>`;
+    });
+    const box = el(`<div class="local-membership">
+      <p class="agent-row-meta">${names.length ? `${label('Projects')}: ${escapeHtml(names.join(', '))}` : label('Set up, but in no project at the moment.')}</p>
+      <details class="local-choose"${result ? ' open' : ''}><summary>${label('Choose projects')}</summary>
+        <form class="local-form">
+          ${view.problem ? `<div class="local-warning">${escapeHtml(sayMessage(view.problem))}</div>` : ''}
+          <fieldset class="local-projects"><legend>${label('Projects this agent may read')}</legend>${rows.join('')}</fieldset>
+          <p class="agent-row-meta">${label('No code is needed, and the agent keeps its keys. Once added, it can also read everything written there before.')}</p>
+          <p class="local-result${failed ? ' dialog-error' : ''}" role="${failed ? 'alert' : 'status'}">${escapeHtml(result ?? '')}</p>
+          <div class="dialog-actions"><button type="submit" class="btn-small btn-primary">${label('Save projects')}</button></div>
+        </form>
+      </details>
+    </div>`);
+    const form = box.querySelector('form');
+    const fieldset = form.querySelector('fieldset');
+    const button = form.querySelector('[type=submit]');
+    if (view.projects.length === 0) box.querySelector('details').hidden = true;
+    window.addSelectAll(fieldset);
+    const changes = () => {
+      const ticked = new Set([...fieldset.querySelectorAll('input[value]:checked')].map(({ value }) => value));
+      return { ticked, add: view.projects.filter(({ id, member }) => !member && ticked.has(id)), remove: view.projects.filter(({ id, member }) => member && !ticked.has(id)) };
+    };
+    const showButton = () => { const { add, remove } = changes(); button.disabled = add.length + remove.length === 0; };
+    fieldset.addEventListener('change', () => { showButton(); if (!failed) form.querySelector('.local-result').textContent = ''; });
+    showButton();
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const { ticked, add, remove } = changes();
+      if (remove.length > 0 && !confirm(removalQuestion(agent, view, ticked, remove))) return;
+      button.disabled = true;
+      fieldset.disabled = true;
+      void saveMembership(dialog, agent, box, ticked, { add: add.map(({ id }) => id), remove: remove.map(({ id }) => id) });
+    });
+    return box;
+  }
+
+  function removalQuestion({ name }, { stays }, ticked, remove) {
+    const question = t('Remove {name} from these projects: {projects}? Its tickets there become free, and new content will use a new key. What it has already read stays known to it.', { name, projects: remove.map((project) => `${project.name} (${project.id})`).join(', ') });
+    if (ticked.size > 0) return question;
+    return `${question}\n\n${t(stays ? 'It is then in no project any more, but stays set up. You can add it again here without a code.' : 'It is then in no project any more. This computer cannot add it again by itself: it needs a new code for that.')}`;
+  }
+
+  async function saveMembership(dialog, agent, box, wanted, change) {
+    let outcome = { result: t('Saved.') };
+    try {
+      await sendJSON('PATCH', `/api/local/members/${encodeURIComponent(agent.id)}/projects`, change);
+    } catch (error) {
+      outcome = { result: t(error.message), failed: true, wanted };
+    }
+    const memberships = await loadMemberships();
+    await loadAgents().catch(() => undefined);
+    const view = memberships.get(agent.id);
+    if (view) {
+      const next = membershipOf(dialog, agent, view, outcome);
+      box.replaceWith(next);
+      next.querySelector('summary').focus();
+    } else if (outcome.failed) {
+      // Nothing new is known, so everything stays as it was chosen
+      const result = box.querySelector('.local-result');
+      result.classList.add('dialog-error');
+      result.textContent = outcome.result;
+      box.querySelector('fieldset').disabled = false;
+      box.querySelector('[type=submit]').disabled = false;
+    } else renderMembers(dialog, memberships);
+  }
+
+  function renderMembers(dialog, memberships) {
     const list = dialog.querySelector('#local-members');
     const active = Object.values(agents).filter((agent) => !agent.deactivatedAt);
     list.innerHTML = active.length ? '' : `<p class="agent-row-meta">${label('Nobody has been added yet.')}</p>`;
@@ -213,14 +294,16 @@
         <div class="agent-row-actions"><button type="button" class="btn-small btn-danger" data-action="remove">${label('Remove from all projects')}</button></div></div>`);
       bindActions(row, {
         remove: (button) => {
-          if (!confirm(t('Remove {name} from all encrypted projects? New content will use a new key.', { name: agent.name }))) return;
+          if (!confirm(`${t('Remove {name} from all encrypted projects? New content will use a new key.', { name: agent.name })}\n\n${t('This also ends its setup: to come back, it needs a new code.')}`)) return;
           void runInDialog('local-error', button, async () => {
             await sendJSON('DELETE', `/api/local/members/${encodeURIComponent(agent.id)}`);
             await loadAgents();
-            renderMembers(dialog);
+            renderMembers(dialog, await loadMemberships());
           });
         },
       });
+      const view = memberships.get(agent.id);
+      if (view) row.append(membershipOf(dialog, agent, view));
       list.append(row, connectHelp(agent.name));
     }
   }
@@ -271,7 +354,7 @@
         await sendJSON('POST', `/api/local/invitations/${id}/${route}`);
         box.innerHTML = `<p>${escapeHtml(t(text, { name }))}</p>${warnings(more)}`;
         await loadAgents();
-        renderMembers(box.closest('dialog'));
+        renderMembers(box.closest('dialog'), await loadMemberships());
       });
     };
     bindActions(box, { allow: decide('approve', '{name} is set up.', notes), refuse: decide('reject', 'Refused. The code no longer works.') });

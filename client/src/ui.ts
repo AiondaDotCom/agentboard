@@ -18,9 +18,11 @@ import { createResolvers, type GraphqlContext } from '../../src/graphql/resolver
 import { typeDefs } from '../../src/graphql/schema.js';
 import { DEFAULT_COLUMNS, type AgentPublic, type BoardEvent, type Comment, type Ticket } from '../../src/types.js';
 import { ValidationError } from '../../src/services/errors.js';
+import { AgentProjects } from './agent-projects.js';
 import { ServerError } from './api.js';
 import { reasonOf } from './connection.js';
 import { attachmentRoutes } from './attachment-routes.js';
+import { ignoreClosedBrowser } from './broken-connection.js';
 import { attachmentTitles } from './attachment-view.js';
 import { OwnerChangedError } from '../../src/e2e/owner-change.js';
 import { MessageError } from './message.js';
@@ -103,6 +105,7 @@ export class LocalUi {
     this.sockets = new WebSocketServer({ server: this.server, path: '/graphql', verifyClient: ({ req }: { req: IncomingMessage }): boolean => this.isAllowed(req) });
     this.second.on('request', (req, res) => { this.server.emit('request', req, res); });
     this.second.on('upgrade', (req, socket, head) => { this.server.emit('upgrade', req, socket, head); });
+    this.sockets.on('connection', ignoreClosedBrowser);
     // Only the owner gets this far
     useServer({ schema, context: (): GraphqlContext => ({ isPerson: () => true }) }, this.sockets as unknown as Parameters<typeof useServer>[1]);
   }
@@ -497,6 +500,11 @@ export class LocalUi {
     app.get(each(), this.answer((req) => invitationOf(req).check()));
     app.post(each('/approve'), this.answer(async (req) => { await invitationOf(req).approve(); this.invitations.delete(String(req.params['id'])); }));
     app.post(each('/reject'), this.answer(async (req) => { await invitationOf(req).reject(); this.invitations.delete(String(req.params['id'])); }));
+    app.get('/api/local/members', this.answer(() => new AgentProjects(this.workspace).view()));
+    app.patch('/api/local/members/:agentId/projects', this.answer((req) => {
+      const { add = [], remove = [] } = req.body as { add?: string[]; remove?: string[] };
+      return new AgentProjects(this.workspace).change(String(req.params['agentId']), add, remove);
+    }));
     app.delete('/api/local/members/:agentId', this.answer((req) => removeAgent(this.workspace, String(req.params['agentId']))));
   }
 

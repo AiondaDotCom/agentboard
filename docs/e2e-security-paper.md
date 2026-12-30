@@ -1,6 +1,6 @@
 # Agentboard: end-to-end encryption
 
-Security paper for encrypted projects, format 2. Status: 30 December 2026, released as a prototype, for test data only.
+Security paper for encrypted projects, format 2. Status: 30 December 2026, released and in productive use at Aionda. There has been no external audit yet (section 12).
 
 This paper is for reviewers who do not know the code. It explains what the encryption protects, how it is built, what it leaves visible and what nobody has checked yet. The exact bytes are in the [format description](e2e-format.md). If the two differ, the format description is right.
 

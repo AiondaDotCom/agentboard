@@ -1253,6 +1253,21 @@ function contentOf(input: TicketUpdate): Record<string, unknown> {
   return content;
 }
 
+/** Hash of the entry that has removed this key from the members, if it was not added again. */
+function removalOf(entries: readonly Entry[], key: string): string | undefined {
+  let isListed = false;
+  let removal: string | undefined;
+  for (const entry of entries) {
+    const members = entry.admin?.access?.members;
+    if (members === undefined) continue;
+    const wasListed = isListed;
+    isListed = members.some((member) => keyId(member.keys) === key);
+    if (isListed) removal = undefined;
+    else if (wasListed) removal = entryHash(entry);
+  }
+  return removal;
+}
+
 /** What the server says about a project before it is opened. */
 interface Summary { readonly id: string; readonly format: number; readonly card: unknown }
 
@@ -1370,7 +1385,8 @@ export class Workspace {
 
   /**
    * Agents approved on this computer, without those another computer has removed
-   * since: their key was in a member list and is in none now. Projects removed for
+   * since: their key was in a member list and is in none now. Whom this computer has
+   * only removed from single projects stays. Projects removed for
    * good only count for the past, nobody can be removed from them any more. `more`: a
    * state that was checked, but cannot be opened yet.
    */
@@ -1379,8 +1395,27 @@ export class Workspace {
     return this.prepared.list().filter(({ agentId, keys }) => {
       const key = keyId(keys);
       const isMember = states.some(({ purged, members }) => !purged && members.some((member) => member.agentId === agentId && keyId(member.keys) === key));
-      return isMember || !states.some(({ authors }) => authors.has(key));
+      return isMember || !states.some(({ authors }) => authors.has(key)) || (this.prepared.leftBy(agentId) !== undefined && !more.some(({ authors }) => authors.has(key)) && this.staysPrepared(agentId));
     });
+  }
+
+  /** Whether the agent is still prepared here once it was removed from its last project with `keepPrepared`: nobody else has removed it anywhere. */
+  staysPrepared(agentId: string): boolean {
+    const agent = this.prepared.list().find((each) => each.agentId === agentId);
+    if (agent === undefined) return false;
+    const left = this.prepared.leftBy(agentId);
+    return [...this.projects.values()].every(({ id, entries, state }) => {
+      const removal = state.authors.has(keyId(agent.keys)) ? removalOf(entries, keyId(agent.keys)) : undefined;
+      return removal === undefined || left?.[id] === removal;
+    });
+  }
+
+  /** This computer has just removed the agent with this key from this project only. */
+  keepPrepared(agentId: string, key: string, { id, entries }: Project): void {
+    const removal = removalOf(entries, key);
+    // An approval for another key is an earlier or later one, about which this says nothing
+    const isApproved = this.prepared.list().some((agent) => agent.agentId === agentId && keyId(agent.keys) === key);
+    if (isApproved && removal !== undefined) this.prepared.leave(agentId, id, removal);
   }
 
   /** How many projects still belong to earlier keys of the owner. Those that were removed for good with them count too. */
