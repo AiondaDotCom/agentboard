@@ -2,7 +2,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fingerprint, generateKeyPair, keyId, type PublicKeys } from '../../src/e2e/keys.js';
+import { fingerprint, generateKeyPair, keyId, type KeyPair, type PublicKeys } from '../../src/e2e/keys.js';
+import { wrapProjectKey, wrappedKeyHash, type WrappedKey } from '../../src/e2e/wrapped-key.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { OwnerDoor, type NewPasskey } from '../src/owner.js';
 import { ownerStatus } from '../src/owner-projects.js';
@@ -20,7 +21,7 @@ import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { saveDraft } from '../src/attachments.js';
 import { htmlOf } from '../src/attachment-view.js';
 import type { Identity } from '../src/store.js';
-import { forged } from './forge.js';
+import { forged, keyOf } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, snapshot, storedIn } from './losing.js';
 import { ADMIN_KEY, codeOf, TestServer, titles } from './server.js';
 
@@ -1010,4 +1011,85 @@ it.each([false, true])('Neu umhüllter Projektschlüssel fehlt in der Sicherung:
     expect(titles(each).sort()).toEqual(['First epoch', 'Second epoch']);
     expect(htmlOf(each, each.state.tickets.get(ticket)?.drafts[0]?.versions[0] as DraftVersion)).toBe('<p>Draft</p>');
   }
+});
+
+describe('a wrong project key signed with owner keys that are former ones now', () => {
+  /** An entry of the time before the change: the same members, and a key for epoch 1 that opens nothing. */
+  const withWrongKey = (workspace: Workspace, project: Project, thief: KeyPair): StoredEntry & { keys: WrappedKey[] } => {
+    const { members, epoch, head } = project.state;
+    const right = keyOf(project, epoch);
+    const keys = [wrapProjectKey(randomBytes(32), project.id, 1, thief.publicKeys), ...[thief.publicKeys, ...members.map((member) => member.keys)].map((each) => wrapProjectKey(right, project.id, epoch, each))];
+    const access = { members, removed: [], keys: Object.fromEntries(keys.map((key) => [`${String(key.epoch)}/${key.recipient}`, wrappedKeyHash(key)])) };
+    return { ...forged(workspace, project, { author: thief, head, admin: { access } }), keys };
+  };
+  const inTwoEpochs = async (workspace: Workspace): Promise<{ project: Project; ticket: string }> => {
+    const project = await workspace.create('One', '', DEFAULT_COLUMNS);
+    const ticket = await project.createTicket({ title: 'First epoch', description: 'Readable' });
+    await saveDraft(project, ticket, { title: 'Screen', html: '<p>Draft</p>' });
+    const own = project.state.members;
+    await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
+    await project.setMembers(own);
+    await project.createTicket({ title: 'Second epoch' });
+    return { project, ticket };
+  };
+  const isWhole = (project: Project, ticket: string): void => {
+    expect(titles(project).sort()).toEqual(['First epoch', 'Second epoch']);
+    expect(project.state.texts['name']).toBe('One');
+    expect(htmlOf(project, project.state.tickets.get(ticket)?.drafts[0]?.versions[0] as DraftVersion)).toBe('<p>Draft</p>');
+  };
+  const sealedKeys = (): Database.Database => (server.db as unknown as { db: Database.Database }).db;
+
+  it.each([true, false])('Dieb und Server zusammen: the right one of this computer counts, and is wrapped again (closed after a restore: %s)', async (isRestored) => {
+    const laptop = await setUp();
+    const { project, ticket } = await inTwoEpochs(laptop.workspace);
+    const { id } = project;
+    const former = laptop.identity.keys;
+    const back = await newKeys(laptop);
+    const { keys, ...stored } = withWrongKey(back.workspace, project, former);
+    server.db.e2e.addEntry(stored.entry, stored.blocks);
+    for (const key of keys) server.db.e2e.addWrappedKey(key);
+    server.replaceAndRun(server.backup());
+    const { workspace } = await enter('laptop', back.factors);
+    const restore = new Restore(workspace);
+    if (isRestored) {
+      const found = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+      expect(found).toMatchObject({ name: 'One', missing: [], missingEpochs: [], heldEpochs: [1], formerOwner: true });
+      await restore.close(id, { head: found.head as ReviewedHead, confirmOwner: true });
+    } else {
+      const seen = await restore.requireUndisputed(id);
+      expect([...seen?.held ?? []]).toEqual([1]);
+      const open = await workspace.open(id);
+      await open.changeOwner(new Set(open.state.members.map((member) => keyId(member.keys))), open.state.head, [], seen);
+    }
+    isWhole(await workspace.open(id), ticket);
+    isWhole(await (await enter('fresh', back.factors)).workspace.open(id), ticket);
+    if (isRestored) expect((await restore.view()).projects.find((each) => each.id === id)).toBeUndefined();
+  });
+
+  it('nur der falsche ist noch da: the epoch is missing, and nothing is written down without a word', async () => {
+    const laptop = await setUp();
+    const { project } = await inTwoEpochs(laptop.workspace);
+    const { id } = project;
+    const former = laptop.identity.keys;
+    await laptop.workspace.api.call('POST', `/projects/${id}/entries`, withWrongKey(laptop.workspace, project, former));
+    await project.sync();
+    // Whoever has read it before still can
+    expect(titles(project)).toEqual(['First epoch', 'Second epoch']);
+    const back = await newKeys(laptop);
+    const { store } = back.workspace;
+    const putBack = snapshot(store);
+    const open = await back.workspace.open(id);
+    await open.changeOwner(new Set(open.state.members.map((member) => keyId(member.keys))), open.state.head);
+    server.replaceAndRun(server.backup());
+    sealedKeys().prepare('DELETE FROM sealed_keys WHERE epoch = 1').run();
+    putBack();
+    // Of epoch 1, only the wrong one is left here
+    const signed = project.state.wrappedKeys.get(`1/${keyId(former.publicKeys)}`);
+    store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as WrappedKey[]).filter((key) => key.epoch !== 1 || wrappedKeyHash(key) === signed));
+    const { workspace } = await enter('laptop', back.factors);
+    const restore = new Restore(workspace);
+    const found = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+    expect(found).toMatchObject({ missingEpochs: [1], heldEpochs: [] });
+    await expect(restore.close(id, { head: found.head as ReviewedHead })).rejects.toThrow(/Content is missing/);
+  });
 });

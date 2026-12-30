@@ -23,7 +23,7 @@ import { memberOf } from './computer.js';
 import { commonOf, Past, reportBack, serverAside } from './past.js';
 import { PreparedAgents } from './prepared-agents.js';
 import { hasTimeLeft, isWorthAnotherAttempt, requireAgent } from './plain-operations.js';
-import { isNewer, NEWER, openAny, openKeys } from './reading.js';
+import { currentFirst, isNewer, NEWER, openAny, openKeys } from './reading.js';
 import { hasLess, recovering, repaired } from './repaired.js';
 import { checkSize } from './size.js';
 import { route } from './route.js';
@@ -60,7 +60,7 @@ export interface Seen {
   readonly entries: ReadonlyMap<string, StoredEntry>;
   /** By epoch. A key can be here for former keys of the owner only. */
   readonly keys: ReadonlyMap<number, Uint8Array>;
-  /** Epochs of which the server has no key for the owner any more, but this computer has one. They are wrapped again. */
+  /** Epochs of which the server has no key for the owner any more, or a wrong one, but this computer has it. They are wrapped again. */
   readonly held: ReadonlySet<number>;
   /** The board all of that leads to. */
   readonly board: BoardState;
@@ -592,8 +592,13 @@ export class Project {
     const steps = seen === undefined ? this.steps : this.chain.steps((entry, hash) => {
       const known = seen.entries.get(hash)?.blocks;
       return this.store.blocks(this.id, { entry, hash }).map((data, index) => data ?? (removed.has(entry.blocks[index]?.id as string) ? null : known?.[index] ?? null));
-    }, new Map([...seen.keys, ...this.projectKeys]));
+    }, this.keysWith(seen));
     return buildBoard(this.id, this.identity.owner, steps, recovering(removed));
+  }
+
+  /** Those that are wrapped again replace the ones of this copy, which can be wrong. */
+  private keysWith(seen: Seen, isWithAll = true): Map<number, Uint8Array> {
+    return new Map([...isWithAll ? seen.keys : [], ...this.projectKeys, ...[...seen.keys].filter(([epoch]) => seen.held.has(epoch))]);
   }
 
   /** The server has lost the keys the owner had there, so what was signed about them does not help anybody any more. */
@@ -708,7 +713,7 @@ export class Project {
   private unreadableBlocks(lostEpochs: readonly number[], seen?: Seen): string[] {
     // What only a key for former keys of the owner opens can be read as well
     const steps = seen === undefined || seen.held.size === 0 ? this.steps
-      : this.chain.steps((entry, hash) => this.store.blocks(this.id, { entry, hash }), new Map([...this.projectKeys, ...[...seen.keys].filter(([epoch]) => seen.held.has(epoch))]));
+      : this.chain.steps((entry, hash) => this.store.blocks(this.id, { entry, hash }), this.keysWith(seen, false));
     return steps.flatMap(({ entry, content }) => (content === 'gone' || lostEpochs.includes(entry.epoch) ? entry.blocks.map(({ id }) => id) : [])).filter((id) => !this.current.removed.has(id));
   }
 
@@ -925,7 +930,9 @@ export class Project {
         const isOther = await this.loadOrFollow();
         return isOther || (seq > 0 && this.chain.states[seq - 1]?.head.hash !== hash);
       } catch (error) {
-        if (!(error instanceof OtherCopyError) || attempt === 5) throw error;
+        if (!(error instanceof OtherCopyError) || attempt === 10) throw error;
+        // Two programs that write all the time would otherwise meet again and again
+        await new Promise((resolve) => { setTimeout(resolve, Math.random() * 20 * attempt); });
         // What the other program has saved is checked like any copy, and the server has to go on from there
         this.isStale = true;
       }
@@ -1068,7 +1075,7 @@ export class Project {
     this.checkRemovals(chain, added.map(({ entry }) => entry), stepAt);
     this.requireOwnKeys(chain.access, keys);
     const { border, purged } = this.chain.access;
-    const isWider = opened.size > 0 && this.steps.some(({ content }) => content === 'gone');
+    const isWider = opened.size > 0 && this.steps.some(({ content }) => content === 'gone' || !('changes' in content));
     // After each of these, every client calculates the board as a new one would
     const isDecision = added.some(({ entry: { admin } }) => admin?.remove !== undefined || admin?.close !== undefined || admin?.owner !== undefined);
     const isAgain = isDecision || again.length > 0 || isWider || chain.access.border !== border || chain.access.purged !== purged || chain.isOutdated !== this.chain.isOutdated;
@@ -1180,15 +1187,28 @@ export class Project {
     });
   }
 
+  /** Whether the key opens nothing of this epoch: the owner may have signed the right one since, see `fittingKeys`. */
+  private isUseless(epoch: number): boolean {
+    let isTried = false;
+    for (const { entry, content } of this.steps) {
+      if (entry.epoch !== epoch || entry.blocks.length === 0 || content === 'gone') continue;
+      if ('changes' in content) return false;
+      isTried = true;
+    }
+    return isTried;
+  }
+
   private unwrap(state: AccessState, keys: readonly WrappedKey[]): Map<number, Uint8Array> {
     const opened = new Map<number, Uint8Array>();
-    for (const wrapped of keys) {
-      if (this.projectKeys.has(wrapped.epoch) || opened.has(wrapped.epoch)) continue;
+    for (const wrapped of currentFirst(keys, this.identity)) {
+      const known = this.projectKeys.get(wrapped.epoch);
+      if (opened.has(wrapped.epoch) || (known !== undefined && !this.isUseless(wrapped.epoch))) continue;
       const pair = this.ownKeys.get(wrapped.recipient);
       // Only kept, see `Past.addKeys`
       if (this.identity.role === 'agent' && pair === undefined && wrapped.recipient === keyId(state.owner)) continue;
       if (pair === undefined || state.wrappedKeys.get(`${String(wrapped.epoch)}/${wrapped.recipient}`) !== wrappedKeyHash(wrapped)) throw new TamperError('it sends a project key the owner did not sign');
-      opened.set(wrapped.epoch, unwrapProjectKey(wrapped, this.id, wrapped.epoch, pair));
+      const key = unwrapProjectKey(wrapped, this.id, wrapped.epoch, pair);
+      if (known === undefined || !Buffer.from(known).equals(key)) opened.set(wrapped.epoch, key);
     }
     return opened;
   }

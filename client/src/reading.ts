@@ -28,12 +28,18 @@ const iso = (time: number): string => new Date(time).toISOString();
 
 const pairsOf = (identity: Identity): Map<string, KeyPair> => new Map([identity.keys, ...identity.formerKeys ?? []].map((pair) => [keyId(pair.publicKeys), pair]));
 
+/** What was wrapped for earlier keys stays signed, but the owner has checked those for the current ones since. */
+export function currentFirst(keys: readonly WrappedKey[], identity: Identity): WrappedKey[] {
+  const current = keyId(identity.keys.publicKeys);
+  return [...keys.filter(({ recipient }) => recipient === current), ...keys.filter(({ recipient }) => recipient !== current)];
+}
+
 /** Damaged keys open nothing, and must not hide the rest. */
 export function openKeys(projectId: string, keys: readonly WrappedKey[], identity: Identity): Keys {
   const pairs = pairsOf(identity);
   const opened = new Map<number, Uint8Array[]>();
   const hashes = new Set<string>();
-  for (const wrapped of keys) {
+  for (const wrapped of currentFirst(keys, identity)) {
     const pair = pairs.get(wrapped.recipient);
     const hash = wrappedKeyHash(wrapped);
     if (pair === undefined || hashes.has(hash)) continue;
@@ -51,6 +57,43 @@ export function openKeys(projectId: string, keys: readonly WrappedKey[], identit
 export function keysOf(chain: Chain, keys: readonly WrappedKey[], identity: Identity): Keys {
   const { access, projectId } = chain;
   return openKeys(projectId, keys.filter((key) => access.wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key)), identity);
+}
+
+export interface Fitting {
+  /** By epoch, the one to read this history with. */
+  readonly keys: ReadonlyMap<number, Uint8Array>;
+  /** The owner has signed another key for these, but it opens nothing, and one that is known here does. */
+  readonly replaced: ReadonlySet<number>;
+  /** There is content, and no known key opens any of it. */
+  readonly useless: ReadonlySet<number>;
+}
+
+/**
+ * The signed key can be a wrong one: whoever had stolen earlier owner keys could sign that. Every entry
+ * is encrypted for its place in this project, so a key that opens one of them is the right one, wherever it comes from.
+ */
+export function fittingKeys(chain: Chain, blocksOf: (hash: string, entry: Entry) => readonly (Buffer | null)[], keys: readonly WrappedKey[], identity: Identity): Fitting {
+  const signed = keysOf(chain, keys, identity);
+  const known = openKeys(chain.projectId, keys, identity);
+  const contents = new Map<number, StoredEntry[]>();
+  chain.entries.forEach((entry, index) => {
+    if (entry.blocks.length === 0) return;
+    const blocks = blocksOf(chain.states[index]?.head.hash as string, entry);
+    if ((blocks[0] ?? null) !== null) contents.set(entry.epoch, [...contents.get(entry.epoch) ?? [], { entry, blocks }]);
+  });
+  const found = new Map<number, Uint8Array>();
+  const [replaced, useless] = [new Set<number>(), new Set<number>()];
+  for (const [epoch, all] of known) {
+    const [own] = signed.get(epoch) ?? [];
+    const there = contents.get(epoch) ?? [];
+    const fits = (key: Uint8Array): boolean => there.some((stored) => { const { content } = openEntry(stored, key); return content !== 'gone' && 'changes' in content; });
+    const fitting = there.length === 0 ? own : [...own === undefined ? [] : [own], ...all].find(fits);
+    if (fitting === undefined && there.length > 0) useless.add(epoch);
+    if (fitting !== undefined && fitting !== own) replaced.add(epoch);
+    const key = fitting ?? own;
+    if (key !== undefined) found.set(epoch, key);
+  }
+  return { keys: found, replaced, useless };
 }
 
 /** With whichever key fits. */
@@ -108,9 +151,9 @@ export function decisionsOf({ admin = {} }: Entry): string[] {
 }
 
 /** Everything a checked history says. `blocksOf` gets the hash of an entry. With newer rules, `board` is only for finding out what is deleted. */
-export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry) => readonly (Buffer | null)[], keys: readonly WrappedKey[], identity: Identity): { steps: Step[]; board: BoardState; changes: ChangeView[] } {
-  const opened = keysOf(chain, keys, identity);
-  const steps = chain.steps((entry, hash) => blocksOf(hash, entry), new Map([...opened].map(([epoch, [key]]) => [epoch, key as Uint8Array])));
+export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry) => readonly (Buffer | null)[], keys: readonly WrappedKey[], identity: Identity): { steps: Step[]; board: BoardState; changes: ChangeView[]; fitting: Fitting } {
+  const fitting = fittingKeys(chain, blocksOf, keys, identity);
+  const steps = chain.steps((entry, hash) => blocksOf(hash, entry), fitting.keys);
   const board = buildBoard(chain.projectId, identity.owner, steps);
   const { authors } = chain.access;
   const changes = steps.flatMap((step): ChangeView[] => {
@@ -122,7 +165,7 @@ export function readHistory(chain: Chain, blocksOf: (hash: string, entry: Entry)
     const said = changesIn(step).filter(({ kind }) => kind !== TICKET_STATE && kind !== PROJECT_STATE);
     return [...decisions, ...said.map((change) => ({ ...about, kind: change.kind, objectId: change.objectId, ticketId: ticketIdOf(change), ...split(change.content ?? {}) }))];
   });
-  return { steps, board, changes };
+  return { steps, board, changes, fitting };
 }
 
 /** Last known title of every ticket. */

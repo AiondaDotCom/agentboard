@@ -14,7 +14,7 @@ import { OwnCopy } from './own-copy.js';
 import { checkTips, commonOf, Past, serverAside, serverEntries } from './past.js';
 import { onlyThere, type OnlyThere } from './only-there.js';
 import { ownerOf, type Project, type Seen, TamperError, type Workspace } from './project.js';
-import { blocksOfTickets, changesIn, decisionsOf, isNewer, isPurgedIn, keysOf, NEWER, openAny, openKeys, readHistory, ticketOf, titlesOf, type ChangeView } from './reading.js';
+import { blocksOfTickets, changesIn, decisionsOf, isNewer, isPurgedIn, NEWER, openAny, openKeys, readHistory, ticketOf, titlesOf, type ChangeView, type Fitting } from './reading.js';
 import { recovering } from './repaired.js';
 import { route } from './route.js';
 
@@ -396,7 +396,7 @@ export class Restore {
     const { others, missing: lacking, withheld: isLacking } = own.combine(chain, main, given.entries, status.missing);
     const filled = own.fill(main, others, [...keys, ...given.keys]);
     const known = new Map([...filled.others, ...filled.counted].map((stored) => [entryHash(stored.entry), stored]));
-    const read = (tip: Chain): Omit<History, 'chain'> & { steps: Step[] } => ({ tip: tip.head.hash, ...readHistory(tip, (hash) => known.get(hash)?.blocks ?? [], filled.keys, identity) });
+    const read = (tip: Chain): Omit<History, 'chain'> & { steps: Step[]; fitting: Fitting } => ({ tip: tip.head.hash, ...readHistory(tip, (hash) => known.get(hash)?.blocks ?? [], filled.keys, identity) });
     const parents = new Set([...known.values()].map(({ entry }) => entry.prev));
     const checked = checkTips([...known.values()].map(({ entry }) => entry), chain);
     const first = read(chain);
@@ -457,16 +457,12 @@ export class Restore {
     const shared = Math.min(...histories.map((each) => commonOf(each.chain.entries, chain.entries)), ...isBlocked ? this.disputed(chain.entries).map(({ seq }) => seq - 1) : []);
     const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
     const name = isNewer(state) ? undefined : state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
-    const keysHere = new Map([...keysOf(chain, filled.keys, identity)].map(([epoch, [key]]) => [epoch, key as Uint8Array]));
+    const { keys: keysHere, replaced, useless } = first.fitting;
     const { removed } = state;
     // Calculated like the one that is going to be written down, but only from what is here now
     const whole = chain.steps((entry, hash) => (known.get(hash)?.blocks ?? []).map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)), keysHere);
-    // Only a key that opens something: a wrong one would make the entries unreadable for good, although they look saved
-    const opens = (epoch: number): boolean => {
-      const there = whole.filter(({ entry, content }) => entry.epoch === epoch && content !== 'gone');
-      return there.length === 0 || there.some(({ content }) => content !== 'gone' && 'changes' in content);
-    };
-    const held = new Set(lacking.epochs.filter((epoch) => keysHere.has(epoch) && opens(epoch)));
+    // With a key that opens nothing, the entries would be unreadable for good, although they look saved
+    const held = new Set([...lacking.epochs.filter((epoch) => keysHere.has(epoch) && !useless.has(epoch)), ...replaced]);
     const missing = { ...lacking, epochs: lacking.epochs.filter((epoch) => !held.has(epoch)) };
     const seen = { entries: known, keys: keysHere, held, board: buildBoard(id, identity.owner, whole, recovering(removed)) };
     // A piece belongs to no checked history, so it can come after a change of the rules nobody sees
@@ -555,16 +551,19 @@ export class Restore {
    * Changing the owner of a project confirms the deletions and closing entries in it,
    * so the owner has looked at each of them first, also without a restore. `head` is
    * the end of the history that is changed then. Project keys that are gone are
-   * decided first as well.
+   * decided first as well. Returns what `changeOwner` needs if a signed one is wrong.
    */
-  async requireUndisputed(id: string, confirmed: readonly string[] = [], head?: ChainHead): Promise<void> {
+  async requireUndisputed(id: string, confirmed: readonly string[] = [], head?: ChainHead): Promise<Seen | undefined> {
     const found = (await this.status()).projects.find((project) => project.id === id && project.head !== null);
     // Also if the server says nothing about it
     const loaded = found === undefined ? undefined : await this.load(found);
     const entries = loaded?.chain.entries ?? this.workspace.store.entries(id);
     if (head !== undefined && headOf(entries).hash !== head.hash) throw new BoardRuleError('changed', 'The project was changed since you looked at it. Compare its members again');
     if (!this.disputed(entries).every((entry) => confirmed.includes(entryHash(entry)))) throw new BoardRuleError('invalid', `${DISPUTED}. Both are on the page about the restored backup`);
-    if (loaded !== undefined && loaded.chain.isOutdated && loaded.missing.epochs.length + loaded.seen.held.size > 0) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or decide on the page about the restored backup how it goes on');
+    if (loaded?.chain.isOutdated !== true) return undefined;
+    const { missing, seen } = loaded;
+    if (missing.epochs.length > 0 || [...seen.held].some((epoch) => found?.missing.epochs.includes(epoch) === true)) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or decide on the page about the restored backup how it goes on');
+    return seen.held.size > 0 ? seen : undefined;
   }
 
   /** Signs what the owner has decided about one project. */
