@@ -214,6 +214,7 @@
       label.append(input, words);
       list.append(label);
     }
+    window.addSelectAll(list);
     return [list];
   }
 

@@ -33,6 +33,7 @@ dialog.take-over p:not(.agent-row-meta) { color: var(--text); }
 .take-over-messages p { margin: 0 0 10px; overflow-wrap: anywhere; font-size: 13px; }
 dialog.take-over .take-over-failed p:last-child { color: var(--red); }
 .take-over-question { margin: 0; font-weight: 600; }
+.select-all { padding-bottom: 10px; border-bottom: 1px solid var(--glass-border); font-weight: 600; }
 .take-over-id { display: block; font-size: 11px; font-weight: 400; color: var(--text-dim); overflow-wrap: anywhere; }
 .take-over-progress { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .take-over-progress progress { width: 100%; accent-color: var(--accent); }

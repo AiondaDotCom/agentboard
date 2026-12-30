@@ -963,7 +963,17 @@ test('the owner takes over a readable project in the board, with its agents and 
   await expect(box).toContainText(oldId);
   await shoot(page, 'list');
   await box.getByRole('button', { name: 'Take over', exact: true }).click();
-  await expect(box.locator('input[type=checkbox]:checked')).toHaveCount(2);
+  // "Select all" follows the choice, and the choice follows it
+  const [all, members] = [box.getByLabel('Select all'), box.locator('input[name=option]')];
+  await expect(box.locator('input[name=option]:checked')).toHaveCount(2);
+  await expect(all).toBeChecked();
+  await members.first().uncheck();
+  expect(await all.evaluate((input: HTMLInputElement) => [input.checked, input.indeterminate])).toEqual([false, true]);
+  await all.check();
+  await all.uncheck();
+  await expect(box.locator('input[name=option]:checked')).toHaveCount(0);
+  await all.check();
+  await expect(box.locator('input[name=option]:checked')).toHaveCount(2);
   await shoot(page, 'members');
   await box.getByRole('button', { name: 'Continue' }).click();
   await expect(box).toContainText('Readable copies stay in older backups and logs');
