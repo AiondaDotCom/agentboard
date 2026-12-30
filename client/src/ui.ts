@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -31,6 +31,7 @@ import { OWNER_ROUTES, ownerKeyRoutes, type KeyDoor } from './owner-routes.js';
 import { OnlyThereError, purgeProject } from './only-there.js';
 import { forgottenAgents } from './restore.js';
 import { RESTORE_ROUTES, restoreRoutes } from './restore-routes.js';
+import { freshToken } from './board-token.js';
 import type { OwnerDoor } from './owner.js';
 import { START } from './package.js';
 import { Invitation } from './pairing.js';
@@ -83,7 +84,6 @@ function listen(server: Server, port: number, host: string): Promise<void> {
  * to whoever has the address with the token.
  */
 export class LocalUi {
-  private readonly token = randomBytes(32).toString('base64url');
   private readonly events: BoardEvent[] = [];
   private readonly followed = new Set<string>();
   private readonly stops: (() => void)[] = [];
@@ -99,7 +99,7 @@ export class LocalUi {
   private known: Project[] = [];
   private problem: string | null = null;
 
-  constructor(private readonly door: Door, private readonly files: UiFiles) {
+  constructor(private readonly door: Door, private readonly files: UiFiles, private readonly token = freshToken()) {
     const schema = makeExecutableSchema({ typeDefs, resolvers: createResolvers(this.data(), (ticket) => this.commentsOf(ticket)) as IResolvers });
     this.server = createServer(this.routes(schema));
     this.sockets = new WebSocketServer({ server: this.server, path: '/graphql', verifyClient: ({ req }: { req: IncomingMessage }): boolean => this.isAllowed(req) });

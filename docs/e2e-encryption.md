@@ -58,7 +58,7 @@ Die vom Server ausgelieferte Oberfläche zeigt bei verschlüsselten Projekten nu
 ### Anforderungen an das lokale UI
 
 - Bindet ausschließlich an die Loopback-Adresse. Aufgerufen wird es über `http://localhost`, weil Passkeys nicht mit IP-Adressen funktionieren.
-- Verlangt ein zufälliges Token, das bei jedem Start neu entsteht.
+- Verlangt ein zufälliges Token. Es bleibt über Neustarts gleich, liegt nur für den eigenen Benutzer lesbar auf dem Rechner und wird vom Browser für diese Adresse gemerkt. Ein gesperrtes Board öffnet es nicht.
 - Prüft `Host` und `Origin`, damit fremde Webseiten nicht über DNS-Rebinding zugreifen.
 - Liefert alle Skripte, Stile und Schriften selbst aus, in fester Version. Skripte von einem CDN sind ausgeschlossen, denn dieser Code könnte jeden angezeigten Text lesen. Die heutige Oberfläche liefert ihre Skripte bereits selbst aus, Schriften lädt sie noch von Google.
 - Bereinigt gerendertes Markdown, bevor es angezeigt wird.
