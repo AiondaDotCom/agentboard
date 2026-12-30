@@ -87,6 +87,8 @@ export interface ProjectRestore {
   readonly missingEpochs: readonly number[];
   /** Gone on the server, but this computer has the key. Finishing the project puts it back. */
   readonly heldEpochs: readonly number[];
+  /** The key that is here opens only a part, and the server does not show the one that was signed before it. */
+  readonly doubtfulEpochs: readonly number[];
   readonly orders: readonly OrderView[];
   /** Computers of the owner. An agent becomes a member when it is set up again. */
   readonly computers: readonly MemberChoice[];
@@ -150,6 +152,7 @@ interface Loaded {
   readonly known: ReadonlyMap<string, StoredEntry>;
   /** What the board that is written down is made of. */
   readonly seen: Seen;
+  readonly doubtful: ReadonlySet<number>;
   readonly chain: Chain;
   readonly steps: readonly Step[];
   readonly state: BoardState;
@@ -188,9 +191,9 @@ const headOf = (entries: readonly Entry[], length = entries.length): ChainHead =
   return last === undefined ? { seq: 0, hash: '' } : { seq: last.seq, hash: entryHash(last) };
 };
 const timeAt = (entries: readonly Entry[], length = entries.length): string => new Date(entries[length - 1]?.time ?? 0).toISOString();
-const reviewed = ({ state, histories, pieces, missing, orders, seen }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
+const reviewed = ({ state, histories, pieces, missing, orders, seen, doubtful }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
   ...state.head, review: createHash('sha256').update(JSON.stringify([
-    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, [...seen.held], orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
+    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, [...seen.held], [...doubtful], orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
   ])).digest('hex'),
 });
 /** The highest closing number, then the longest one. */
@@ -275,7 +278,7 @@ export class Restore {
   private async project(status: RestoreProject, all: RestoreStatus): Promise<{ view: ProjectRestore; agents: string[] }> {
     const empty = {
       id: status.id, open: status.open, name: status.id, deleted: false, purged: false, withheld: false, head: status.head === null ? null : { ...status.head, review: '' }, until: null, closing: status.closing, takeover: null, stuck: null, formerOwner: false, back: null, steps: [], onlyHere: null,
-      histories: [], gaps: [], missing: [], missingEpochs: status.missing.epochs, heldEpochs: [], orders: [], computers: [], agents: [],
+      histories: [], gaps: [], missing: [], missingEpochs: status.missing.epochs, heldEpochs: [], doubtfulEpochs: [], orders: [], computers: [], agents: [],
     };
     if (status.head === null) {
       const stuck = await this.stuck(status.id);
@@ -312,7 +315,7 @@ export class Restore {
     const takeoverAt = (seq: number): string | null => chain.states[seq - 1]?.takeover?.status ?? null;
     const view: ProjectRestore = {
       ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main), takeover: state.takeover?.status ?? null,
-      problem: withheld ? WITHHELD : isUnknown ? NEWER : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, heldEpochs: [...loaded.seen.held], formerOwner: isOutdated,
+      problem: withheld ? WITHHELD : isUnknown ? NEWER : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, heldEpochs: [...loaded.seen.held], doubtfulEpochs: [...loaded.doubtful], formerOwner: isOutdated,
       back: loaded.back === null ? null : { ...loaded.back, until: timeAt(main, loaded.back.seq), takeover: takeoverAt(loaded.back.seq) },
       onlyHere,
       steps: this.steps(loaded).map((step) => ({ ...step, until: timeAt(main, step.seq), takeover: takeoverAt(step.seq) })),
@@ -457,7 +460,7 @@ export class Restore {
     const shared = Math.min(...histories.map((each) => commonOf(each.chain.entries, chain.entries)), ...isBlocked ? this.disputed(chain.entries).map(({ seq }) => seq - 1) : []);
     const titles = new Map([...histories].reverse().flatMap(({ changes, board }) => [...titlesOf(changes, board)]));
     const name = isNewer(state) ? undefined : state.texts['name'] ?? first.changes.filter(({ kind, texts }) => kind.startsWith('project.') && texts['name'] !== undefined).at(-1)?.texts['name'];
-    const { keys: keysHere, replaced, useless } = first.fitting;
+    const { keys: keysHere, replaced, useless, doubtful } = first.fitting;
     const { removed } = state;
     // Calculated like the one that is going to be written down, but only from what is here now
     const whole = chain.steps((entry, hash) => (known.get(hash)?.blocks ?? []).map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)), keysHere);
@@ -468,7 +471,7 @@ export class Restore {
     // A piece belongs to no checked history, so it can come after a change of the rules nobody sees
     const isHidden = histories.some(({ board }) => isNewer(board)) || pieces.flat().some(({ entry }) => (entry.admin?.rules ?? 0) > RULES && this.isFromOwner(entry));
     return {
-      seen, missing, gone, givenUp, withheld, known, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
+      seen, doubtful, missing, gone, givenUp, withheld, known, ticketOfBlock, splits, chain, state, histories, pieces, ticketsOf, steps: first.steps, orders: [...orders.values()], back: isBlocked && shared > 0 ? headOf(chain.entries, shared) : null,
       nameOf: (ticketId) => titles.get(ticketId) ?? ticketId, title: name ?? id, kindsOf: (stored) => [...decisionsOf(stored.entry), ...isHidden ? [] : changesIn(opened.get(entryHash(stored.entry)) ?? openAny(stored, every)).map(({ kind }) => kind)],
     };
   }
@@ -572,7 +575,7 @@ export class Restore {
     const found = status.projects.find((project) => project.id === id);
     if (found === undefined) throw new BoardRuleError('not_found', 'Project not found');
     const loaded = await this.load(found);
-    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits, seen } = loaded;
+    const { state, chain, histories, pieces, orders, missing, gone, withheld, ticketOfBlock, splits, seen, doubtful } = loaded;
     if (withheld) throw new BoardRuleError('invalid', WITHHELD);
     // The whole board is written down, and this version cannot say what belongs to it
     const isPurging = orders.some(({ entry }) => entry.admin?.project?.step === 'purge' && chosen.includes(entryHash(entry)));
@@ -601,6 +604,7 @@ export class Restore {
     const isGone = purge.project;
     const isLeft = ({ ticketId }: MissingView): boolean => ticketId === null || !purge.tickets.has(ticketId);
     const epochs = state.purged || isGone ? [] : missing.epochs;
+    if (!isGone && doubtful.size > 0 && !acceptLost) throw new BoardRuleError('invalid', 'A project key was signed before the known one, and the server does not show it. Look with another computer first, or confirm that you give up what does not open');
     if (!isGone && missingViews(loaded).filter(isLeft).length + epochs.length > 0 && !acceptLost) throw new BoardRuleError('invalid', 'Content is missing. Wait for more computers, or confirm that it is lost');
     const dropped = this.droppedClosings(chain.entries, histories.slice(1).map((each) => each.chain.entries), pieces, splits);
     // Also those that cannot be named, so that none of their clients follows by itself

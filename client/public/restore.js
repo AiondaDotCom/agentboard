@@ -335,7 +335,7 @@
 
   /** Whoever comes back with something new changes what has to be decided. */
   function draftOf(project) {
-    const about = JSON.stringify([project.head, project.histories.map(({ hash }) => hash), project.missing, project.missingEpochs, project.heldEpochs, project.gaps, project.orders, project.steps, project.onlyHere?.digest]);
+    const about = JSON.stringify([project.head, project.histories.map(({ hash }) => hash), project.missing, project.missingEpochs, project.heldEpochs, project.doubtfulEpochs, project.gaps, project.orders, project.steps, project.onlyHere?.digest]);
     const known = drafts.get(project.id);
     if (known?.about === about) return known;
     const draft = { about, at: 0, choice: known?.choice, confirmed: [], owner: false, computers: new Set(), orders: new Set(), lost: false, gaps: false, dropped: false, alone: false, onlyHere: false };
@@ -438,7 +438,7 @@
       check(t('All later changes no longer count.'), false, () => undefined, { must: true }), submit), () => choose(project, start().hash, [...mine]));
   }
 
-  const lostCount = ({ missing, missingEpochs }) => missing.length + missingEpochs.length;
+  const lostCount = ({ missing, missingEpochs, doubtfulEpochs }) => missing.length + missingEpochs.length + doubtfulEpochs.length;
 
   const lostText = ({ kind, ticketId, title, time: at }) => [...(ticketId === null ? [] : [make('strong', { text: title }), ': ']), kindName(kind), ' ', make('time', { dateTime: at, text: `(${time(at)})` })];
 
@@ -451,6 +451,8 @@
           const period = project.missingPeriods.find((each) => each.epoch === epoch);
           return period === undefined ? t('Key {epoch}', { epoch }) : t('Key {epoch}, used from {from} until {until}', { epoch, from: time(period.from), until: time(period.until) });
         }))]),
+      ...(project.doubtfulEpochs.length === 0 ? [] : [make('h3', { text: t('Perhaps the wrong key') }),
+        say('Some changes do not open with the project key this computer has. You signed another key before, but the server does not show it. Somebody could be hiding your changes. Finish this project on a computer you have used for longer: it may still have the right key.')]),
       ...(project.missing.length === 0 ? [] : [box(t('Missing content'), list(project.missing.map(lostText))),
         say('Where a value is needed, the last known one takes its place, or else the usual one. You can change it afterwards.')]),
       check(t('I give up this content. It will be shown as lost.'), draft.lost, (isOn) => { draft.lost = isOn; }, { must: true }),

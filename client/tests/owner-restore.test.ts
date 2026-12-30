@@ -1099,6 +1099,33 @@ describe('a wrong project key signed with owner keys that are former ones now', 
     await expect(restore.close(id, { head: found.head as ReviewedHead })).rejects.toThrow(/Content is missing/);
   });
 
+  it('Neuer Rechner, der Server zeigt den echten nicht: nothing is given up without asking', async () => {
+    const laptop = await setUp();
+    const { project, ticket } = await inTwoEpochs(laptop.workspace);
+    const { id } = project;
+    const former = laptop.identity.keys;
+    const back = await newKeys(laptop);
+    const { keys, ...stored } = withWrongKey(back.workspace, project, former, 2);
+    const wrong = unwrapProjectKey(keys[0] as WrappedKey, id, 2, former);
+    const { entry, blocks } = forged(back.workspace, project, { author: former, key: wrong, head: { seq: stored.entry.seq, hash: entryHash(stored.entry) }, changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title: 'Of the thief', column: 'backlog' } }] });
+    server.db.e2e.addEntry(stored.entry, stored.blocks);
+    server.db.e2e.addEntry(entry, blocks);
+    for (const key of keys) server.db.e2e.addWrappedKey(key);
+    server.replaceAndRun(server.backup());
+    const fresh = new Restore((await enter('fresh', back.factors)).workspace);
+    const at = async (restore: Restore): Promise<ProjectRestore> => (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
+    const found = await at(fresh);
+    expect(found).toMatchObject({ missingEpochs: [], heldEpochs: [], doubtfulEpochs: [2] });
+    await expect(fresh.close(id, { head: found.head as ReviewedHead, confirmOwner: true })).rejects.toThrow(/Look with another computer first/);
+    // That one still has the right key
+    const { workspace } = await enter('laptop', back.factors);
+    const restore = new Restore(workspace);
+    const known = await at(restore);
+    expect(known).toMatchObject({ heldEpochs: [2], doubtfulEpochs: [] });
+    await restore.close(id, { head: known.head as ReviewedHead, confirmOwner: true });
+    isWhole(await workspace.open(id), ticket);
+  });
+
   it('Mitglied und Server zusammen: a key nobody has signed does not count, whatever it opens', async () => {
     const laptop = await setUp();
     const { project } = await inTwoEpochs(laptop.workspace);

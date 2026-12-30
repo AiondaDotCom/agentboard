@@ -66,6 +66,8 @@ export interface Fitting {
   readonly replaced: ReadonlySet<number>;
   /** There is content, and no known key opens any of it. */
   readonly useless: ReadonlySet<number>;
+  /** An owner has signed another key for this client before, which nobody has delivered, and part of the content does not open with the known one. */
+  readonly doubtful: ReadonlySet<number>;
 }
 
 /**
@@ -88,18 +90,24 @@ export function fittingKeys(chain: Chain, blocksOf: (hash: string, entry: Entry)
     if ((blocks[0] ?? null) !== null) contents.set(entry.epoch, [...contents.get(entry.epoch) ?? [], { entry, blocks }]);
   });
   const found = new Map<number, Uint8Array>();
-  const [replaced, useless] = [new Set<number>(), new Set<number>()];
+  const [replaced, useless, doubtful] = [new Set<number>(), new Set<number>(), new Set<number>()];
+  const here = new Set(keys.map(wrappedKeyHash));
+  const pairs = pairsOf(identity);
   for (const [epoch, all] of known) {
     const [own] = signed.get(epoch) ?? [];
     const there = contents.get(epoch) ?? [];
     const fits = (key: Uint8Array): boolean => there.some((stored) => { const { content } = openEntry(stored, key); return content !== 'gone' && 'changes' in content; });
     const fitting = there.length === 0 ? own : all.find(fits);
     if (fitting === undefined && there.length > 0) useless.add(epoch);
+    // What was written down again since does not need them any more
+    const isBroken = ({ entry, blocks }: StoredEntry): boolean => { const { content } = openEntry({ entry, blocks }, fitting); return entry.seq > chain.access.border && content !== 'gone' && 'broken' in content; };
+    const [first] = [...order.keys()].map((place) => place.split('/') as [string, string, string]).filter(([number, recipient]) => Number(number) === epoch && pairs.has(recipient));
+    if (fitting !== undefined && first !== undefined && !here.has(first[2]) && there.some(isBroken)) doubtful.add(epoch);
     if (fitting !== undefined && (own === undefined || !Buffer.from(own).equals(fitting))) replaced.add(epoch);
     const key = fitting ?? own;
     if (key !== undefined) found.set(epoch, key);
   }
-  return { keys: found, replaced, useless };
+  return { keys: found, replaced, useless, doubtful };
 }
 
 /** With whichever key fits. */
