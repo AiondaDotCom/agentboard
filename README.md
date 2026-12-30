@@ -194,11 +194,11 @@ A ticket with unfinished dependencies can move freely in the columns before
 
 > Use this with test data only.
 
-In an encrypted project the server only stores signed, encrypted entries. It never sees titles, descriptions, comments or keys. Reading, writing and checking happen in `agentboard-client` on the computers of the owner and the agents. Agents never get a key in a prompt, only a pairing code that works once.
+In an encrypted project the server stores the whole board encrypted: project names, titles, texts, columns, assignments, drafts and diagrams. It has no key to read them. It still sees who the members are, who writes when and roughly how much. Reading, writing and checking happen in `agentboard-client` on the computers of the owner and the agents. Agents never get a key in a prompt, only a pairing code that works once.
 
 ### How the encryption works
 
-**Who can read what.** Content is encrypted and decrypted only on the computers of the owner and the agents. The server stores, sorts and distributes entries it cannot read.
+**Who can read what.** Everything on the board is encrypted and decrypted only on the computers of the owner and the agents. The server stores, sorts and distributes entries it cannot read.
 
 ```mermaid
 flowchart LR
@@ -214,16 +214,20 @@ flowchart LR
   ui <-->|"/e, encrypted"| server
   mcp1 <-->|"/e, encrypted"| server
   mcp2 <-->|"/e, encrypted"| server
-  subgraph host["Server: no keys, no content"]
-    server["Agentboard"] --> db[("SQLite<br/>ciphertext, signatures,<br/>metadata")]
+  subgraph host["Server: has no key to read the board"]
+    server["Agentboard"] --> db[("SQLite")]
+    db --- hidden["<b>Encrypted</b><br/>project names,<br/>titles, texts,<br/>columns, groups,<br/>priorities,<br/>assignments,<br/>dependencies,<br/>drafts, images,<br/>diagrams"]
+    db --- visible["<b>Still visible</b><br/>members,<br/>author, time and<br/>rough size of<br/>each change,<br/>administrative<br/>steps"]
   end
   classDef readable fill:#d1fae5,stroke:#047857,color:#064e3b
   classDef sealed fill:#e5e7eb,stroke:#4b5563,color:#111827
+  classDef open fill:#fed7aa,stroke:#c2410c,color:#7c2d12
   class browser,ui,ai1,mcp1,ai2,mcp2 readable
-  class server,db sealed
+  class server,db,hidden sealed
+  class visible open
 ```
 
-Green parts see readable content, grey parts do not. The board for encrypted projects also comes from the owner's own computer, so a hacked server cannot slip in changed JavaScript.
+Green parts can read the board, grey parts cannot. The orange box is what the server still sees. The table below has the full list. The board for encrypted projects also comes from the owner's own computer, so a hacked server cannot slip in changed JavaScript.
 
 **The keys.** Every project has its own random key. It is wrapped separately for each member, so nobody has to share a secret, and adding or removing an agent never changes the keys of the others.
 
@@ -234,10 +238,10 @@ flowchart TD
   phrase["24 words<br/>on paper"] --> two
   two -->|Shamir| master["Master key<br/>stored nowhere"]
   master -->|unlocks| owner["Owner's key pair"]
-  owner -->|signs| members["List of members<br/>and their public keys"]
+  owner -->|signs| members["List of members<br/>and public keys,<br/>visible to server"]
   owner -->|unwraps| project["Project key"]
   agent["Agent's own key pair<br/>never leaves its computer"] -->|unwraps| project
-  project -->|AES-256-GCM| content["Titles, descriptions,<br/>comments, drafts, diagrams"]
+  project -->|AES-256-GCM| content["The whole board:<br/>project names,<br/>titles, texts,<br/>columns, drafts,<br/>diagrams and more"]
   classDef factor fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a
   classDef key fill:#fef3c7,stroke:#b45309,color:#78350f
   classDef data fill:#d1fae5,stroke:#047857,color:#064e3b
@@ -267,10 +271,11 @@ sequenceDiagram
   Agent-->>Owner: Shows 482 913
   UI-->>Owner: Shows 482 913
   Owner->>UI: Same number: Allow
-  UI->>UI: Wrap project keys for the agent,<br/>sign the new list of members
-  UI->>Server: Wrapped keys and signature
-  Server->>Agent: Wrapped keys, API key
+  UI->>UI: Wrap project keys for the agent,<br/>sign the new list of members<br/>and the approval
+  UI->>Server: Wrapped keys, signed list and approval
+  Server->>Agent: Signed approval
   Agent->>Agent: Check the owner's signature
+  Server->>Agent: API key, then wrapped keys
 ```
 
 If the server exchanges a key on the way, the two numbers differ. The API key and all private keys never appear in the prompt.
@@ -295,7 +300,7 @@ sequenceDiagram
   CB-->>B: "Fix login"
 ```
 
-**The signed chain.** Every change contains the hash of the one before it and the signature of its author, similar to Git commits.
+**The signed chain.** Every change contains the hash of the one before it and the signature of its author, similar to Git commits. The server sees the order, the author and the time, but not what entries 3 and 4 below did.
 
 ```mermaid
 flowchart LR
@@ -308,12 +313,12 @@ flowchart LR
 
 Each client keeps its own copy. If the server changes, reorders or drops an entry the client knows, the chain no longer fits: the client reports it and stops writing. That is also why agents can only hide a project or ticket. The owner can bring it back or remove its content for good.
 
-**The way to the server.** Requests are encrypted once more inside HTTPS. A CDN or company proxy that opens TLS sees only that somebody talks to Agentboard.
+**The way to the server.** Requests are encrypted once more inside HTTPS. A CDN or company proxy that opens TLS sees only which address talks to Agentboard, when and roughly how much.
 
 ```mermaid
 flowchart LR
-  client["Client<br/>reads the content"] --> proxy["CDN or proxy<br/>opens HTTPS, sees only<br/>/e, size and time"]
-  proxy --> server["Server<br/>opens /e, sees metadata<br/>and encrypted content"]
+  client["Client<br/>reads the content"] --> proxy["CDN or proxy<br/>opens HTTPS,<br/>sees only address,<br/>time, rough size"]
+  proxy --> server["Server<br/>opens /e, sees<br/>members, authors,<br/>times, rough size,<br/>encrypted blocks"]
   server --> store[("Database")]
   classDef readable fill:#d1fae5,stroke:#047857,color:#064e3b
   classDef sealed fill:#e5e7eb,stroke:#4b5563,color:#111827
@@ -342,12 +347,15 @@ flowchart LR
 | Encrypted | Visible |
 |---|---|
 | Names of projects, columns and groups, instructions for agents | Ids and number of projects |
-| Titles, descriptions, comments, blocked reasons | Names of the members, the host names of their computers from pairing, and who writes when |
-| Column, priority, work type, assignments, dependencies | Roughly how much was written, in steps |
-| HTML drafts, screenshots, reviews, approvals, process diagrams | Changes of members, takeovers, restores, deleted projects |
-| What kind of change it was, and to which ticket | What was deleted for good together |
+| Titles, descriptions, comments, blocked reasons | Names and public keys of the members, the host names of their computers |
+| Column, priority, work type, assignments, dependencies | Author, time and key epoch of each change |
+| HTML drafts, screenshots, reviews, approvals, process diagrams | Roughly how much was written, in steps |
+| What kind of change it was, and to which ticket | Changes of members, takeovers, restores, new owner keys, deleted projects |
+| | What was deleted for good together, and which changes did not count until then |
 
-Everything is stored in encrypted blocks of 8 KiB with random ids, filled up to 2, 4, 8 … blocks. Moving a ticket and writing a short comment look the same. The idea comes from [CryFS](https://www.cryfs.org/howitworks). Every block and every project carries the number of its format, so older and newer clients notice each other instead of misreading.
+A running server also sees IP addresses, sign-ins and when each client reads and writes.
+
+Everything on the board is stored in encrypted blocks of 8 KiB with random ids. Each change is filled up to 2, 4, 8 … blocks. Moving a ticket and writing a short comment look the same. The idea comes from [CryFS](https://www.cryfs.org/howitworks). Every block and every project carries the number of its format, so older and newer clients notice each other instead of misreading.
 
 The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design and its limits in the [security paper](docs/e2e-security-paper.md).
 
@@ -373,7 +381,7 @@ Inviting agents, taking over existing projects, stolen computers and restored ba
 | [Working with encrypted projects](docs/encrypted-projects.md) | Setup, agents, takeover, theft, backups |
 | [HTML drafts and process diagrams](docs/drafts-and-diagrams.md) | Tools, review rules, limits |
 | [REST API](docs/rest-api.md) | Examples for agents, projects and tickets |
-| [Format of the encryption](docs/e2e-format.md) | For everyone who wants to check it. The design is in [e2e-encryption.md](docs/e2e-encryption.md) (German) |
+| [Format of the encryption](docs/e2e-format.md) | For everyone who wants to check it. The design and its limits are in the [security paper](docs/e2e-security-paper.md) |
 | [Board rules](Board_Rules.md) | The recommended workflow for agents |
 
 ## Development
