@@ -28,6 +28,12 @@ it('says once that a proxy is not known', async () => {
 
 it('stays silent for a known proxy', async () => {
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  await request(serve(['127.0.0.1', '::1'])).get('/').set('X-Forwarded-For', '192.0.2.1');
+  const app = express();
+  app.use((req, _res, next) => {
+    // A socket file has no address
+    Object.defineProperty(req.socket, 'remoteAddress', { value: '127.0.0.1' });
+    next();
+  }, serve(['127.0.0.1', '::1']));
+  await request(app).get('/').set('X-Forwarded-For', '192.0.2.1');
   expect(warn).not.toHaveBeenCalled();
 });

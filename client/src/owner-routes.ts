@@ -1,5 +1,5 @@
 import type { Express, Request, RequestHandler } from 'express';
-import type { ChainHead } from '../../src/e2e/chain.js';
+import type { ChainHead } from '../../src/e2e/entry.js';
 import { confirmFormerPlain, formerPlain } from './former-plain.js';
 import type { OwnerDoor } from './owner.js';
 import { ownerStatus, removeComputer } from './owner-projects.js';
@@ -30,9 +30,9 @@ export function ownerKeyRoutes(app: Express, door: KeyDoor, answer: (work: (req:
   }));
   app.post(`${OWNER_ROUTES}/projects/:id`, answer(async (req) => {
     const { confirmed, head, orders } = req.body as { confirmed: string[]; head: ChainHead; orders?: string[] };
-    await new Restore(workspace()).requireUndisputed(String(req.params['id']), orders, head);
+    const seen = await new Restore(workspace()).requireUndisputed(String(req.params['id']), orders, head);
     const project = await workspace().open(String(req.params['id']));
-    await project.changeOwner(new Set(confirmed), head);
+    await project.changeOwner(new Set(confirmed), head, [], seen);
   }));
   app.get(`${OWNER_ROUTES}/plain`, answer(() => formerPlain(workspace())));
   app.post(`${OWNER_ROUTES}/plain`, answer((req) => confirmFormerPlain(workspace(), (req.body as { projects: { id: string; name: string }[] }).projects)));

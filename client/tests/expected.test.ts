@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { PNG } from 'pngjs';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
-import { entryHash, type ChainEntry } from '../../src/e2e/chain.js';
+import { entryHash, type Entry } from '../../src/e2e/entry.js';
 import { checkAssignee, versionIdOf } from '../src/expected.js';
 import { boardTools, createMcpServer } from '../src/mcp.js';
 import { Workspace, type Project } from '../src/project.js';
@@ -60,7 +60,7 @@ async function loseAnswers(work: () => Promise<unknown>): Promise<void> {
 /** What the entry this many places after `version` is called. */
 const later = async (places: number, id = target.ticket_id): Promise<string> => {
   const seq = Number(version.split('-')[0]) + places;
-  return versionIdOf({ seq, hash: entryHash((await iris.open(project.id)).entries[seq - 1] as ChainEntry) }, 'ticket', id);
+  return versionIdOf({ seq, hash: entryHash((await iris.open(project.id)).entries[seq - 1] as Entry) }, 'ticket', id);
 };
 const newestDiagram = async (id: string): Promise<string> => (await asIris('list_process_diagrams')).find((diagram: { id: string }) => diagram.id === id).version_id;
 const FLOW = { lanes: [{ id: 'user', name: 'User' }], nodes: [{ id: 'a', type: 'start', lane: 'user', label: 'Open' }, { id: 'b', type: 'end', lane: 'user', label: 'Done' }], flows: [{ from: 'a', to: 'b' }] };
@@ -313,9 +313,9 @@ describe('after a restored backup', () => {
   /** What the server had before entry `seq`, with clients that begin again. */
   async function restore(seq: number): Promise<void> {
     const { db } = server.db as unknown as { db: { prepare: (sql: string) => { run: (seq: number) => void } } };
-    for (const table of ['e2e_contents', 'e2e_entries']) db.prepare(`DELETE FROM ${table} WHERE seq >= ?`).run(seq);
+    for (const table of ['sealed_blocks', 'sealed_entries']) db.prepare(`DELETE FROM ${table} WHERE seq >= ?`).run(seq);
     (server.service.e2e as unknown as { states: Map<string, unknown> }).states.clear();
-    for (const { store } of [hermes, iris]) store.remove(`projects/${project.id}.jsonl`);
+    for (const { store } of [hermes, iris]) store.remove(`projects/${project.id}.chain`);
     [hermes, iris] = [new Workspace(hermes.identity, hermes.store), new Workspace(iris.identity, iris.store)];
     [asHermes, asIris] = [await connect(hermes), await connect(iris)];
   }
@@ -362,7 +362,7 @@ describe('after a restored backup', () => {
     }
 
     const store = server.store('owner');
-    store.remove(`projects/${project.id}.jsonl`);
+    store.remove(`projects/${project.id}.chain`);
     const root = path.resolve(import.meta.dirname, '../..');
     const ui = new LocalUi(openDoor(new Workspace(owner.identity, store)), { board: path.join(root, 'public'), local: path.join(root, 'client/public'), marked: '', dompurify: '' });
     const address = new URL(await ui.start());
@@ -456,12 +456,14 @@ describe('a call that is repeated because its answer got lost', () => {
       ['save_html_draft', { title: 'Screen', html: 'x' }, { title: 'Screen', version: 1 }],
       ['save_process_diagram', { title: 'Flow', ...FLOW }, { title: 'Flow', version: 1 }],
       ['add_comment', { body: 'Once' }, { body: 'Once' }],
-      ['update_project', { name: 'Renamed' }, { name: 'Renamed' }],
     ];
     for (const [tool, args, result] of calls) {
       await loseAnswers(() => asHermes(tool, args));
       expect(await asHermes(tool, args)).toMatchObject({ result: { ...result, id: expect.any(String) }, repeated: true });
     }
+    const rename = { name: 'Renamed', expected_version: (await asHermes('get_project')).version_id as string };
+    await loseAnswers(() => asHermes('update_project', rename));
+    expect(await asHermes('update_project', rename)).toMatchObject({ result: { name: 'Renamed', id: project.id, version_id: expect.any(String) }, repeated: true });
     expect((await asHermes('list_tickets')).total).toBe(2);
     expect((await asHermes('get_ticket')).commentCount).toBe(1);
     const lost: [string, Args][] = [['create_ticket', { title: 'A' }], ['create_ticket', { title: 'B' }], ['get_ticket', {}]];

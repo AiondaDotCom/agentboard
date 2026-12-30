@@ -30,6 +30,14 @@
   setInterval(() => { if (address !== location.pathname) { address = location.pathname; showCreateLabel(); } }, 200);
   window.addEventListener('app-languagechange', () => { showCreateLabel(); });
 
+  /** Names a request, so that sending the same form again after a lost answer saves nothing twice. Typing or another ticket begins a new one. */
+  function requestOf(form) {
+    let id;
+    let place;
+    form.addEventListener('input', () => { id = undefined; });
+    return { current: () => { if (id === undefined || place !== location.pathname) [id, place] = [crypto.randomUUID(), location.pathname]; return id; }, done: () => { id = undefined; } };
+  }
+
   function openForm(title, body, submit) {
     const dialog = el(`<dialog class="language-welcome key-dialog" aria-label="${label(title)}">
       <h2>${label(title)}</h2>
@@ -43,9 +51,10 @@
     document.body.append(dialog);
     dialog.addEventListener('close', () => { dialog.remove(); });
     bindActions(dialog, { cancel: () => { dialog.close(); } });
+    const request = requestOf(dialog.querySelector('form'));
     dialog.querySelector('form').addEventListener('submit', (event) => {
       event.preventDefault();
-      const values = Object.fromEntries(new FormData(event.target));
+      const values = { ...Object.fromEntries(new FormData(event.target)), request_id: request.current() };
       void runInDialog('local-error', event.submitter, async () => { await submit(values); dialog.close(); });
     });
     dialog.showModal();
@@ -82,12 +91,14 @@
     <button type="submit" class="btn-small btn-primary" data-i18n="Add comment"></button>
   </form>`);
   document.getElementById('tab-comments').prepend(comment);
+  const commentRequest = requestOf(comment);
   comment.addEventListener('submit', (event) => {
     event.preventDefault();
     const { projectId, ticketId } = parseRoute();
     const input = document.getElementById('local-comment');
     void runInDialog('local-comment-error', event.submitter, async () => {
-      await sendJSON('POST', `/api/projects/${projectId}/tickets/${ticketId}/comments`, { body: input.value });
+      await sendJSON('POST', `/api/projects/${projectId}/tickets/${ticketId}/comments`, { body: input.value, request_id: commentRequest.current() });
+      commentRequest.done();
       input.value = '';
       await refreshOpenModal();
     });
@@ -272,11 +283,11 @@
 
   /** Only while something is left to do after a backup of the server was restored. */
   async function checkRestore() {
-    const { open, agents, targets, unknown, disputed } = await fetchJSON('/api/local/owner/restore/status');
-    document.getElementById('local-restore').parentElement.hidden = !(open > 0 || agents > 0 || targets > 0 || unknown > 0 || disputed.length > 0);
+    const { open, agents, targets, unknown, disputed, keyless } = await fetchJSON('/api/local/owner/restore/status');
+    document.getElementById('local-restore').parentElement.hidden = !(open > 0 || agents > 0 || targets > 0 || unknown > 0 || disputed.length > 0 || keyless.length > 0);
     let link = document.querySelector('.local-restore');
-    if (!open && disputed.length === 0) { link?.remove(); return; }
-    const text = open ? 'The server was restored from a backup. Encrypted projects are locked until you have looked at them. Continue here' : 'Something was deleted for good, or a restore was finished, with earlier owner keys. Check here whether it was you';
+    if (!open && disputed.length === 0 && keyless.length === 0) { link?.remove(); return; }
+    const text = open ? 'The server was restored from a backup. Encrypted projects are locked until you have looked at them. Continue here' : disputed.length === 0 ? 'A project key is missing. Decide here how the project goes on' : 'Something was deleted for good, or a restore was finished, with earlier owner keys. Check here whether it was you';
     if (!link) { link = el('<a class="local-problem local-restore" href="/restore.html"></a>'); document.body.prepend(link); }
     link.dataset.i18n = text;
     i18n.apply(link.parentElement);

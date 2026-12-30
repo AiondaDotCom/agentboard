@@ -200,7 +200,7 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
     socket.on('message', (data: Buffer) => {
       const text = data.toString();
       raw.push(text);
-      if (text.includes('connection_ack')) socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: `subscription { encryptedEntryAdded(projectId: "${projectId}") { seq entry contents } }` } }));
+      if (text.includes('connection_ack')) socket.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: `subscription { encryptedEntryAdded(projectId: "${projectId}") { seq hash stored } }` } }));
     });
     await once(socket, 'open');
     socket.send(JSON.stringify({ type: 'connection_init' }));
@@ -308,6 +308,20 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
   await expect(page.locator('#modal-title')).toHaveText('Secret-Frontend, typed here');
   await expect(hermes('update_ticket', { ...target, title: 'x', expected_version: version })).rejects.toThrow(/version_conflict.*typed here/s);
 
+  // After a restored backup nobody has seen what would be deleted: only reading it again helps
+  const ticketRoute = `**/api/projects/${projectId}/tickets/${target.ticket_id}`;
+  await page.route(ticketRoute, async (route) => {
+    if (route.request().method() !== 'DELETE') { await route.fallback(); return; }
+    await route.fulfill({ status: 409, json: { code: 'version_conflict', error: 'x', present: { ticket: { title: 'Secret-restored', version_id: 'x' } } } });
+  });
+  await page.click('#local-delete');
+  await page.click('.edit-ticket [type=submit]');
+  await expect(page.locator('.edit-ticket-present')).toContainText('no longer exists');
+  await expect(page.locator('.edit-ticket [type=submit]')).toBeHidden();
+  await page.click('.edit-ticket .dialog-actions button');
+  await expect(page.locator('.edit-ticket')).toHaveCount(0);
+  await page.unroute(ticketRoute);
+
   await page.click('#local-delete');
   await iris('add_comment', { ...target, body: 'Secret-do not delete this yet' });
   await expect(page.locator('#modal-comments')).toContainText('Secret-do not delete this yet');
@@ -321,9 +335,9 @@ for (const [name, encryptedOnly] of [['', false], [' on a server that only accep
   await expect(page.locator('.ticket-card', { hasText: 'typed here' })).toHaveCount(0);
   await expect(iris('get_ticket', target)).rejects.toThrow(/not found/);
 
-  const { columns } = await hermes('get_project', { project_id: projectId });
+  const { columns, version_id: projectVersion } = await hermes('get_project', { project_id: projectId });
   await page.click('#edit-columns-btn');
-  await hermes('update_project', { project_id: projectId, columns: [...columns.slice(0, 1), { id: 'late', title: 'Secret-late' }, ...columns.slice(1)] });
+  await hermes('update_project', { project_id: projectId, expected_version: projectVersion, columns: [...columns.slice(0, 1), { id: 'late', title: 'Secret-late' }, ...columns.slice(1)] });
   await page.locator('.columns-editor-title').first().fill('Secret-first');
   await page.locator('[data-action=save-columns]').click();
   await expect(page.locator('#columns-error')).toContainText('Secret-late');
@@ -1220,12 +1234,12 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
       history('a', { current: true, orders: [hash('e')], disputed: [deletion], takeover: 'released', changes: [change(5, 'ticket.create', 't1', { title: 'Pay by invoice', description: 'Customers ask for it' }), change(6, 'comment.create', 't1', { body: 'Agreed with the bank' })] }),
       history('b', { recommended: true, changes: [change(5, 'ticket.update', 't2', {}, { column: 'done', assignee: 'g1' })] }),
     ],
-    disputed: false, withheld: false, stuck: null, formerOwner: true, back: { seq: 4, hash: hash('0'), until: time, takeover: 'running' }, missingEpochs: [2], missingPeriods: [{ epoch: 2, from: time, until: time }], steps: [],
+    disputed: false, withheld: false, stuck: null, formerOwner: true, back: { seq: 4, hash: hash('0'), until: time, takeover: 'running' }, missingEpochs: [2], heldEpochs: [], doubtfulEpochs: [], missingPeriods: [{ epoch: 2, from: time, until: time }], steps: [],
     onlyHere: { digest: hash('9'), isOldThere: false, tickets: [{ id: 't1', title: 'Pay by invoice', parts: ['the whole ticket'] }, { id: 't2', title: 'Login fails', parts: ['comments', 'drafts'] }] },
     gaps: [{ missingUntil: 11, known: [{ seq: 12, kinds: ['ticket.create'] }] }],
     missing: [
-      { seq: 3, index: 0, objectId: 't2', ticketId: 't2', title: 'Login fails', fields: ['column', 'assignee', 'group', 'dependsOn'], needed: { column: 'backlog', assignee: 'g2', group: 'login', dependsOn: ['t1'] } },
-      { seq: 4, index: 0, objectId: 'c1', ticketId: 't2', title: 'Login fails', fields: ['body'], needed: {} },
+      { seq: 3, time, kind: 'ticket.update', ticketId: 't2', title: 'Login fails' },
+      { seq: 4, time, kind: null, ticketId: null, title: '' },
     ],
     orders: [
       { hash: hash('c'), seq: 7, project: false, certain: true, tickets: [{ id: 't3', title: 'Private data', changedLater: true }] },
@@ -1237,8 +1251,8 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
     columns: [{ id: 'backlog', title: 'Backlog' }, { id: 'done', title: 'Done' }], tickets: { t1: 'Pay by invoice', t2: 'Login fails' },
   };
   const stuck = {
-    ...project, id: 'p2', name: 'p2', head: null, formerOwner: false, back: null, until: null, takeover: null, histories: [], gaps: [], missing: [], missingEpochs: [], missingPeriods: [], orders: [], computers: [], agents: [], onlyHere: null,
-    problem: 'The first member list of this project is missing or damaged in every copy so far. Without it nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy',
+    ...project, id: 'p2', name: 'p2', head: null, formerOwner: false, back: null, until: null, takeover: null, histories: [], gaps: [], missing: [], missingEpochs: [], heldEpochs: [], doubtfulEpochs: [], missingPeriods: [], orders: [], computers: [], agents: [], onlyHere: null,
+    problem: 'The history of this project is damaged or incomplete in every copy so far. Nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy',
     stuck: { source: 'old1', sourceExists: false, givenUp: false },
   };
   const view = {
@@ -1252,10 +1266,11 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   ] };
   const sent: { route: string; body: any }[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
   let disputed: string[] = [];
+  let keyless: string[] = [];
   await page.route('**/api/local/owner/restore**', async (route) => {
     const request = route.request();
     const wanted = request.url().split('/restore')[1] ?? '';
-    if (request.method() === 'GET') { await route.fulfill({ json: wanted === '/status' ? { open: 2, agents: 2, targets: 1, unknown: 0, disputed, state: 'same' } : wanted.endsWith('/unchecked') ? unchecked : view }); return; }
+    if (request.method() === 'GET') { await route.fulfill({ json: wanted === '/status' ? { open: 2, agents: 2, targets: 1, unknown: 0, disputed, keyless, state: 'same' } : wanted.endsWith('/unchecked') ? unchecked : view }); return; }
     sent.push({ route: wanted, body: request.postDataJSON() });
     if (wanted.endsWith('/rescue')) await route.fulfill({ json: { id: 'n9' } });
     else if (wanted === '/finish') await route.fulfill({ json: { open: true } });
@@ -1292,7 +1307,6 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
     { title: 'Is this your project?', confirm: 'This is my project. It gets my current keys.', shot: 'owner' },
     { title: 'Changes that nobody can put together', confirm: 'I give up these changes.', shot: 'gaps' },
     { title: 'Content that nobody has any more', confirm: 'I give up this content. It will be shown as lost.', shot: 'lost' },
-    { title: 'New values', shot: 'values' },
     { title: 'Was this deleted for good by you?', shot: 'orders' },
     { title: 'Which computers are yours?', shot: 'computers' },
     { title: 'Some agents have not reported yet', confirm: 'Go on without them', shot: 'silent' },
@@ -1301,16 +1315,13 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   const question = page.locator('#question');
   for (const { title, confirm, shot } of questions) {
     await expect(question).toHaveText(title);
-    if (title !== 'New values') await expect(content.locator('input:checked')).toHaveCount(0);
+    await expect(content.locator('input:checked')).toHaveCount(0);
+    if (shot === 'lost') await expect(content).toContainText(/Login fails: Ticket changed .*A change nobody can tell anything about/);
     await shoot(page, `restore-7-${shot}`, true);
     if (confirm !== undefined) {
       await onward.press('Enter');
       await expect(question).toHaveText(title);
       await content.getByRole('checkbox', { name: confirm }).press('Space');
-    }
-    if (title === 'New values') {
-      await expect(content).toContainText('Last known: Iris');
-      await content.getByLabel('Login fails: Column').selectOption('done');
     }
     await onward.press('Enter');
   }
@@ -1327,11 +1338,11 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await finish.press('Enter');
   await expect(page.locator('#error')).toContainText('Look at it again');
   expect(sent).toEqual([{ route: '/projects/p1/close', body: {
-    head: project.head, computers: [], orders: [hash('c'), hash('e')], values: { t2: { column: 'done', assignee: null, group: 'login', dependsOn: ['t1'] } }, accept_lost: true, accept_gaps: true, accept_only_here: hash('9'), confirm_owner: true,
+    head: project.head, computers: [], orders: [hash('c'), hash('e')], accept_lost: true, accept_gaps: true, accept_only_here: hash('9'), confirm_owner: true,
   } }]);
   // Nothing that was entered is gone after the refusal
   for (let step = 0; step < 4; step++) await page.getByRole('button', { name: 'Previous question' }).press('Enter');
-  await expect(content.getByLabel('Login fails: Column')).toHaveValue('done');
+  await expect(content.getByRole('checkbox', { name: 'I give up this content.' })).toBeChecked();
 
   // A project nobody can check: what can be read, and giving it up
   await page.locator('.restore-waiting button', { hasText: 'p2' }).press('Enter');
@@ -1384,7 +1395,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   expect(sent).toHaveLength(5);
   await content.getByRole('checkbox', { name: /^All changes after/ }).press('Space');
   await before.press('Enter');
-  await expect.poll(() => sent[5]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('0'), orders: [] } });
+  await expect.poll(() => sent[5]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('0'), orders: [], set: 'restored', head: hash('a') } });
 
   // Several deletions in a row: those before the first one that is not remembered can stay
   const single = view.projects;
@@ -1400,7 +1411,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await shoot(page, 'restore-7-steps', true);
   await steps.getByRole('checkbox', { name: 'All later changes no longer count.' }).press('Space');
   await steps.getByRole('button', { name: 'Go on from the state before' }).press('Enter');
-  await expect.poll(() => sent[6]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('7'), orders: [hash('e')] } });
+  await expect.poll(() => sent[6]).toEqual({ route: '/projects/p1/choice', body: { hash: hash('7'), orders: [hash('e')], set: 'restored', head: hash('a') } });
   sent.pop();
   view.projects = single;
 
@@ -1452,6 +1463,45 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await decisions.last().press('Space');
   await submit.press('Enter');
   await expect.poll(() => changed).toEqual([{ confirmed: [], head: project.head, orders: [hash('f'), hash('e')] }]);
+
+  // Only a project key is gone, without a restore: the owner keys cannot be changed there before that is decided
+  const keyOnly = { ...project, open: false, disputed: false, histories: [{ ...project.histories[0], orders: [], disputed: [], changes: [] }], gaps: [], missing: [], orders: [], onlyHere: null, back: null };
+  view.projects = [keyOnly] as unknown as typeof view.projects;
+  [disputed, keyless] = [[], ['p1']];
+  await page.evaluate(() => { localStorage.clear(); });
+  await page.goto(`${board}/restore.html#1`);
+  await page.reload();
+  await expect(page.locator('#title')).toHaveText('Missing project key');
+  await expect(content).toContainText('A project key is gone on the server and on this computer');
+  await expect(content).not.toContainText('Something was deleted for good');
+  await expect(content).not.toContainText('what was deleted');
+  await shoot(page, 'restore-11-key', true);
+  // This computer still has the key, so nothing has to be given up
+  view.projects = [{ ...keyOnly, formerOwner: false, problem: null, computers: [], missingEpochs: [], heldEpochs: [2] }] as unknown as typeof view.projects;
+  await page.reload();
+  await expect(content).toContainText('this computer still has it');
+  await expect(content).not.toContainText('accept the loss');
+  await shoot(page, 'restore-11-held', true);
+  await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
+  await expect(content).toContainText('this computer still has it');
+  await expect(content).not.toContainText('I give up');
+  await shoot(page, 'restore-11-held-finish', true);
+  // Perhaps the server hides the right one: that is asked, never signed without a word
+  view.projects = [{ ...keyOnly, open: true, formerOwner: false, problem: null, computers: [], missingEpochs: [], doubtfulEpochs: [2] }] as unknown as typeof view.projects;
+  await page.reload();
+  await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
+  await expect(content).toContainText('Perhaps the wrong key');
+  await expect(content.getByRole('checkbox', { name: 'I give up this content.' })).not.toBeChecked();
+  await shoot(page, 'restore-11-doubtful', true);
+  view.projects = [keyOnly] as unknown as typeof view.projects;
+  await page.goto(`${board}/restore.html#1`);
+  await page.reload();
+  await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
+  await expect(question).toHaveText('Is this your project?');
+  view.projects = [{ ...keyOnly, disputed: true, histories: [project.histories[0]] }] as unknown as typeof view.projects;
+  await page.reload();
+  await expect(question).toHaveText('Was this deleted for good by you?');
+  await expect(keys).toHaveCount(0);
 
   // The server keeps something back that this computer has: nothing can be finished
   const problem = 'The server does not show everything this computer has, although it was handed over. Do not finish anything: it would be lost, or what you have deleted would be back. Look again later, and check the server if this stays';

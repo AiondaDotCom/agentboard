@@ -1,5 +1,5 @@
 import type { AgentboardDB } from '../db/database.js';
-import type { SourceDiagram, SourceDraft, SourceTicket, TakeoverSource } from '../e2e/takeover.js';
+import type { SourceDiagram, SourceDraft, SourceTicket, TakeoverSource } from '../e2e/takeover-source.js';
 import type { DeletedTicket, Project, Ticket } from '../types.js';
 import { ConflictError, NotFoundError } from './errors.js';
 
@@ -29,11 +29,20 @@ function latest<T extends { readonly id: string; readonly version: number; reado
   return [...newest.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
 
-const draftsOf = (db: AgentboardDB, ticketId: string): SourceDraft[] => latest(db.listHtmlDrafts(ticketId)).map(
-  ({ id, version, title, agentId, createdAt, review, approvedAt }) => ({ id, version, title, agentId, createdAt, review, approvedAt, screenshots: db.getDraftScreenshots(id, version) }));
+const sourceDraft = (db: AgentboardDB, { id, version, title, agentId, createdAt, review, approvedAt }: Omit<SourceDraft, 'screenshots'>): SourceDraft =>
+  ({ id, version, title, agentId, createdAt, review, approvedAt, screenshots: db.getDraftScreenshots(id, version) });
+const sourceDiagram = ({ id, version, title, agentId, createdAt, lanes, nodes, flows }: SourceDiagram): SourceDiagram => ({ id, version, title, agentId, createdAt, lanes, nodes, flows });
 
-const diagramsOf = (db: AgentboardDB, ticketId: string): SourceDiagram[] => latest(db.listProcessDiagrams(ticketId)).map(
-  ({ id, version, title, agentId, createdAt, lanes, nodes, flows }) => ({ id, version, title, agentId, createdAt, lanes, nodes, flows }));
+const draftsOf = (db: AgentboardDB, ticketId: string): SourceDraft[] => latest(db.listHtmlDrafts(ticketId)).map((draft) => sourceDraft(db, draft));
+const diagramsOf = (db: AgentboardDB, ticketId: string): SourceDiagram[] => latest(db.listProcessDiagrams(ticketId)).map(sourceDiagram);
+
+/** One version of a draft or process diagram, as `readSource` shows the newest one. */
+export function readSourceVersion(db: AgentboardDB, projectId: string, id: string, version: number): Pick<SourceTicket, 'drafts' | 'diagrams'> {
+  const [draft, diagram] = [db.getHtmlDraft(id, version), db.getProcessDiagram(id, version)];
+  const ticketId = (draft ?? diagram)?.ticketId;
+  if (ticketId === undefined || (db.getTicket(projectId, ticketId) ?? db.getDeletedTicket(projectId, ticketId)) === undefined) throw new NotFoundError('Version not found');
+  return { drafts: draft === undefined ? [] : [sourceDraft(db, draft)], diagrams: diagram === undefined ? [] : [sourceDiagram(diagram)] };
+}
 
 /** HTML of a draft, or one of its screenshots. Also of deleted tickets, because those are taken over as well. */
 export function readSourceFile(db: AgentboardDB, projectId: string, draftId: string, version: number, screenshotId?: string): { html: string } | { png_base64: string } {

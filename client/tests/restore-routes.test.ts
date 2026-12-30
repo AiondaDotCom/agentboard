@@ -1,16 +1,20 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ORIGIN } from '../../src/e2e/board.js';
 import { fingerprint } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { OwnerDoor, type NewPasskey } from '../src/owner.js';
 import { pairAgent } from '../src/pairing.js';
 import { Workspace, type Project } from '../src/project.js';
+import { lostChanges } from '../src/after-restore.js';
 import { Restore, type ReviewedHead } from '../src/restore.js';
 import { LocalUi } from '../src/ui.js';
-import { ADMIN_KEY, codeOf, openDoor, TestServer } from './server.js';
+import { submit } from './forge.js';
+import { contentOf, damageEntry, forgetProject, loseBlocks } from './losing.js';
+import { ADMIN_KEY, codeOf, openDoor, TestServer, titles } from './server.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- answers of the routes as the page reads them */
 const root = path.resolve(import.meta.dirname, '../..');
@@ -60,6 +64,9 @@ beforeEach(async () => {
   hermes = await server.agent(owner, 'Hermes', [id]);
 });
 afterEach(async () => { await ui?.stop(); ui = undefined; await server.stop(); vi.restoreAllMocks(); });
+
+/** As the page does it, with what it has just shown. */
+const choose = async (what: { hash: string; orders?: string[] }): ReturnType<typeof call> => call('POST', `/projects/${id}/choice`, { ...what, set: (await page()).set, head: (await projectOf()).head.hash });
 
 describe('the routes for the page after a restore', () => {
   it('have nothing to tell without a restore', async () => {
@@ -117,29 +124,27 @@ describe('the routes for the page after a restore', () => {
     const lost = async (): Promise<[boolean, string[]][]> => (await projectOf()).histories.map(({ current, changes }: any) => [current, changes.map(({ texts }: any) => texts.title).filter(Boolean)]);
     expect((await lost()).sort()).toEqual([[false, ['Counts']], [true, ['Other history']]]);
     const { hash } = (await projectOf()).histories.find(({ recommended }: any) => recommended);
-    expect((await call('POST', `/projects/${id}/choice`, { hash })).status).toBe(200);
+    // Without what was shown, nobody can say whether it is still the same
+    expect((await call('POST', `/projects/${id}/choice`, { hash })).body.error).toMatch(/was changed since/);
+    expect((await choose({ hash })).status).toBe(200);
     expect((await lost()).sort()).toEqual([[false, ['Other history']], [true, ['Counts']]]);
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     // What was put aside can still be read
     expect(await projectOf()).toMatchObject({ open: false });
   });
 
-  it('close with lost content only after a confirmation and with a new value', async () => {
+  it('close with lost content only after a confirmation, and go on with the last known value', async () => {
     const ticket = await add(owner, 'Moved');
     await (await owner.open(id)).updateTicket(ticket, { column: 'done' });
     owner = await server.restore(server.backup(), owner);
     // Gone on the server and in the only copy that has reported
-    const lost = owner.store.entries(id).find(({ entry }) => entry.changes.some(({ kind }) => kind === 'ticket.update'))?.entry.seq;
-    (server.db as unknown as { db: Database.Database }).db.prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND seq = ?').run(id, lost);
-    const rows = owner.store.entries(id).map((local) => (local.entry.seq === lost ? { ...local, contents: local.contents.map(() => null) } : local));
-    owner.store.write(`projects/${id}.jsonl`, {});
-    fs.writeFileSync(path.join(owner.store.directory, `projects/${id}.jsonl`), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    loseBlocks(server, id, contentOf(await owner.open(id), ({ kind }) => kind === 'ticket.update'), owner.store);
     await start();
     const { head, missing } = await projectOf();
-    expect(missing).toMatchObject([{ ticketId: ticket, title: 'Moved', needed: { column: 'concept_backlog' } }]);
-    expect((await call('POST', `/projects/${id}/close`, { head, values: { [ticket]: { column: 'done' } } })).body.error).toMatch(/Content is missing/);
-    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true })).status).toBeGreaterThanOrEqual(400);
-    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true, values: { [ticket]: { column: 'done' } } })).status).toBe(200);
+    expect(missing).toMatchObject([{ kind: 'ticket.update', ticketId: ticket, title: 'Moved' }]);
+    expect((await call('POST', `/projects/${id}/close`, { head })).body.error).toMatch(/Content is missing/);
+    expect((await call('POST', `/projects/${id}/close`, { head, accept_lost: true })).status).toBe(200);
+    expect((await new Workspace(owner.identity, owner.store).open(id)).state.tickets.get(ticket)?.column).toBe(DEFAULT_COLUMNS[0]?.id);
   });
 
   it('refuse an unknown project and a wrong fingerprint, and let an agent bring back more', async () => {
@@ -170,17 +175,14 @@ describe('decisions about projects that cannot come back as they were', () => {
   const sqlite = (): Database.Database => (server.db as unknown as { db: Database.Database }).db;
   const takeOver = async (): Promise<{ source: string; target: Project }> => {
     const source = server.service.createProject('Old').id;
-    return { source, target: await owner.create('New', '', DEFAULT_COLUMNS, [], { source, origin: '{}' }) };
+    const target = await owner.create('New', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
+    await target.addTakenOver([{ kind: 'ticket.create', objectId: '11111111-1111-4111-8111-111111111111', texts: { title: 'Readable', [ORIGIN]: '{}' }, values: { column: 'backlog' } }], 2);
+    return { source, target };
   };
-  const loseList = (projectId: string): void => {
-    sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE seq = 1 AND change_index = 1 AND project_id = ?').run(projectId);
-    owner.store.remove(`projects/${projectId}.jsonl`);
-  };
-
-  it.each([true, false])('give up a project without its beginning, and say whether the old one is still there (%s)', async (exists) => {
+  it.each([true, false])('give up a project nobody can check, and say whether the old one is still there (%s)', async (exists) => {
     const { source, target } = await takeOver();
     owner = await server.restore(server.backup(), owner);
-    loseList(target.id);
+    damageEntry(server, target.id, 2, owner.store);
     if (!exists) {
       sqlite().pragma('foreign_keys = OFF');
       sqlite().prepare('DELETE FROM projects WHERE id = ?').run(source);
@@ -198,13 +200,11 @@ describe('decisions about projects that cannot come back as they were', () => {
 
   it('choose one of two projects that follow the same old one', async () => {
     const { source, target: first } = await takeOver();
-    await first.addTakenOver([{ kind: 'takeover.release', objectId: first.id }]);
+    await first.releaseTakeover(first.state.head);
     owner = await server.restore(server.backup(), owner);
-    for (const table of ['e2e_contents', 'e2e_entries', 'e2e_wrapped_keys', 'e2e_restores']) sqlite().prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(first.id);
-    sqlite().prepare('DELETE FROM e2e_projects WHERE id = ?').run(first.id);
-    server.replace(server.backup());
+    forgetProject(server, first.id);
     const second = await owner.create('Again', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
-    await second.addTakenOver([{ kind: 'takeover.release', objectId: second.id }]);
+    await second.releaseTakeover(second.state.head);
     await start();
     const [found] = (await page()).targets;
     expect(found).toMatchObject({ source, name: 'Old' });
@@ -218,11 +218,11 @@ describe('decisions about projects that cannot come back as they were', () => {
 
   it('close with a lost project key only after a confirmation, and say when it was in use', async () => {
     const project = await owner.open(id);
-    const own = project.state.list?.members ?? [];
+    const own = project.state.members;
     await project.setMembers(own.slice(1));
     await project.createTicket({ title: 'With the second key' });
     owner = await server.restore(server.backup(), owner);
-    sqlite().prepare('DELETE FROM e2e_wrapped_keys WHERE epoch = 1 AND project_id = ?').run(id);
+    sqlite().prepare('DELETE FROM sealed_keys WHERE epoch = 1 AND project_id = ?').run(id);
     const { store } = owner;
     store.write(`projects/${id}.keys.json`, (store.read(`projects/${id}.keys.json`) as { epoch: number }[]).filter(({ epoch }) => epoch !== 1));
     await start();
@@ -262,7 +262,7 @@ it('names deletions of a former owner key also when no backup was restored, and 
   // The title is gone with the content, so the page also names the time
   expect((await projectOf()).histories).toMatchObject([{ disputed: [{ closing: null, time: expect.stringMatching(/^\d{4}-/) as unknown }] }]);
   expect(before.hash).not.toBe(hash);
-  expect((await call('POST', `/projects/${id}/choice`, { hash: before.hash })).status).toBe(200);
+  expect((await choose({ hash: before.hash })).status).toBe(200);
   // From here on it is locked and waits like after a restore. Hermes has to be set up again to stay a member
   expect((await call('GET', '/status')).body).toMatchObject({ open: 1, disputed: [] });
   expect(await projectOf()).toMatchObject({ open: true, disputed: false, agents: [{ name: 'Hermes', ready: false }], missing: [{ ticketId: ticket }] });
@@ -314,7 +314,7 @@ describe('unchecked content', () => {
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     await restore(other);
     const { hash } = (await projectOf()).histories.find(({ recommended }: { recommended: boolean }) => recommended);
-    await call('POST', `/projects/${id}/choice`, { hash });
+    await choose({ hash });
     await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
     hermes = await pairAgain(hermes);
     const { body: found } = await call('GET', `/projects/${id}/unchecked`);
@@ -378,8 +378,8 @@ describe('histories with deletions of a former owner key', () => {
     // The page shows what is lost in both, and each deletion with its title
     for (const { orders } of before.histories) expect(before.orders.filter(({ hash }: { hash: string }) => orders.includes(hash))).toMatchObject([{ certain: false, tickets: [{ title: expect.stringMatching(/^[XY]$/) as unknown }] }]);
     const { hash, orders } = before.histories.find(({ current }: { current: boolean }) => !current);
-    expect((await call('POST', `/projects/${id}/choice`, { hash })).body.error).toMatch(/may be forged/);
-    expect((await call('POST', `/projects/${id}/choice`, { hash, orders })).status).toBe(200);
+    expect((await choose({ hash })).body.error).toMatch(/may be forged/);
+    expect((await choose({ hash, orders })).status).toBe(200);
     const { head } = await projectOf();
     const refused = await call('POST', `/api/local/owner/projects/${id}`, { confirmed: [], head });
     expect(refused.status).toBe(400);
@@ -393,7 +393,7 @@ describe('histories with deletions of a former owner key', () => {
 
   it('or from the state both share, without any deletion', async () => {
     const { back } = await projectOf();
-    expect((await call('POST', `/projects/${id}/choice`, { hash: back.hash, orders: [] })).status).toBe(200);
+    expect((await choose({ hash: back.hash, orders: [] })).status).toBe(200);
     const { head, histories, back: none } = await projectOf();
     expect(none).toBeNull();
     // The page asks to confirm what the others lose
@@ -414,4 +414,73 @@ it('an agent that was set up after the backup can be set up again', async () => 
   expect((await projectOf()).agents.map(({ name }: { name: string }) => name)).toEqual(['Hermes', 'Iris']);
   expect((await page()).agents).toHaveLength(2);
   expect((await call('POST', '/invitations', { agent_id: iris.identity.agentId, project_ids: [id] })).status).toBe(200);
+});
+
+describe('newer rules', () => {
+  const NEWER = 'This project uses newer rules. Update agentboard-client';
+  /** Raises the rules, then writes something only a newer version could judge. */
+  const raise = async (title: string, store = owner.store): Promise<void> => {
+    const project = await new Workspace(owner.identity, store).open(id);
+    await submit(owner, project, { admin: { rules: 2 } });
+    await project.sync();
+    await submit(owner, project, { changes: [{ head: { kind: 'ticket.create', objectId: randomUUID() }, content: { title, column: 'backlog' } }] });
+    await project.sync();
+  };
+  const expectNothing = (shown: unknown, ...secrets: string[]): void => { for (const secret of secrets) expect(JSON.stringify(shown)).not.toContain(secret); };
+
+  it('show no content after a restore, say why, and nothing is signed without understanding it', async () => {
+    const ticket = await add(owner, 'Known title');
+    await raise('Later title');
+    await restore(server.backup());
+    const project = await projectOf();
+    expectNothing(project, 'Secret', 'Known title', 'Later title');
+    expect(project).toMatchObject({ name: id, problem: NEWER, columns: [], tickets: {}, histories: [{ current: true, newer: true }] });
+    expect((await call('POST', `/projects/${id}/close`, { head: project.head })).body.error).toBe(NEWER);
+    const rescue = await call('GET', `/projects/${id}/unchecked`);
+    expect(rescue).toMatchObject({ status: 403, body: { error: NEWER } });
+    expect((await call('POST', `/projects/${id}/rescue`, { digest: '', name: 'New', tickets: [ticket] })).body.error).toBe(NEWER);
+    expect(await projectOf()).toMatchObject({ open: true });
+  });
+
+  it('leave the choice of a history that is understood, and what was put aside stays closed', async () => {
+    const early = server.backup();
+    // Only another computer has them
+    const elsewhere = server.store('elsewhere');
+    await raise('Later title', elsewhere);
+    const later = server.backup();
+    await restore(early);
+    await call('POST', `/projects/${id}/close`, { head: (await projectOf()).head });
+    await add(owner, 'Counts');
+    await restore(later);
+    const both = await projectOf();
+    expectNothing(both, 'Later title');
+    expect(both).toMatchObject({ name: id, problem: NEWER });
+    expect(both.histories.map(({ current, newer }: any) => [current, newer]).sort()).toEqual([[false, false], [true, true]]);
+    expect((await call('POST', `/projects/${id}/close`, { head: both.head })).body.error).toBe(NEWER);
+    expect((await choose({ hash: both.histories.find(({ newer }: any) => !newer).hash })).status).toBe(200);
+    const known = await projectOf();
+    expectNothing(known, 'Later title');
+    expect(known).toMatchObject({ name: 'Secret', problem: null });
+    expect((await call('POST', `/projects/${id}/close`, { head: known.head })).status).toBe(200);
+    elsewhere.saveIdentity(owner.identity);
+    expect(titles(await new Workspace(owner.identity, elsewhere).open(id))).toEqual(['Counts']);
+    expectNothing(lostChanges(elsewhere), 'Later title');
+    expect((await call('GET', `/projects/${id}/unchecked`)).body.error).toBe(NEWER);
+  });
+
+  it('hide the name of a closed project as well', async () => {
+    await raise('Later title');
+    await start();
+    const { closed } = await page();
+    expect(closed).toEqual([{ id, name: id }]);
+  });
+
+  it('of a history that begins anew, in a project the server cannot check, are named before the choice', async () => {
+    await raise('Later title');
+    forgetProject(server, id);
+    await restore(server.backup());
+    const project = await projectOf();
+    expectNothing(project, 'Secret', 'Later title');
+    expect(project).toMatchObject({ name: id, histories: [{ newer: true }] });
+  });
 });

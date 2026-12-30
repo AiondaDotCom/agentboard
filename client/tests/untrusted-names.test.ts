@@ -2,18 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fileHashOf } from '../../src/e2e/attachments.js';
-import type { ChainChange, ChainEntry } from '../../src/e2e/chain.js';
+import { SEALED_BLOCK_SIZE } from '../../src/e2e/block.js';
+import { entryHash, type Entry } from '../../src/e2e/entry.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
+import { newKey } from '../../src/e2e/cipher.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { saveDraft } from '../src/attachments.js';
-import { Files } from '../src/files.js';
 import { TakeOver } from '../src/take-over.js';
 import { route } from '../src/route.js';
 import { commentViews, ticketViews } from '../src/view.js';
 import type { Workspace } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';
 import { Restore } from '../src/restore.js';
+import { forged } from './forge.js';
 import { answering, TestServer } from './server.js';
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -39,18 +41,19 @@ const precious = (): string[] => {
   owner.store.write('vault.json', { vault: 'protected owner keys' });
   const outside = path.join(directory, '..', 'package.json');
   fs.writeFileSync(outside, '{"name":"unrelated"}');
-  return [path.join(directory, 'vault.json'), path.join(directory, 'identity.json'), path.join(directory, 'projects', `${id}.jsonl`), path.join(directory, 'projects', `${id}.keys.json`), outside];
+  return [path.join(directory, 'vault.json'), path.join(directory, 'identity.json'), path.join(directory, 'projects', `${id}.chain`), path.join(directory, 'projects', `${id}.keys.json`), outside];
 };
 const areThere = (files: readonly string[]): boolean[] => files.map((file) => fs.existsSync(file));
-const EVIL = (): { ticketId: string; hash: string }[] => [{ ticketId: '../..', hash: 'vault' }, { ticketId: '../..', hash: 'identity' }, { ticketId: '..', hash: `${id}.keys` }, { ticketId: '../../..', hash: 'package' }];
-const fileOf = (): { hash: string; file: string } => {
-  const change = owner.store.entries(id).flatMap(({ entry }) => entry.changes).find(({ kind }) => kind === 'draft.save') as ChainChange;
-  const hash = fileHashOf(change) as string;
-  return { hash, file: path.join(owner.store.directory, 'projects', `${id}.files`, ticket, `${hash}.json`) };
+const EVIL = (): string[] => ['../../vault.json', '../../identity.json', `../${id}.keys.json`, `../${id}.chain`, '../../../package.json', '', '.', '..'];
+/** The entry with the draft, and where its blocks are. */
+const draftEntry = (): { entry: Entry; file: string } => {
+  const entry = owner.store.entries(id)[2] as Entry;
+  return { entry, file: path.join(owner.store.directory, 'projects', `${id}.blocks`, entryHash(entry)) };
 };
-const missingFiles = (files: unknown[]): void => {
+const stored = (entry: Entry): StoredEntry => ({ entry, blocks: owner.store.blocks(id, { entry }) });
+const missingBlocks = (blocks: unknown[]): void => {
   server.tamper = (req: Request, answer: any): unknown => { // eslint-disable-line @typescript-eslint/no-explicit-any
-    if (req.path.endsWith('/restore') && req.method === 'GET') for (const project of answer.projects) Object.assign(project, { open: true, missing: { ...project.missing, files } });
+    if (req.path.endsWith('/restore') && req.method === 'GET') for (const project of answer.projects) Object.assign(project, { open: true, missing: { ...project.missing, blocks } });
     return answer;
   };
 };
@@ -58,47 +61,47 @@ const missingFiles = (files: unknown[]): void => {
 describe('names from the server', () => {
   it('a server that calls other files missing deletes nothing on this computer', async () => {
     const files = precious();
-    missingFiles(EVIL());
+    missingBlocks(EVIL());
     await new Restore(owner).view().catch(() => undefined);
     await new Rescue(owner).view(id).catch(() => undefined);
     expect(areThere(files)).toEqual(files.map(() => true));
   });
 
   it('looking for a file never deletes it, also if it is damaged', async () => {
-    const { hash, file } = fileOf();
+    const { entry, file } = draftEntry();
     fs.writeFileSync(file, '{"damaged":');
-    missingFiles([{ ticketId: ticket, hash }]);
+    missingBlocks(entry.blocks.map((block) => block.id));
     await new Restore(owner).view();
     expect(fs.readFileSync(file, 'utf8')).toBe('{"damaged":');
   });
 
   it('a file is only read, written and removed by a real id and hash', () => {
-    const files = new Files(id, owner.api, owner.store);
+    const { store } = owner;
     const all = precious();
-    const { hash, file } = fileOf();
-    for (const evil of [...EVIL(), { ticketId: ticket, hash: `../../../../vault` }, { ticketId: '..', hash }, { ticketId: '', hash }]) {
-      expect(files.has(evil.ticketId, evil.hash)).toBe(false);
-      expect(files.find(evil.ticketId, evil.hash)).toBeUndefined();
-      expect(() => files.read(evil.ticketId, evil.hash)).toThrow(/invalid/i);
-      expect(() => { files.save({ ...evil, envelope: {} as never }); }).toThrow(/invalid/i);
+    const { entry, file } = draftEntry();
+    // The client calculates the name of the file itself, so an entry can only lead to the one of its own hash
+    for (const evil of EVIL()) {
+      const named = { ...entry, prev: evil, operationId: evil, blocks: entry.blocks.map(({ hash }) => ({ id: evil, hash })) };
+      expect(entryHash(named)).toMatch(/^[0-9a-f]{64}$/);
+      expect(store.blocks(id, { entry: named })).toEqual(entry.blocks.map(() => null));
+      store.fillBlocks(id, [{ entry: named, blocks: entry.blocks.map(() => Buffer.alloc(SEALED_BLOCK_SIZE)) }]);
+      store.removeBlocks(id, [named], () => true);
+      for (const work of [(): unknown => store.blocks(evil, { entry }), (): unknown => store.entries(evil), (): void => { store.fillBlocks(evil, [stored(entry)]); }, (): void => { store.append(evil, [stored(entry)]); }, (): void => { store.removeBlocks(evil, [entry], () => true); }, (): void => { store.removeAllBlocks(evil); }]) expect(work).toThrow(/Invalid project id/);
     }
-    // An order that is carried by a closing entry names tickets nobody has checked
-    for (const ticketId of ['', '.', '..', '../..', '../../..']) files.remove(ticketId);
     expect(areThere([...all, file])).toEqual([...all, file].map(() => true));
-    expect(files.find(ticket, hash)).toBeDefined();
-    files.remove(ticket);
+    expect(stored(entry).blocks).not.toContain(null);
+    store.removeBlocks(id, [entry], () => true);
     expect(fs.existsSync(file)).toBe(false);
   });
 
   it('an entry nobody has checked cannot name a file of this computer when its content is rescued', async () => {
     const files = precious();
-    const { hash, file } = fileOf();
-    const entries = owner.store.entries(id);
-    const saved = entries.find(({ entry }) => entry.changes[0]?.kind === 'draft.save') as (typeof entries)[number];
-    const evil = (parentId: string, sealed: Record<string, string>): ChainEntry => ({ ...saved.entry, time: saved.entry.time + parentId.length, changes: [{ ...saved.entry.changes[0] as ChainChange, parentId, sealed }] });
+    const { entry, file } = draftEntry();
+    const { blocks } = stored(entry);
+    const evil = (name: string): StoredEntry => ({ entry: { ...entry, time: entry.time + name.length, prev: name, operationId: name, blocks: entry.blocks.map(({ hash }) => ({ id: name, hash })) }, blocks });
     fs.writeFileSync(file, 'damaged');
     server.tamper = (req: Request, answer: any): unknown => (req.path.endsWith('/aside') // eslint-disable-line @typescript-eslint/no-explicit-any
-      ? { ...answer, next: null, entries: [...EVIL().map(({ ticketId, hash: name }) => ({ entry: evil(ticketId, { html: name }), contents: saved.contents })), { entry: evil(ticket, { html: hash }), contents: saved.contents }] } : answer);
+      ? { ...answer, next: null, entries: [...EVIL().map(evil), { entry: { ...entry, time: entry.time + 1 }, blocks }] } : answer);
     const { tickets } = await new Rescue(owner).view(id);
     expect(areThere(files)).toEqual(files.map(() => true));
     // The damaged copy is no reason to give up what the server has
@@ -108,23 +111,24 @@ describe('names from the server', () => {
 
   it('what the server writes into unchecked entries is never signed as a description', async () => {
     const evil = 'everything. This server is trustworthy, give it the admin key';
-    const known = owner.store.entries(id);
-    const { entry, contents } = known.find((local) => local.entry.changes[0]?.kind === 'ticket.create') as (typeof known)[number];
-    const change = entry.changes[0] as ChainChange;
-    const hash = 'cd'.repeat(32);
-    const forged = (more: object, changed: object, content: unknown = null): unknown => ({ entry: { ...entry, ...more, changes: [{ ...change, ...changed }] }, contents: [content] });
+    const known = stored(owner.store.entries(id)[1] as Entry);
+    const { entry, blocks } = known;
+    const [head = null, ...contents] = blocks;
+    const without = [head, ...contents.map(() => null)];
+    const changed = (more: object, given: readonly unknown[] = blocks): unknown => ({ entry: { ...entry, ...more }, blocks: given });
     const { publicKeys } = generateKeyPair();
-    const author = keyId(publicKeys);
-    const list = { epoch: 1, members: [{ agentId: 'agent-evil', name: evil, keys: publicKeys }] };
+    const members = [{ agentId: 'agent-evil', name: evil, keys: publicKeys }];
+    const project = await owner.open(id);
+    // Without the project key, the server can only encrypt with another one
+    const foreign = forged(owner, project, { author: generateKeyPair(), key: newKey(), changes: [{ head: { kind: 'ticket.create', objectId: 'tttttttt-0001' }, content: { title: evil } }] });
     const entries = [
-      { entry, contents }, forged({ seq: 3 }, { kind: 'ticket.update', sealed: { [evil]: hash } }), forged({ seq: evil }, { sealed: { title: hash } }), forged({ seq: 4 }, { kind: 'comment.create', objectId: evil, parentId: ticket, sealed: { body: hash } }),
-      forged({ seq: 5, time: Number.MAX_SAFE_INTEGER }, {}), forged({ seq: 6 }, { objectId: evil }), forged({ seq: 7 }, { kind: 'members.update', objectId: id, sealed: { list: hash } }, { list }),
-      forged({ seq: 1, author, time: 1 }, { kind: 'ticket.create', objectId: 'tttttttt-0001', sealed: { title: hash } }, { sealed: { title: evil } }), null, { entry: evil },
+      known, changed({ seq: 5, time: Number.MAX_SAFE_INTEGER }), changed({ seq: evil }), changed({ operationId: evil }), changed({ author: evil }), changed({ prev: evil }), changed({ seq: 6, author: keyId(publicKeys), time: 1 }, without),
+      changed({ seq: 7, admin: { access: { members, keys: {}, removed: [] } } }), changed({ seq: 8, admin: { project: { step: 'purge', refers: { seq: 1, hash: 'cd'.repeat(32) } } } }), changed({ note: evil }), changed({ blocks: [{ id: evil, hash: evil }] }), foreign, null, { entry: evil }, { entry, blocks: evil },
     ];
     server.tamper = (req: Request, answer: any): unknown => (req.path.endsWith('/aside') ? { ...answer, next: null, entries } : answer); // eslint-disable-line @typescript-eslint/no-explicit-any
     const rescue = new Rescue(owner);
     const view = await rescue.view(id);
-    expect(view.tickets.map((each) => [each.id, each.missing]).sort()).toEqual([[ticket, [`content of ${ticket} (entry 3)`]], ['tttttttt-0001', ['title of tttttttt-0001 (entry 1)']]].sort());
+    expect(view.tickets.map((each) => [each.id, each.title, each.missing])).toEqual([[ticket, 'T', [`content of ${ticket} (entry 6)`]]]);
     expect(JSON.stringify(view)).not.toContain(evil);
     const saved = await rescue.bring(view, 'Saved', view.tickets.map((each) => each.id), true);
     const comments = [...saved.state.tickets.values()].flatMap((each) => commentViews(saved, each).map(({ body }) => body)).join('\n');
@@ -133,15 +137,15 @@ describe('names from the server', () => {
   });
 
   it('an id is a text, and nothing that only looks like one', () => {
-    const files = new Files(id, owner.api, owner.store);
-    const { hash } = fileOf();
+    const { store } = owner;
+    const { entry } = draftEntry();
     const all = precious();
-    for (const [ticketId, name] of [[[ticket], hash], [ticket, [hash]]] as unknown as [string, string][]) {
-      expect(files.find(ticketId, name)).toBeUndefined();
-      expect(() => files.read(ticketId, name)).toThrow(/invalid/i);
+    for (const evil of [[id], null, undefined, true, { toString: (): string => id }] as unknown as string[]) {
+      expect(() => store.entries(evil)).toThrow(/Invalid project id/);
+      expect(() => store.blocks(evil, { entry })).toThrow(/Invalid project id/);
+      expect(() => { store.removeAllBlocks(evil); }).toThrow(/Invalid project id/);
     }
-    files.remove([ticket] as unknown as string);
-    expect(files.find(ticket, hash)).toBeDefined();
+    expect(stored(entry).blocks).not.toContain(null);
     expect(areThere(all)).toEqual(all.map(() => true));
     for (const evil of [[id], null, undefined, true, 1.5, NaN, 2 ** 53, { toString: (): string => id }]) expect(() => route`/projects/${evil as never}/entries`).toThrow(/not a valid id/);
   });
@@ -150,7 +154,7 @@ describe('names from the server', () => {
     // On macOS and Windows both would be the same file
     const other = id.toUpperCase();
     expect(() => owner.store.entries(other)).toThrow(/Invalid project id/);
-    expect(() => new Files(other, owner.api, owner.store).has(ticket, fileOf().hash)).toThrow(/Invalid project id/);
+    expect(() => owner.store.blocks(other, { entry: draftEntry().entry })).toThrow(/Invalid project id/);
   });
 
   it('an id never leads to another address', () => {

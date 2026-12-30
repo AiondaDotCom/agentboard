@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
@@ -65,6 +65,26 @@ describe('project directory', () => {
     expect((await put(signed(directory(4, { 'project-a': 'encrypted' })))).status).toBe(200);
   });
 
+  it('says that a readable project is gone only once it is, and forgets its name', async () => {
+    const { id } = service.createProject('Secret name');
+    const named = { ...directory(1, { [id]: 'plain' }), names: { [id]: 'Secret name' } };
+    expect((await put(signed(named))).status).toBe(200);
+    expect((await put(signed({ ...named, version: 2, names: { [id]: 'Other name' } }))).status).toBe(200);
+    const gone = signed(directory(3, { [id]: 'deleted' }));
+    expect((await put(gone)).status).toBe(409);
+    service.deleteProject(id, null);
+    expect((await put(gone)).status).toBe(409);
+    service.purgeProject(id, service.getDeletedProjects()[0]?.deletionId);
+    const scrub = vi.spyOn(db, 'scrubIfPending');
+    expect((await put(gone)).status).toBe(200);
+    expect(scrub).toHaveReturnedWith(true);
+    expect(JSON.stringify((await get()).body)).not.toMatch(/name/);
+    // It does not come back, neither readable nor encrypted
+    for (const projects of [{}, { [id]: 'plain' }, { [id]: 'encrypted' }] as Record<string, ProjectMode>[]) expect((await put(signed(directory(4, projects)))).status).toBe(400);
+    expect((await put(signed(directory(4, { [id]: 'deleted', 'project-a': 'plain' })))).status).toBe(200);
+    expect(() => parseDirectory({ ...directory(1, { [id]: 'deleted' }), names: { [id]: 'Secret name' } })).toThrow(/invalid name/);
+  });
+
   it('is refused if anything in it is malformed', () => {
     const good = directory(1, { 'project-a': 'plain' });
     expect(parseDirectory({ ...good, extra: 1 })).toEqual(good);
@@ -98,6 +118,17 @@ describe('decisions after a restore', () => {
   it('are sorted, so that everyone signs and checks the same bytes', () => {
     const none: Decided = { as: 'uncheckable', of: null };
     expect(Object.keys(parseDirectory(decided({ [b]: none, [a]: none, [c]: none })).decided ?? {})).toEqual([a, b, c]);
+  });
+
+  it('end with the keys that signed them, unlike what is encrypted: a thief could have decided anything', async () => {
+    const none: Decided = { as: 'uncheckable', of: null };
+    const known = { [a]: 'encrypted' } as const;
+    expect((await put(signed({ ...directory(5, known), decided: { [b]: none } }))).status).toBe(200);
+    expect((await put(signed(directory(6, known)))).status).toBe(400);
+    vi.spyOn(service.e2e, 'requireOwner').mockReturnValue(stranger.publicKeys);
+    expect((await put(signed(directory(1, {}, stranger), stranger))).status).toBe(400);
+    expect((await put(signed(directory(1, known, stranger), stranger))).status).toBe(200);
+    vi.restoreAllMocks();
   });
 
   it('stay, except that the owner can choose another target', () => {

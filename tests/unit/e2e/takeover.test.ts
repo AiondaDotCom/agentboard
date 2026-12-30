@@ -7,23 +7,23 @@ import { createAuthMiddleware } from '../../../src/api/middleware/auth.js';
 import { createBatchRoutes } from '../../../src/api/routes/batch.js';
 import { createE2eRoutes } from '../../../src/api/routes/e2e.js';
 import { createHtmlDraftRoutes } from '../../../src/api/routes/html-drafts.js';
+import { anyBody } from '../../../src/api/middleware/json-bodies.js';
 import { createProcessDiagramRoutes } from '../../../src/api/routes/process-diagrams.js';
 import { createProjectRoutes } from '../../../src/api/routes/projects.js';
 import { createHumanTicketRoutes, createTicketRoutes } from '../../../src/api/routes/tickets.js';
 import { createTicketTrashRoutes } from '../../../src/api/routes/trash.js';
 import { AgentboardDB } from '../../../src/db/database.js';
-import type { ChainEntry } from '../../../src/e2e/chain.js';
-import { generateKeyPair, keyId, type KeyPair } from '../../../src/e2e/keys.js';
-import type { TakeoverSource } from '../../../src/e2e/takeover.js';
+import { entryHash, type Admin, type Entry } from '../../../src/e2e/entry.js';
+import { generateKeyPair, type KeyPair } from '../../../src/e2e/keys.js';
+import type { TakeoverSource } from '../../../src/e2e/takeover-source.js';
 import { EVENTS, pubsub } from '../../../src/graphql/pubsub.js';
 import { registerMcpTools } from '../../../src/mcp-server.js';
 import { BoardService } from '../../../src/services/board.service.js';
 import { BATCH_OPS, type Agent, type Project, type Ticket } from '../../../src/types.js';
-import { Forge, type Submission, type Wish } from './forge.js';
+import { callServer, SealedForge, type Submission } from './sealed-forge.js';
 
 const ADMIN_KEY = 'a'.repeat(40);
 const [owner, hermes] = [generateKeyPair(), generateKeyPair()];
-const MARKED = { takeover: true } as const;
 
 let db: AgentboardDB;
 let service: BoardService;
@@ -34,31 +34,26 @@ let other: Project;
 let ticket: Ticket;
 let elsewhere: Ticket;
 let removed: string;
-let forge: Forge;
+let forge: SealedForge;
 const person = { 'X-Admin-Key': ADMIN_KEY };
 
-const start = (source = old.id, from = forge): Submission => from.sign(owner, [
-  { kind: 'project.create', texts: { name: 'New', origin: '{}', 'column:todo': 'To do', 'column:done': 'Done' }, values: { columns: ['todo', 'done'] } },
-  { kind: 'members.update', members: [{ agentId: agents.hermes.id, name: 'Hermes', keys: hermes.publicKeys }] },
-  { kind: 'takeover.start', parentId: source, bare: true },
-], MARKED);
-const copy = (id: string, values: Wish['values'] = {}): Wish => ({ kind: 'ticket.create', id, texts: { title: id, origin: '{}' }, values });
-const note = (id: string, parentId: string): Wish => ({ kind: 'comment.create', id, parentId, texts: { body: 'Hi', origin: '{}' } });
-const NEW_TICKET = 'ticket-with-files';
-const release: Wish = { kind: 'takeover.release', bare: true };
-const reject: Wish = { kind: 'takeover.reject', bare: true };
+const start = (source = old.id, from = forge): Submission => from.creation([{ agentId: agents.hermes.id, name: 'Hermes', keys: hermes.publicKeys }], source);
+const step = (name: 'release' | 'reject'): Admin => ({ takeover: { step: name } });
+const deleteSource = (source = old.id): Admin => ({ takeover: { step: 'delete-source', source } });
 
 const send = (submission: Submission): void => {
   if (submission.entry.seq === 1) service.e2e.create(submission, 'person');
   else service.e2e.append(forge.projectId, submission, 'person');
   forge.accept(submission);
 };
-const add = (...wishes: Wish[]): void => { send(forge.sign(owner, wishes, MARKED)); };
-const refused = (author: KeyPair, wishes: Wish[], reason: RegExp, overrides: object = MARKED): void => {
-  const submission = forge.sign(author, wishes, overrides);
+/** Content if nothing else is said. */
+const add = (admin?: Admin): void => { send(forge.sign(owner, admin === undefined ? {} : { admin })); };
+/** By the server, and by every client. */
+const refused = (author: KeyPair, submission: Submission, reason: RegExp): void => {
   expect(() => forge.accept(submission)).toThrow(reason);
   expect(() => service.e2e.append(forge.projectId, submission, author === owner ? 'person' : { agentId: agents.hermes.id })).toThrow(reason);
 };
+const refuse = (author: KeyPair, admin: Admin | undefined, reason: RegExp): void => { refused(author, forge.sign(author, admin === undefined ? {} : { admin }), reason); };
 const stored = (): string => JSON.stringify([db.getAllProjects(), [old.id, other.id].map((id) => [db.getTicketsForPurge(id), db.getDeletedTickets(id)]), db.getCommentsByTicket(ticket.id), db.getRevisionsByTicket(ticket.id)]);
 
 beforeEach(() => {
@@ -75,10 +70,10 @@ beforeEach(() => {
   elsewhere = service.createTicket(other.id, 'Elsewhere');
   removed = service.createTicket(old.id, 'Removed').id;
   service.deleteTicket(old.id, removed);
-  forge = new Forge(owner);
+  forge = new SealedForge(owner);
 
   app = express();
-  app.use(express.json());
+  app.use(anyBody({ limit: 72 * 1024 * 1024 }));
   app.use('/api/e2e', createE2eRoutes(service));
   app.use('/api/projects', createProjectRoutes(service));
   app.use('/api/projects/:id', createHtmlDraftRoutes(service, () => true), createProcessDiagramRoutes(service, () => true), createTicketRoutes(service), createHumanTicketRoutes(service), createTicketTrashRoutes(service));
@@ -90,99 +85,44 @@ describe('rules of a takeover', () => {
   it('goes from the start to the release', () => {
     send(start());
     expect(forge.state.takeover).toEqual({ source: old.id, status: 'running' });
-    add(copy('ticket-01', { column: 'todo' }), note('comment-01', 'ticket-01'));
-    // Allowed in the old project by reopening, so it has to be possible here
-    add(copy('ticket-02', { column: 'done', dependsOn: ['ticket-01'] }), { kind: 'ticket.delete', id: 'ticket-01', bare: true });
-    expect(forge.state.tickets.get('ticket-01')?.comments[0]?.origin).toMatchObject({ v: 1 });
-    add(release);
+    add();
+    add(step('release'));
     expect(forge.state.takeover?.status).toBe('released');
     // From now on it is a project like any other, and the takeover is over
-    service.e2e.append(forge.projectId, forge.do(hermes, { kind: 'ticket.create', id: 'ticket-03', texts: { title: 'New work' } }), { agentId: agents.hermes.id });
-    refused(owner, [reject], /No takeover is running/);
-    refused(owner, [copy('ticket-04')], /No takeover is running/);
-    refused(owner, [{ kind: 'ticket.update', id: 'ticket-02', texts: { origin: 'Forged' } }], /have an origin/, {});
-    refused(owner, [{ kind: 'ticket.update', id: 'ticket-02', texts: { history: 'Forged' } }], /Unknown ticket field|unknown/i, {});
-    refused(owner, [{ kind: 'project.update', texts: { origin: 'Forged' } }], /Unknown project field/, {});
+    service.e2e.append(forge.projectId, forge.do(hermes), { agentId: agents.hermes.id });
+    refuse(owner, step('reject'), /No takeover is running/);
+    refuse(owner, step('release'), /No takeover is running/);
   });
 
-  it('accepts nothing else until then', () => {
+  it('lets nobody but the owner write until then', () => {
     send(start());
-    add(copy('ticket-01'));
-    const running = /still being taken over/;
-    refused(hermes, [note('comment-01', 'ticket-01')], /Only the owner/);
-    refused(hermes, [release], /Only the owner/);
-    refused(hermes, [reject], /Only the owner/, {});
-    refused(hermes, [{ kind: 'comment.create', id: 'comment-01', parentId: 'ticket-01', texts: { body: 'Hi' } }], running, {});
-    refused(owner, [{ kind: 'ticket.update', id: 'ticket-01', values: { priority: 'low' } }], running, {});
-    refused(owner, [{ kind: 'project.delete' }], running, {});
-    refused(owner, [{ kind: 'ticket.update', id: 'ticket-01', values: { priority: 'low' } }], /does not belong to a takeover/);
-    refused(owner, [release], /must be marked/, {});
-    refused(owner, [release, copy('ticket-02')], /entry of its own/);
-    refused(owner, [{ kind: 'takeover.start', parentId: old.id, bare: true }], /together with the new project/);
-    refused(owner, [{ kind: 'ticket.create', id: 'ticket-02', texts: { title: 'x' } }], /have an origin/);
-    refused(owner, [{ kind: 'comment.create', id: 'comment-01', parentId: 'ticket-01', texts: { body: 'Hi' } }], /needs a text/);
-  });
-
-  it('takes over drafts and diagrams with a statement about the past, but no review and no approval', () => {
-    const file = { field: 'html', content: Buffer.from('<p>x</p>') };
-    const [draftId, shotId, diagramId] = ['draft-0001', 'screenshot-0001', 'diagram-0001'];
-    send(start());
-    add({ kind: 'ticket.create', id: NEW_TICKET, texts: { title: 'One', origin: '{}' } });
-    const draft: Wish = { kind: 'draft.save', id: draftId, parentId: NEW_TICKET, texts: { title: 'Screen', origin: '{}' }, file };
-    refused(owner, [{ ...draft, texts: { title: 'Screen' } }], /Unexpected fields/);
-    add(draft);
-    const refers = forge.state.tickets.get(NEW_TICKET)?.drafts[0]?.versions[0] as { seq: number; hash: string };
-    const version = { seq: refers.seq, hash: refers.hash };
-    add({ kind: 'draft.screenshot', id: shotId, parentId: NEW_TICKET, texts: { info: '{}', origin: '{}' }, values: { draft: draftId }, file: { field: 'png', content: Buffer.from('x') }, refers: version },
-      { kind: 'diagram.save', id: diagramId, parentId: NEW_TICKET, texts: { title: 'Flow', diagram: '{}', origin: '{}' } });
-    refused(owner, [{ kind: 'draft.review', id: draftId, parentId: NEW_TICKET, texts: { review: '{}' }, refers: version }], /takeover/i);
-    refused(owner, [{ kind: 'draft.approve', id: draftId, parentId: NEW_TICKET, refers: version }], /takeover/i);
-    add(release);
-    // Afterwards nobody can write such a statement any more
-    refused(owner, [{ ...draft, id: 'draft-0002' }], /Unexpected fields/, {});
-    const found = forge.state.tickets.get(NEW_TICKET)?.drafts[0]?.versions[0];
-    expect([found?.review, found?.approvedAt, found?.screenshots.length]).toEqual([null, null, 1]);
-    send(forge.sign(owner, [{ kind: 'draft.approve', id: draftId, parentId: NEW_TICKET, refers: version }]));
-    expect(forge.state.tickets.get(NEW_TICKET)?.drafts[0]?.versions[0]?.approvedAt).not.toBeNull();
+    add();
+    refuse(hermes, undefined, /still being taken over/);
+    refuse(hermes, { project: { step: 'delete' } }, /still being taken over/);
+    refuse(hermes, step('release'), /Only the owner/);
+    refuse(hermes, step('reject'), /Only the owner/);
+    refuse(owner, { takeover: { step: 'start', source: old.id } }, /together with the new project/);
+    refused(owner, forge.sign(owner, { admin: step('release'), count: 2 }), /entry of its own/);
+    refuse(owner, { ...step('release'), project: { step: 'delete' } }, /entry of its own/);
+    // Whoever leaves in the meantime gets no further key
+    send(forge.membership([]));
+    expect(forge.state).toMatchObject({ epoch: 2, takeover: { status: 'running' } });
   });
 
   it('needs a start that names another project', () => {
-    const fresh = new Forge(owner);
+    const fresh = new SealedForge(owner);
     expect(() => fresh.accept(start(fresh.projectId, fresh))).toThrow(/names the readable project/);
-    expect(() => fresh.accept(fresh.sign(owner, [
-      { kind: 'project.create', texts: { name: 'x', 'column:a': 'a', 'column:b': 'b' }, values: { columns: ['a', 'b'] } }, { kind: 'members.update', members: [] }, { kind: 'takeover.start', bare: true },
-    ], MARKED))).toThrow(/names the readable project/);
-    expect(() => fresh.accept(fresh.sign(owner, [
-      { kind: 'project.create', texts: { name: 'x', 'column:a': 'a', 'column:b': 'b' }, values: { columns: ['a', 'b'] } }, { kind: 'members.update', members: [] },
-    ], MARKED))).toThrow(/starts together/);
-  });
-
-  it('lets the owner remove a member, with its assignments and nothing else', () => {
-    send(start());
-    add(copy('ticket-01', { assignee: agents.hermes.id }));
-    const leave: Wish = { kind: 'members.update', members: [] };
-    refused(owner, [leave, { kind: 'ticket.update', id: 'ticket-01', values: { assignee: agents.hermes.id } }], /still being taken over/, { epoch: 2 });
-    refused(owner, [leave, { kind: 'ticket.update', id: 'ticket-01', values: { assignee: null, priority: 'low' } }], /still being taken over/, { epoch: 2 });
-    refused(owner, [leave, { kind: 'ticket.delete', id: 'ticket-01' }], /still being taken over/, { epoch: 2 });
-    const submission = forge.sign(owner, [leave, { kind: 'ticket.update', id: 'ticket-01', values: { assignee: null } }], { epoch: 2 });
-    // The same entry after the ticket was removed for good
-    const { state } = forge;
-    expect(forge.accept({ entry: submission.entry, contents: [submission.contents[0] ?? null, null] }).tickets.get('ticket-01')?.incomplete).toBe(true);
-    forge.state = state;
-    send(submission);
-    expect(forge.state).toMatchObject({ epoch: 2, takeover: { status: 'running' } });
-    expect(forge.state.tickets.get('ticket-01')?.assignee).toBeNull();
+    expect(() => service.e2e.create(start(fresh.projectId, fresh), 'person')).toThrow(/names the readable project/);
   });
 
   it('hides a rejected project for good', () => {
     send(start());
-    add(copy('ticket-01'));
-    add(reject);
+    add();
+    add(step('reject'));
     expect(forge.state).toMatchObject({ takeover: { status: 'rejected' }, deleted: { seq: 3 } });
-    refused(owner, [{ kind: 'project.restore' }], /cannot be restored/, {});
-    refused(owner, [copy('ticket-02')], /No takeover is running/);
-    const { seq, hash } = forge.state.deleted ?? { seq: 0, hash: '' };
-    send(forge.sign(owner, [{ kind: 'project.purge', refers: { seq, hash } }]));
+    refuse(owner, { project: { step: 'restore' } }, /cannot be restored/);
+    refuse(owner, undefined, /is deleted/);
+    send(forge.purge());
     // Even then it stays known what happened
     expect(new BoardService(db).e2e.takeoverOf(old.id)).toBeUndefined();
     expect(forge.state).toMatchObject({ purged: true, takeover: { source: old.id, status: 'rejected' } });
@@ -212,7 +152,7 @@ describe('the old project', () => {
 
   it.each(['running', 'released'] as const)('refuses every change while the takeover is %s', async (status) => {
     send(start());
-    if (status === 'released') add(release);
+    if (status === 'released') add(step('release'));
     const before = stored();
     const message = status === 'running' ? /being taken over into the encrypted project .* until the owner/ : /read-only archive.*encrypted project/;
     const reads = ['list_projects', 'get_project', 'create_project', 'list_tickets', 'get_ticket', 'get_comments', 'get_ticket_history', 'list_agents', 'list_html_drafts', 'get_html_draft', 'list_process_diagrams', 'get_process_diagram'];
@@ -264,20 +204,20 @@ describe('the old project', () => {
     // An agent can be removed at any time, but what is being compared must not change
     service.deactivateAgent(agents.iris.id);
     expect(service.getTicket(old.id, ticket.id).assigneeId).toBe(agents.iris.id);
-    add(reject);
+    add(step('reject'));
     expect(changed).toHaveBeenCalledTimes(2);
     publish.mockRestore();
     expect(service.getTicket(old.id, ticket.id).assigneeId).toBeNull();
     service.createComment(old.id, ticket.id, agents.hermes.id, 'Again');
     expect(service.getProject(old.id).takenOver).toBeUndefined();
-    forge = new Forge(owner);
+    forge = new SealedForge(owner);
     send(start());
     expect(service.e2e.takeoverOf(old.id)).toEqual({ projectId: forge.projectId, status: 'running' });
   });
 
   it('can only be taken over once at a time, and only if it exists', () => {
     send(start());
-    const second = new Forge(owner);
+    const second = new SealedForge(owner);
     expect(() => service.e2e.create(start(old.id, second), 'person')).toThrow(/already being taken over/);
     expect(() => service.e2e.create(start('unknown-project', second), 'person')).toThrow(/not found/);
     expect(service.e2e.list('person')).toHaveLength(1);
@@ -286,22 +226,21 @@ describe('the old project', () => {
   it('stays locked if the new one is damaged', () => {
     send(start());
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    vi.spyOn(db.e2e, 'entries').mockReturnValue([{ entry: { seq: 5 } as ChainEntry, contents: [] }]);
+    vi.spyOn(db.e2e, 'chain').mockImplementation(function* () { yield { seq: 5 } as Entry; });
     const restarted = new BoardService(db);
     expect(() => { restarted.deleteTicket(old.id, ticket.id); }).toThrow(/being taken over/);
     vi.restoreAllMocks();
   });
 
-  const deleteSource = (parentId = old.id): Wish => ({ kind: 'takeover.delete-source', parentId, bare: true });
-  const remove = (headers: object, body: object): request.Test => request(app).delete(`/api/e2e/takeovers/${old.id}`).set(headers).send(body);
-  const signed = (...wishes: Wish[]): { project_id: string; submission: Submission } => ({ project_id: forge.projectId, submission: forge.sign(owner, wishes, MARKED) });
+  const remove = (headers: object, body: object): ReturnType<typeof callServer> => callServer(app, 'delete', `/takeovers/${old.id}`, headers, body);
+  const signed = (admin: Admin): { project_id: string; submission: Submission } => ({ project_id: forge.projectId, submission: forge.sign(owner, { admin }) });
 
   it('is deleted for good only after the release, by the administrator and with a signed entry', async () => {
     expect((await remove(person, signed(deleteSource()))).status).toBe(409);
     send(start());
     expect((await remove(person, signed(deleteSource()))).status).toBe(409);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource()], MARKED)); }).toThrow(/after the release/);
-    add(release);
+    expect(() => forge.accept(forge.sign(owner, { admin: deleteSource() }))).toThrow(/after the release/);
+    add(step('release'));
     const body = signed(deleteSource());
     expect((await remove({}, body)).status).toBe(401);
     expect((await remove({ 'X-Api-Key': agents.hermes.apiKey }, body)).status).toBe(401);
@@ -309,12 +248,10 @@ describe('the old project', () => {
     expect((await remove(person, { project_id: forge.projectId })).body.error).toMatch(/signed entry .* missing/);
     // Neither the entry without the key nor the key with another entry
     expect(() => service.e2e.append(forge.projectId, body.submission, 'person')).toThrow(/together with the admin key/);
-    expect((await remove(person, signed({ kind: 'project.delete', bare: true }))).status).toBe(403);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource(other.id)], MARKED)); }).toThrow(/Only the readable project of this takeover/);
+    expect((await remove(person, signed({ project: { step: 'delete' } }))).status).toBe(403);
+    expect(() => forge.accept(forge.sign(owner, { admin: deleteSource(other.id) }))).toThrow(/Only the readable project of this takeover/);
     expect((await remove(person, signed(deleteSource(other.id)))).status).toBe(400);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource(), deleteSource()], MARKED)); }).toThrow(/entry of its own/);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource()])); }).toThrow(/must be marked/);
-    expect(() => { forge.accept(forge.sign(hermes, [deleteSource()], MARKED)); }).toThrow(/Only the owner/);
+    expect(() => forge.accept(forge.sign(hermes, { admin: deleteSource() }))).toThrow(/Only the owner/);
     expect(db.getProject(old.id)).toBeDefined();
 
     const { body: answer } = await remove(person, body);
@@ -326,8 +263,8 @@ describe('the old project', () => {
     // A repeated request adds nothing, and there is only one such entry
     expect((await remove(person, body)).body).toEqual(answer);
     expect((await remove(person, { project_id: forge.projectId })).body).toEqual({ wiped: true, head: null });
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource()], MARKED)); }).toThrow(/already deleted/);
-    expect(db.e2e.entries(forge.projectId, 0, 100)).toHaveLength(3);
+    expect(() => forge.accept(forge.sign(owner, { admin: deleteSource() }))).toThrow(/already deleted/);
+    expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(3);
     // The new project is not affected, and still knows it after a restart
     const restarted = new BoardService(db);
     expect(restarted.e2e.list('person')).toMatchObject([{ id: forge.projectId, deleted: false }]);
@@ -336,7 +273,7 @@ describe('the old project', () => {
 
   it('is deleted together with the entry or not at all', async () => {
     send(start());
-    add(release);
+    add(step('release'));
     const body = signed(deleteSource());
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.spyOn(db, 'purgeProject').mockImplementationOnce(() => { throw new Error('Disk full'); });
@@ -349,27 +286,54 @@ describe('the old project', () => {
 
   it('can still be deleted when the new one was removed for good, and nothing else changes there', async () => {
     send(start());
-    add(release);
-    send(forge.sign(owner, [{ kind: 'project.delete' }]));
+    add(step('release'));
+    add({ project: { step: 'delete' } });
     expect((await remove(person, signed(deleteSource()))).status).toBe(409);
-    const { seq, hash } = forge.state.head;
-    send(forge.sign(owner, [{ kind: 'project.purge', refers: { seq, hash } }]));
-    for (const wishes of [[{ kind: 'project.restore' }], [{ kind: 'members.update', members: [] }]] satisfies Wish[][]) refused(owner, wishes, /removed for good/);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource(), { kind: 'project.restore' }], MARKED)); }).toThrow(/removed for good/);
-    expect(() => { forge.accept(forge.sign(hermes, [deleteSource()], MARKED)); }).toThrow(/Only the owner/);
-    expect(() => { forge.accept(forge.sign(owner, [{ ...deleteSource(), bare: false, values: { x: 1 } }], MARKED)); }).toThrow(/has no content/);
+    send(forge.purge());
+    refuse(owner, { project: { step: 'restore' } }, /removed for good/);
+    refused(owner, forge.membership([]), /removed for good/);
+    refused(owner, forge.sign(owner, { admin: deleteSource(), count: 2 }), /removed for good|together with the admin key/);
+    expect(() => forge.accept(forge.sign(hermes, { admin: deleteSource() }))).toThrow(/Only the owner/);
     const body = signed(deleteSource());
     expect((await remove(person, body)).body).toMatchObject({ wiped: true });
     forge.accept(body.submission);
     expect(forge.state).toMatchObject({ purged: true, takeover: { sourceDeleted: true } });
     expect(db.getProject(old.id)).toBeUndefined();
-    refused(owner, [{ kind: 'project.restore' }], /removed for good/);
-    expect(() => { forge.accept(forge.sign(owner, [deleteSource()], MARKED)); }).toThrow(/already deleted/);
+    refuse(owner, { project: { step: 'restore' } }, /removed for good/);
+    expect(() => forge.accept(forge.sign(owner, { admin: deleteSource() }))).toThrow(/already deleted/);
+  });
+
+  it('is deleted only together with the state of the copy in which the rest was saved', async () => {
+    send(start());
+    add(step('release'));
+    const copy = new SealedForge(owner);
+    const append = (submission: Submission): void => { service.e2e.append(copy.projectId, submission, 'person'); copy.accept(submission); };
+    const created = copy.creation([]);
+    service.e2e.create(created, 'person');
+    copy.accept(created);
+    const seen = copy.state.head.hash;
+    append(copy.sign(owner));
+    const body = signed(deleteSource());
+    for (const saved of [{ id: copy.projectId, head: seen }, { id: copy.projectId }, { id: 'elsewhere', head: seen }]) {
+      const answer = await remove(person, { ...body, saved });
+      expect([answer.status, (answer.body as { code: string }).code]).toEqual([409, 'saved_copy_changed']);
+    }
+    for (const saved of [null, 'x', { id: 1, head: seen }]) expect((await remove(person, { ...body, saved })).status).toBe(400);
+    expect(db.getProject(old.id)).toBeDefined();
+    expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(2);
+    const saved = { id: copy.projectId, head: copy.state.head.hash };
+    expect((await remove(person, { ...body, saved })).status).toBe(200);
+    forge.accept(body.submission);
+    expect(db.getProject(old.id)).toBeUndefined();
+    // The answer was lost, and work goes on in the copy
+    append(copy.sign(owner));
+    expect((await remove(person, { ...body, saved })).status).toBe(200);
+    expect((await remove(person, { project_id: forge.projectId, head: forge.state.head.hash, saved })).status).toBe(200);
   });
 
   it('can be deleted again without a new entry when a backup brought it back', async () => {
     send(start());
-    add(release);
+    add(step('release'));
     // The state after such a restore: the decision is there, and so is the project
     const { submission } = signed(deleteSource());
     service.e2e.append(forge.projectId, submission, 'person', () => undefined);
@@ -377,9 +341,14 @@ describe('the old project', () => {
     expect(() => { service.createTicket(old.id, 'x'); }).toThrow(/read-only archive/);
     // In the trash as well
     db.deleteProject(old.id, null);
-    expect((await remove(person, { project_id: forge.projectId })).body).toEqual({ wiped: true, head: null });
+    // Only for the state that was compared: what was removed in the new one since could be left only here
+    const [, before, now] = db.e2e.entries(forge.projectId, 0).map(({ entry }) => entryHash(entry));
+    for (const head of [undefined, before]) expect((await remove(person, { project_id: forge.projectId, head })).status).toBe(409);
+    expect((await remove(person, { project_id: forge.projectId, head: now, saved: { id: 'gone', head: now } })).status).toBe(409);
+    expect(db.getDeletedProject(old.id)).toBeDefined();
+    expect((await remove(person, { project_id: forge.projectId, head: now })).body).toEqual({ wiped: true, head: null });
     expect([db.getProject(old.id), db.getDeletedProject(old.id)]).toEqual([undefined, undefined]);
-    expect(db.e2e.entries(forge.projectId, 0, 100)).toHaveLength(3);
+    expect(db.e2e.entries(forge.projectId, 0)).toHaveLength(3);
   });
 });
 
@@ -432,6 +401,14 @@ describe('reading the old project for the takeover', () => {
     expect((await file(`${first.id}/2/screenshots/${shot.id}`)).body).toEqual({ png_base64: png });
     for (const wrong of [`${first.id}/3`, `${first.id}/x`, 'unknown/1', `${first.id}/1/screenshots/${shot.id}`]) expect((await file(wrong)).status).toBe(404);
     expect((await file(`${first.id}/2`, { 'X-Api-Key': agents.hermes.apiKey })).status).toBe(403);
+    // An earlier version, to compare a copy with it
+    const version = (route: string, project = old.id, headers: object = person): request.Test => request(app).get(`/api/e2e/takeovers/${project}/versions/${route}`).set(headers);
+    expect((await version(`${first.id}/2`)).body).toEqual({ drafts: of(ticket.id)?.drafts.filter(({ id }) => id === first.id), diagrams: [] });
+    expect((await version(`${first.id}/1`)).body).toMatchObject({ drafts: [{ id: first.id, version: 1, title: 'Screen', review: null, screenshots: [{ theme: 'dark' }] }], diagrams: [] });
+    expect((await version(`${diagram.id}/1`)).body).toEqual({ drafts: [], diagrams: of(gone)?.diagrams });
+    for (const wrong of [`${first.id}/3`, `${diagram.id}/x`, 'unknown/1']) expect((await version(wrong)).status).toBe(404);
+    expect((await version(`${first.id}/2`, other.id)).status).toBe(404);
+    expect((await version(`${first.id}/2`, old.id, { 'X-Api-Key': agents.hermes.apiKey })).status).toBe(403);
     // A draft of another project is not part of this takeover
     expect((await request(app).get(`/api/e2e/takeovers/${other.id}/drafts/${first.id}/2`).set(person)).status).toBe(404);
   });
@@ -469,17 +446,5 @@ describe('reading the old project for the takeover', () => {
     const { deletion } = service.getTakeoverSource(old.id, 0).tickets.find(({ id }) => id === middle) ?? {};
     expect(deletion).toMatchObject({ agentId: agents.iris.id, neededBy: [top] });
     expect([...deletion?.dependsOn ?? []].sort()).toEqual([base, ticket.id].sort());
-  });
-});
-
-describe('large encrypted projects', () => {
-  it('are delivered in parts that fit into one answer', () => {
-    send(start());
-    for (const id of ['ticket-01', 'ticket-02', 'ticket-03']) add({ ...copy(id), texts: { title: id, origin: '{}', description: 'x'.repeat(2_000_000) } });
-    const first = service.e2e.read(forge.projectId, 0, 'person');
-    expect(first.entries.length).toBeLessThan(4);
-    expect(first.head).toEqual({ seq: 4, hash: forge.state.head.hash });
-    expect(service.e2e.read(forge.projectId, first.entries.length, 'person').entries[0]?.entry.seq).toBe(first.entries.length + 1);
-    expect(keyId(owner.publicKeys)).toBe(first.entries[0]?.entry.author);
   });
 });

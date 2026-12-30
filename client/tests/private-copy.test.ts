@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { keyId } from '../../src/e2e/keys.js';
-import type { TakeoverSource } from '../../src/e2e/takeover.js';
+import type { TakeoverSource } from '../../src/e2e/takeover-source.js';
 import { DEFAULT_COLUMNS, type ColumnDef } from '../../src/types.js';
 import { Workspace, type Project } from '../src/project.js';
 import { Rescue } from '../src/rescue.js';
@@ -52,7 +52,7 @@ it('Rettung in ein geteiltes Projekt: a member who knows the new column cannot a
   const ticket = await lost.createTicket({ title: 'Secret' });
   const rescue = new Rescue(owner);
   // As if none of its entries counted any more
-  const entries = owner.store.entries(lost.id);
+  const entries = owner.store.entries(lost.id).map((entry) => ({ entry, blocks: owner.store.blocks(lost.id, { entry }) }));
   vi.spyOn(rescue as unknown as { entries: () => unknown }, 'entries').mockResolvedValue({ counted: [], others: entries, keys: server.db.e2e.wrappedKeys(lost.id, keyId(owner.identity.owner)) });
   await prepare(await columnsOf(async () => rescue.bring(await rescue.view(lost.id), 'New', [ticket])));
 

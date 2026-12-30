@@ -1,7 +1,7 @@
-import type Database from 'better-sqlite3';
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChainEntry } from '../../src/e2e/chain.js';
+import { ORIGIN } from '../../src/e2e/board.js';
+import type { StoredEntry } from '../../src/e2e/wire.js';
 import { generateKeyPair, keyId } from '../../src/e2e/keys.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { Workspace, type Project } from '../src/project.js';
@@ -9,6 +9,7 @@ import { Rescue } from '../src/rescue.js';
 import { Restore, type ProjectRestore } from '../src/restore.js';
 import { TakeOver } from '../src/take-over.js';
 import { ticketViews } from '../src/view.js';
+import { contentOf, damageEntry, loseBlocks, storedIn } from './losing.js';
 import { ADMIN_KEY, answering, TestServer } from './server.js';
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -30,7 +31,6 @@ type Change = (answer: any, req: Request) => unknown; // eslint-disable-line @ty
 const answers = (method: string, end: string, change: Change): void => {
   server.tamper = (req, answer): unknown => (req.method === method && req.path.endsWith(end) ? change(answer, req) : answer);
 };
-const sqlite = (): Database.Database => (server.db as unknown as { db: Database.Database }).db;
 const viewOf = async (workspace: Workspace, projectId = id): Promise<ProjectRestore> => (await new Restore(workspace).view()).projects.find((each) => each.id === projectId) as ProjectRestore;
 const signedNow = (from: number): string[] => server.requests.slice(from).filter((request) => /^(POST|PUT|DELETE) .*(entries|directory)$/.test(request) && !request.includes('/restore/'));
 const CHANGED = /changed since you looked at it/;
@@ -45,11 +45,11 @@ describe('what the owner signs is what was shown', () => {
     server.db.restores.open(id);
     const { head } = await viewOf(owner);
     let readings = 0;
-    const prefix = server.db.e2e.entries(id, 2, 1)[0]?.entry.prev;
+    const prefix = server.db.e2e.entries(id, 2)[0]?.entry.prev;
     const from = server.requests.length;
     answers('GET', `/projects/${id}/entries`, (answer, req) => {
       if (req.query['after'] === '0') readings++;
-      return readings < 2 ? answer : { ...answer, entries: answer.entries.filter(({ entry }: { entry: ChainEntry }) => entry.seq <= 2), head: { seq: 2, hash: prefix } };
+      return readings < 2 ? answer : { ...answer, entries: answer.entries.filter(({ entry }: StoredEntry) => entry.seq <= 2), head: { seq: 2, hash: prefix } };
     });
     await expect(new Restore(owner).close(id, { head: head as never })).rejects.toThrow(CHANGED);
     expect(readings).toBe(2);
@@ -57,19 +57,18 @@ describe('what the owner signs is what was shown', () => {
   });
 
   it('more lost content than was shown is not given up', async () => {
-    await project.createTicket({ title: 'Lost and shown' });
-    await project.createTicket({ title: 'Said to be lost afterwards' });
+    const [first, second] = [await project.createTicket({ title: 'Lost and shown' }), await project.createTicket({ title: 'Said to be lost afterwards' })];
     const at = fresh();
     owner = await server.restore(server.backup(), owner);
-    const lose = (seq: number): void => { sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND seq = ?').run(id, seq); server.service.e2e.checkAgain(); };
-    lose(2);
+    const lose = (ticket: string): void => { loseBlocks(server, id, contentOf(project, ({ objectId }) => objectId === ticket)); };
+    lose(first);
     const other = new Workspace(owner.identity, at.store);
     const { head, missing } = await viewOf(other);
     expect(missing.map(({ seq }) => seq)).toEqual([2]);
-    lose(3);
+    lose(second);
     const from = server.requests.length;
-    const values = Object.fromEntries((await viewOf(other)).missing.map(({ objectId, needed }) => [objectId, needed])) as never;
-    await expect(new Restore(other).close(id, { head: head as never, acceptLost: true, values })).rejects.toThrow(CHANGED);
+    expect((await viewOf(other)).missing.map(({ seq }) => seq)).toEqual([2, 3]);
+    await expect(new Restore(other).close(id, { head: head as never, acceptLost: true })).rejects.toThrow(CHANGED);
     expect(signedNow(from)).toEqual([]);
   });
 
@@ -114,22 +113,22 @@ describe('what the owner signs is what was shown', () => {
     const { head, agents } = await viewOf(owner);
     const closed = await new Restore(owner).close(id, { head: head as never });
     expect(closed.state.closing).toMatchObject({ number: 1 });
-    expect(closed.entries.at(-1)?.changes[0]?.closing?.set).toBe(real);
-    expect(closed.state.list?.members.map(({ name }) => name).sort()).toEqual(agents.map(({ name }) => name).sort());
+    expect(closed.entries.at(-1)?.admin?.close?.set).toBe(real);
+    expect(closed.state.members.map(({ name }) => name).sort()).toEqual(agents.map(({ name }) => name).sort());
   });
 
   it('a project that cannot be checked is only given up with the old project that was shown', async () => {
     const [first, second] = ['Old', 'Other'].map((name) => server.service.createProject(name).id) as [string, string];
     const [lost, running] = [await owner.create('New', '', DEFAULT_COLUMNS, [], { source: first, origin: '{}' }), await owner.create('Newer', '', DEFAULT_COLUMNS, [], { source: second, origin: '{}' })];
-    const { entry } = server.db.e2e.entries(running.id, 0, 1)[0] as { entry: ChainEntry };
+    await lost.addTakenOver([{ kind: 'ticket.create', objectId: '11111111-1111-4111-8111-111111111111', texts: { title: 'Readable', [ORIGIN]: '{}' }, values: { column: 'backlog' } }], 2);
+    const { entry } = server.db.e2e.entries(running.id, 0)[0] as StoredEntry;
     owner = await server.restore(server.backup(), owner);
-    sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE seq = 1 AND change_index = 1 AND project_id = ?').run(lost.id);
-    owner.store.remove(`projects/${lost.id}.jsonl`);
+    damageEntry(server, lost.id, 2, owner.store);
     const { stuck } = await viewOf(owner, lost.id);
     expect(stuck?.source).toBe(first);
     const from = server.requests.length;
     // An entry of another project is signed as well, but says nothing about this one
-    answers('GET', '/chain', (answer) => ({ ...answer, entries: [{ entry, contents: [null, null, null] }] }));
+    answers('GET', '/chain', (answer) => ({ ...answer, entries: [entry] }));
     expect((await viewOf(owner, lost.id)).stuck?.source).toBeNull();
     await expect(new Restore(owner).giveUp(lost.id, first)).rejects.toThrow(CHANGED);
     server.tamper = undefined;
@@ -142,13 +141,12 @@ describe('what the owner signs is what was shown', () => {
   it('unchecked content is only brought over as it was shown', async () => {
     const ticket = await project.createTicket({ title: 'Shown' });
     await project.createTicket({ title: 'Second' });
-    const entries = owner.store.entries(id);
-    const all = { counted: [], others: entries.slice(0, 2), keys: server.db.e2e.wrappedKeys(id, keyId(owner.identity.owner)) };
+    const all = { counted: [], others: storedIn(owner.store, id).slice(0, 2), keys: server.db.e2e.wrappedKeys(id, keyId(owner.identity.owner)) };
     const rescue = new Rescue(owner);
     const read = vi.spyOn(rescue as unknown as { entries: () => unknown }, 'entries').mockResolvedValue(all);
     const shown = await rescue.view(id);
     await project.updateTicket(ticket, { title: 'Exchanged' });
-    read.mockResolvedValue({ ...all, others: owner.store.entries(id) });
+    read.mockResolvedValue({ ...all, others: storedIn(owner.store, id) });
     const from = server.requests.length;
     await expect(rescue.bring(shown, 'Saved', [ticket])).rejects.toThrow(CHANGED);
     expect(signedNow(from)).toEqual([]);
@@ -161,15 +159,15 @@ describe('members who were removed on another computer', () => {
   it('do not come back when the server shows the removal only between looking and signing', async () => {
     const hermes = await server.agent(owner, 'Hermes', [id]);
     await project.sync();
-    const members = project.state.list?.members ?? [];
+    const members = project.state.members;
     const other = await new Workspace(owner.identity, server.store('office')).open(id);
     await other.setMembers([]);
     const iris = { agentId: 'agent-iris', name: 'Iris', keys: generateKeyPair().publicKeys };
     await expect(project.setMembers([...members, iris])).rejects.toThrow(/members .* changed/);
     await project.sync();
-    expect(project.state.list?.members).toEqual([]);
-    await project.setMembers([...project.state.list?.members ?? [], iris]);
-    expect(project.state.list?.members.map(({ name }) => name)).toEqual(['Iris']);
+    expect(project.state.members).toEqual([]);
+    await project.setMembers([...project.state.members, iris]);
+    expect(project.state.members.map(({ name }) => name)).toEqual(['Iris']);
     await expect(hermes.open(id)).rejects.toThrow();
   });
 
@@ -180,10 +178,10 @@ describe('members who were removed on another computer', () => {
     const restore = new Restore(owner);
     await restore.close(id, { head: (await viewOf(owner)).head as never });
     const office = await new Workspace(owner.identity, server.store('office')).open(id);
-    expect(office.state.list?.members.map(({ agentId }) => agentId)).toEqual([hermes.identity.agentId]);
+    expect(office.state.members.map(({ agentId }) => agentId)).toEqual([hermes.identity.agentId]);
     await office.setMembers([]);
     const closed = await restore.close(second.id, { head: (await viewOf(owner, second.id)).head as never });
-    expect(closed.state.list?.members).toEqual([]);
+    expect(closed.state.members).toEqual([]);
   });
 });
 
@@ -199,7 +197,7 @@ describe('the takeover', () => {
     const { source, target } = await start();
     const other = await new Workspace(owner.identity, server.store('office')).open(target.id);
     const dialog = answering([]);
-    const confirm = async (...given: Parameters<typeof dialog.confirm>): Promise<boolean> => { await other.addTakenOver([{ kind: 'ticket.delete', objectId: ticketViews(other)[0]?.id as string }]); return dialog.confirm(...given); };
+    const confirm = async (...given: Parameters<typeof dialog.confirm>): Promise<boolean> => { await other.addTakenOver([{ kind: 'ticket.create', objectId: '11111111-1111-4111-8111-111111111111', texts: { title: 'Meanwhile', [ORIGIN]: '{}' }, values: { column: 'backlog' } }], 2); return dialog.confirm(...given); };
     await expect(new TakeOver(owner, source, { ...dialog, confirm }).reject()).rejects.toThrow(/changed since the comparison/);
     expect(target.state.takeover?.status).toBe('running');
     await new TakeOver(owner, source, dialog).reject();
@@ -215,7 +213,7 @@ describe('the takeover', () => {
     answers('GET', `/projects/${target.id}/entries`, (answer, req) => {
       if (req.query['after'] !== '0') return answer;
       readings++;
-      return what === 'longer' ? answer : { ...answer, entries: answer.entries.filter(({ entry }: { entry: ChainEntry }) => entry.seq < head.seq), head: { seq: head.seq - 1, hash: target.entries.at(-1)?.prev } };
+      return what === 'longer' ? answer : { ...answer, entries: answer.entries.filter(({ entry }: StoredEntry) => entry.seq < head.seq), head: { seq: head.seq - 1, hash: target.entries.at(-1)?.prev } };
     });
     const readAgain = owner.readAgain.bind(owner);
     vi.spyOn(owner, 'readAgain').mockImplementationOnce(async (...given) => {
@@ -234,7 +232,7 @@ describe('the takeover', () => {
     await new TakeOver(owner, source, answering([])).run();
     const other = await new Workspace(owner.identity, server.store('office')).open(target.id);
     const askAdminKey = async (): Promise<string> => { await other.delete(); await other.purge(other.state.deleted as never); return ADMIN_KEY; };
-    await expect(new TakeOver(owner, source, answering([])).deleteSource(askAdminKey)).rejects.toThrow(/deleted for good/);
+    await expect(new TakeOver(owner, source, answering([])).deleteSource(askAdminKey)).rejects.toThrow(/changed since the comparison/);
     expect(server.service.getProject(source).id).toBe(source);
   });
 });

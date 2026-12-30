@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { entryHash } from '../../src/e2e/chain.js';
+import { entryHash } from '../../src/e2e/entry.js';
 import { fingerprint } from '../../src/e2e/keys.js';
 import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
 import { askHidden, askPipe } from './hidden-input.js';
@@ -240,7 +240,7 @@ async function main(args: readonly string[]): Promise<void> {
       log(`${setup === undefined ? `Agent "${store.requireIdentity().name}"` : 'Owner'} at ${server}. Fingerprint of the owner: ${fingerprint(owner)}`);
       // To compare on two computers whether the server shows the same history to both
       for (const id of store.projectIds()) {
-        const last = store.entries(id).at(-1)?.entry;
+        const last = store.entries(id).at(-1);
         if (last !== undefined) log(`Project ${id}, last entry: ${String(last.seq)}, ${entryHash(last)}`);
       }
       return;

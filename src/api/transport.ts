@@ -7,11 +7,12 @@ import { E2eError } from '../e2e/encoding.js';
 import type { SignInSession } from '../services/device-sign-in.js';
 import { serviceErrorOf } from './routes/helpers.js';
 import type { KeyPair } from '../e2e/keys.js';
+import { decodeBody, encodeBody } from '../e2e/wire.js';
 import { fitsInMessage, parsePart, partOf, countParts, type Part } from '../e2e/parts.js';
 import { HeldParts, PART_LIMITS } from './held-parts.js';
 import { ShownCredentials } from './shown-credentials.js';
 import { firstToGo, networkOf, STRANGER_BODY, StrangerMessages } from './strangers.js';
-import { answerHandshake, type Session } from '../e2e/transport.js';
+import { answerHandshake, decodeFrame, encodeFrame, OutdatedError, type Session } from '../e2e/transport.js';
 
 /**
  * /e – every request once more encrypted up to this process, for servers behind a
@@ -23,8 +24,13 @@ const LIFETIME = 60 * 60 * 1000;
 /** `sessions` counts twice: for strangers, and for whoever has shown credentials. */
 export const LIMITS = { sessions: 1000, handshakesPerMinute: 1200, handshakesPerAddress: 120, waitingBytes: 32 * 1024 * 1024 };
 export type TransportLimits = typeof LIMITS;
-/** The largest message in Base64. */
-const LARGEST_BODY = '23mb';
+/** The largest message with its numbers. */
+const LARGEST_BODY = '17mb';
+/** Messages are bytes, not text. */
+const FRAME_TYPE = 'application/octet-stream';
+const frames = ({ limit }: { limit: number | string }): RequestHandler => express.raw({ limit, type: FRAME_TYPE });
+/** Characters of a session id, at the start of each live message from a client. */
+const ID_LENGTH = 36;
 /** Which connection a message belongs to. Outside of the body, so that the server knows it before it reads that. */
 const SESSION_HEADER = 'agentboard-session';
 /** Only these reach the inner request. */
@@ -59,15 +65,15 @@ interface InnerRequest {
   readonly method: string;
   readonly path: string;
   readonly headers: Record<string, string>;
-  readonly body: string | Buffer | undefined;
-  /** Set if `body` is only one part, in Base64. */
+  readonly body: Buffer | undefined;
+  /** Set if `body` is only one part. */
   readonly part?: Part;
 }
 
 interface InnerAnswer {
   readonly status: number;
   readonly headers: Record<string, string | string[]>;
-  readonly body: string | Buffer;
+  readonly body: Buffer;
   readonly part?: Part;
 }
 
@@ -80,7 +86,7 @@ function allowedHeaders(headers: unknown): Record<string, string> {
 
 function parseContent(content: Buffer): Record<string, unknown> {
   try {
-    return JSON.parse(content.toString('utf8')) as Record<string, unknown>;
+    return decodeBody(content) as Record<string, unknown>;
   } catch {
     throw new E2eError('Malformed request');
   }
@@ -90,7 +96,7 @@ function parseRequest({ method, path, headers, body, part }: Record<string, unkn
   // Resolved first, so that dots cannot lead out of /api
   const target = typeof path === 'string' && path.startsWith('/') ? new URL(`http://inner${path}`) : null;
   if (typeof method !== 'string' || !METHODS.includes(method) || target?.pathname.startsWith('/api/') !== true) throw new E2eError('This request is not possible here');
-  if (body !== undefined && typeof body !== 'string') throw new E2eError('Malformed request');
+  if (body !== undefined && !Buffer.isBuffer(body)) throw new E2eError('Malformed request');
   return { method, path: target.pathname + target.search, headers: allowedHeaders(headers), body, ...(part === undefined ? {} : { part: parsePart(part, mostParts) }) };
 }
 
@@ -128,7 +134,7 @@ export class TransportEndpoint {
   /** Has its own body parsers with their own limits, so it belongs before all others. */
   routes(): Router {
     const router = Router();
-    const [small, large] = [this.strangers.parser(STRANGER_BODY), express.json({ limit: LARGEST_BODY })];
+    const [small, large] = [this.strangers.parser(STRANGER_BODY, frames), frames({ limit: LARGEST_BODY })];
     router.post('/handshake', this.strangers.parser(8 * 1024), (req, res) => { this.handshake(req, res); });
     router.post('/', (req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -191,13 +197,16 @@ export class TransportEndpoint {
     }
     try {
       const { answer, session } = answerHandshake(req.body, this.keys);
+      // No common format: the client reads in the signed answer who has to be updated
+      if (session === undefined) { res.json(answer); return; }
       this.sessions.set(session.id, { session, expires: this.now() + LIFETIME, holder, proven, known: false, live: false });
       this.makeRoom();
       res.json(answer);
     } catch (error) {
       // Refused before the expensive part, so it must not use up the limit of the others
       if (!proven) this.handshakes.count--;
-      res.status(400).json({ error: (error as Error).message });
+      if (error instanceof OutdatedError) res.status(426).json({ error: error.message, code: error.code });
+      else res.status(400).json({ error: (error as Error).message });
     }
   }
 
@@ -231,32 +240,28 @@ export class TransportEndpoint {
   }
 
   private async exchange(entry: Entry, req: Request, res: Response): Promise<void> {
-    const { frame } = req.body as { frame?: unknown };
     let opened: ReturnType<Session['open']>;
     try {
-      opened = entry.session.open('request', frame);
+      opened = entry.session.open('request', decodeFrame(req.body));
     } catch {
       // No details: whoever changed something on the way learns nothing
       res.status(400).json({ error: 'The message was refused', code: 'refused' });
       return;
     }
     const answer = await this.forward(opened.content, entry);
-    res.json({ frame: this.seal(entry, answer, opened.n) });
+    res.type(FRAME_TYPE).send(this.seal(entry, answer, opened.n));
   }
 
-  private seal({ session, known }: Entry, answer: InnerAnswer, re: number): unknown {
+  private seal({ session, known }: Entry, answer: InnerAnswer, re: number): Buffer {
     const { body } = answer;
-    const bytes = (value: InnerAnswer): Buffer => Buffer.from(JSON.stringify(value), 'utf8');
-    if (typeof body === 'string') return session.seal('request', bytes(answer), re);
-    if (fitsInMessage(body)) {
-      const whole = bytes({ ...answer, body: body.toString('utf8') });
-      if (fitsInMessage(whole)) return session.seal('request', whole, re);
-    }
+    const send = (value: Buffer): Buffer => encodeFrame(session.seal('request', value, re));
+    const whole = encodeBody(answer);
+    if (fitsInMessage(whole)) return send(whole);
     // Nobody else has anything to get that is this large
-    if (!known || this.parts.isTooLarge(body)) return session.seal('request', bytes(failure(500, 'The answer is too large')), re);
+    if (!known || this.parts.isTooLarge(body)) return send(encodeBody(failure(500, 'The answer is too large')));
     const id = randomUUID();
     this.parts.keep(session.id, id, body);
-    return session.seal('request', bytes({ ...answer, part: { id, index: 0, count: countParts(body) }, body: partOf(body, 0) }), re);
+    return send(encodeBody({ ...answer, part: { id, index: 0, count: countParts(body) }, body: partOf(body, 0) }));
   }
 
   private async forward(content: Buffer, entry: Entry): Promise<InnerAnswer> {
@@ -282,7 +287,7 @@ export class TransportEndpoint {
         } catch (error) {
           return failure(429, `${(error as Error).message}. The server may be busy with other large requests. Nothing was changed, try again`);
         }
-        if (body === undefined) return { status: CONTINUE, headers: {}, body: '' };
+        if (body === undefined) return { status: CONTINUE, headers: {}, body: NOTHING };
       }
     }
     return this.dispatch({ ...inner, headers, body }).catch(() => failure(500, 'The request failed'));
@@ -291,7 +296,7 @@ export class TransportEndpoint {
   /** For clients whose first request is large: only afterwards the server takes it. */
   private recognise(entry: Entry, headers: unknown): InnerAnswer {
     entry.known ||= this.access.isKnown(withToken(allowedHeaders(headers), entry));
-    return entry.known ? { status: 204, headers: {}, body: '' } : failure(401, 'Unauthorized: these credentials are not valid');
+    return entry.known ? { status: 204, headers: {}, body: NOTHING } : failure(401, 'Unauthorized: these credentials are not valid');
   }
 
   /** A further part of an answer. */
@@ -337,7 +342,7 @@ export class TransportEndpoint {
     const end = (): void => { outer.close(); };
     let limit = setTimeout(end, LIVE_START);
     const release = this.strangers.hold(address, LIVE_MAX, () => { outer.terminate(); });
-    const send = (content: Buffer): void => { outer.send(JSON.stringify({ frame: session.seal('live', content) })); };
+    const send = (content: Buffer): void => { outer.send(encodeFrame(session.seal('live', content))); };
     const begin = (entry: Entry, content: Buffer): WebSocket => {
       entry.live = true;
       entry.end = end;
@@ -358,13 +363,12 @@ export class TransportEndpoint {
     };
     outer.on('message', (data: Buffer) => {
       try {
-        const { session: id, frame } = JSON.parse(data.toString('utf8')) as { session?: unknown; frame?: unknown };
-        const entry = inner === undefined ? this.find(id) : undefined;
+        const entry = inner === undefined ? this.find(data.toString('latin1', 0, ID_LENGTH)) : undefined;
         if (inner === undefined) {
           if (entry === undefined || entry.live) { outer.close(4401, 'session_unknown'); return; }
           ({ session } = entry);
         }
-        const { n, content } = session.open('live', frame);
+        const { n, content } = session.open('live', decodeFrame(data.subarray(ID_LENGTH)));
         if (n !== ++received) throw new E2eError('A message is missing');
         if (entry === undefined) inner?.send(content.toString('utf8'));
         else inner = begin(entry, content);
@@ -382,7 +386,7 @@ export class TransportEndpoint {
 
   private dispatch({ method, path, headers, body }: InnerRequest): Promise<InnerAnswer> {
     return new Promise((resolve, reject) => {
-      const request = httpRequest({ method, path, headers: { ...headers, host: 'localhost', connection: 'close', 'content-length': Buffer.byteLength(body ?? '') }, createConnection: (): never => this.connectInside() }, (response) => {
+      const request = httpRequest({ method, path, headers: { ...headers, host: 'localhost', connection: 'close', 'content-length': body?.length ?? 0 }, createConnection: (): never => this.connectInside() }, (response) => {
         const chunks: Buffer[] = [];
         response.on('data', (chunk: Buffer) => chunks.push(chunk));
         response.on('error', reject);
@@ -400,7 +404,9 @@ export class TransportEndpoint {
 const withToken = (headers: Record<string, string>, { token }: Entry): Record<string, string> => (token === undefined ? headers : { ...headers, 'x-api-key': token });
 
 function jsonAnswer(status: number, body: unknown): InnerAnswer {
-  return { status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+  return { status, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body), 'utf8') };
 }
+
+const NOTHING = Buffer.alloc(0);
 
 const failure = (status: number, error: string): InnerAnswer => jsonAnswer(status, { error });

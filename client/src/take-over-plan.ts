@@ -1,11 +1,15 @@
 import { createHmac } from 'node:crypto';
-import { boundsOf, HISTORY, instructionField, ORIGIN, titleField, type BoardTicket } from '../../src/e2e/board.js';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import { boundsOf, emptyBoard, HISTORY, instructionField, ORIGIN, titleField, type BoardState, type BoardTicket, type Change } from '../../src/e2e/board.js';
+import { releaseTakeover } from '../../src/e2e/history.js';
+import type { PublicKeys } from '../../src/e2e/keys.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { ColumnDef } from '../../src/types.js';
 import { ownValue } from './own-value.js';
 import { message, type Message } from './message.js';
-import type { Project } from './project.js';
-import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, parse, type Names, type PlannedItem } from './take-over-attachments.js';
+import { textOf, type Project } from './project.js';
+import { blocksFor, isFull, isTooMuch } from '../../src/e2e/size.js';
+import { MAX_TEXT } from './size.js';
+import { attachmentBlockers, attachmentDifferences, attachmentIds, attachmentItems, readOrigin, type Names, type PlannedItem } from './take-over-attachments.js';
 
 /** What a readable project becomes in the encrypted one. Only calculates. */
 
@@ -18,11 +22,14 @@ export interface ProjectOrigin {
   readonly tickets: readonly string[];
   /** The same for drafts, screenshots and diagrams. */
   readonly attachments?: readonly string[];
+  readonly comments?: readonly string[];
+  /** Blocks of every entry with content, as calculated before the first one. */
+  readonly blocks?: number;
   /** Who keeps a group in which several agents had open tickets. */
   readonly groups: Readonly<Record<string, string>>;
 }
 /** A ticket that was taken over as well has its new id. Any other keeps the original ones. */
-type Reference = { readonly id: string } | { readonly project: string; readonly ticket: string };
+export type Reference = { readonly id: string } | { readonly project: string; readonly ticket: string };
 export interface TicketOrigin {
   readonly id: string;
   /** Null for a person. */
@@ -38,10 +45,10 @@ export interface CommentOrigin { readonly id: string; readonly author: string; r
 
 const MAX_GROUP = 200;
 const MAX_DEPENDENCIES = 100;
-/** Bytes of one ticket or comment. More does not fit into one request once it is encrypted. */
-const MAX_TEXT = 45_000_000;
 const MAX_CHANGES = 10;
 const MAX_ENTRY = 1_000_000;
+/** Characters. */
+const BLOCK_ID = 64;
 
 /** Looks random to everyone without the seed. */
 export function newId(seed: string, kind: string, id: string): string {
@@ -76,11 +83,12 @@ function inOrder(tickets: readonly SourceTicket[]): SourceTicket[] {
 /** Reasons why this project cannot be taken over. Known before anything is changed. */
 export function blockers(source: TakeoverSource): Message[] {
   const found = source.tickets.flatMap(attachmentBlockers);
+  if (isTooMuch(source.tickets)) found.push(message('It has more than one encrypted project can hold. Delete old tickets for good first'));
   const done = new Set<string>();
   for (const ticket of inOrder(source.tickets)) {
     const add = (text: string, values: Message['values'] = {}): void => { found.push(message(text, { id: ticket.id, title: ticket.title, ...values })); };
     const texts = [Object.values(textsOf(ticket)).join('') + JSON.stringify(ticket.revisions), ...ticket.comments.map((comment) => comment.body)];
-    if (texts.some((text) => Buffer.byteLength(text) > MAX_TEXT)) add('Ticket {id} "{title}" with its history or one of its comments is larger than 45 MB');
+    if (texts.some((text) => Buffer.byteLength(text) > MAX_TEXT)) add('Ticket {id} "{title}" with its history or one of its comments is larger than 12 MB');
     if (![...texts, ...ticket.revisions.flatMap(({ oldValue, newValue }) => [oldValue, newValue])].every((text) => text.isWellFormed())) add('Ticket {id} "{title}" contains text that is not valid Unicode');
     if ((ticket.group?.length ?? 0) > MAX_GROUP) add('The group name of ticket {id} "{title}" is longer than {most} characters', { most: MAX_GROUP });
     if (ticket.dependsOn.length > MAX_DEPENDENCIES) add('Ticket {id} "{title}" depends on more than {most} tickets', { most: MAX_DEPENDENCIES });
@@ -89,6 +97,8 @@ export function blockers(source: TakeoverSource): Message[] {
   }
   return found;
 }
+
+export const commentIds = ({ comments }: SourceTicket): string[] => comments.map(({ id }) => id);
 
 /** Groups in which several members have open tickets. Reopening made that possible, encrypted projects refuse it. */
 export function contestedGroups(source: TakeoverSource, members: ReadonlySet<string>): Map<string, string[]> {
@@ -101,7 +111,7 @@ export function contestedGroups(source: TakeoverSource, members: ReadonlySet<str
 }
 
 /**
- * Entries of a sensible size. The parts of a ticket can end up in different ones.
+ * Entries of a sensible size, for a copy that is no takeover. The parts of a ticket can end up in different ones.
  * Files travel alone: they are large, and a screenshot names the entry of its draft.
  */
 export function inParts(items: readonly PlannedItem[]): PlannedItem[][] {
@@ -138,7 +148,16 @@ export class TakeoverPlan implements Names {
   items(): PlannedItem[] {
     const live = this.source.tickets.filter((ticket) => ticket.deletion === null);
     const deleted = this.source.tickets.filter((ticket) => ticket.deletion !== null);
-    return [...inOrder(live), ...deleted].flatMap((ticket) => this.itemsOf(ticket));
+    // Written in an order that fits any project. On the board of a takeover, everything has its former place again
+    const places = new Map(this.source.tickets.map((ticket, index) => [ticket, index]));
+    const all = [...inOrder(live), ...deleted].map((ticket) => ({ place: places.get(ticket) ?? 0, items: this.itemsOf(ticket) }));
+    const before = new Map<number, number>();
+    let order = 0;
+    for (const { place, items } of [...all].sort((a, b) => a.place - b.place)) {
+      before.set(place, order);
+      order += items.length;
+    }
+    return all.flatMap(({ place, items }) => items.map((item, index) => ({ ...item, order: (before.get(place) ?? 0) + index })));
   }
 
   /** Tickets that lose their assignee, for the owner to see. */
@@ -154,7 +173,7 @@ export class TakeoverPlan implements Names {
     return newId(this.origin.seed, kind, id);
   }
 
-  private columnId(id: string): string {
+  columnId(id: string): string {
     return `c${newId(this.origin.seed, 'column', id).replaceAll('-', '').slice(0, 24)}`;
   }
 
@@ -219,19 +238,46 @@ export class TakeoverPlan implements Names {
     ];
   }
 
+  /** What the first entry contains. */
+  startTexts(): Record<string, string> {
+    const { name, description } = this.source.project;
+    return {
+      name, description, [ORIGIN]: JSON.stringify(this.origin),
+      ...Object.fromEntries(this.columns().map(({ id, title }) => [titleField(id), title])),
+      ...Object.fromEntries(this.columns().map(({ id, instruction }) => [instructionField(id), instruction ?? ''])),
+    };
+  }
+
+  /** The board after the release. `items` with their files: the board names each block of them. */
+  boardOf(items: readonly PlannedItem[], owner: PublicKeys): BoardState {
+    const pending = items.map(({ kind, objectId, parentId, texts, values, file, order = 0 }): Change => ({
+      kind, objectId, ...(parentId === undefined ? {} : { parentId }), ...(kind === 'ticket.delete' ? {} : { content: { ...texts, ...values, order } }),
+      ...(file === undefined ? {} : { file: { seq: 1, epoch: 1, length: file.length, blocks: Array.from({ length: blocksFor(file.length) }, () => 'x'.repeat(BLOCK_ID)) } }),
+    }));
+    const mark = { seq: 1, hash: 'x'.repeat(64), time: Date.now(), author: 'x'.repeat(64) };
+    return releaseTakeover({ ...emptyBoard(this.source.project.id, owner), columns: this.columns().map(({ id }) => id), texts: this.startTexts(), pending }, mark);
+  }
+
+  /** After a restored backup the owner has to be able to write the whole board down. */
+  isTooLarge(board: BoardState): boolean {
+    return isFull({ ...board, tickets: new Map(), texts: {}, usedIds: new Set() }, board, [{ kind: 'ticket.create', objectId: '' }]);
+  }
+
   // ---- Comparison ----
 
   /** Everything in which the new project differs from what it should be, except the content of files. */
   differences(project: Project): Message[] {
     const { state } = project;
     const { name, description } = this.source.project;
-    const text = (field: string): string => project.text(state.sealed[field], 'project', project.id, field);
+    const text = (field: string): string => textOf(state.texts[field]);
     const missing = this.origin.tickets.filter((id) => !this.known.has(id));
     const attachments = new Set(this.source.tickets.flatMap(attachmentIds));
+    const comments = new Set(this.source.tickets.flatMap(commentIds));
     const expected = new Set([...this.known].map((id) => this.ticketId(id)));
     return [
       ...missing.map((id) => message('The server no longer shows ticket {id}, which was there before the start', { id })),
       ...(this.origin.attachments ?? []).filter((id) => !attachments.has(id)).map((id) => message('The server no longer shows the draft, screenshot or process diagram {id}, which was there before the start', { id })),
+      ...(this.origin.comments ?? []).filter((id) => !comments.has(id)).map((id) => message('The server no longer shows the comment {id}, which was there before the start', { id })),
       ...(text('name') === name && text('description') === description ? [] : [message('Name or description of the project differs')]),
       ...(isSameColumns(state.columns, text, this.columns()) ? [] : [message('The columns or their instructions differ')]),
       ...[...state.tickets.keys()].filter((id) => !expected.has(id)).map((id) => message('The new project contains the additional ticket {id}', { id })),
@@ -247,13 +293,13 @@ export class TakeoverPlan implements Names {
     const wrong: string[] = [];
     const compare = (what: string, isEqual: boolean): void => { if (!isEqual) wrong.push(what); };
     const { [ORIGIN]: origin = '', ...texts } = created.texts ?? {};
-    for (const field of ['title', 'description', 'blockedReason', HISTORY]) compare(field, project.text(taken.sealed[field], 'ticket', taken.id, field) === (texts[field] ?? ''));
+    for (const field of ['title', 'description', 'blockedReason', HISTORY]) compare(field, textOf(taken.texts[field]) === (texts[field] ?? ''));
     const sorted = (value: unknown): string => JSON.stringify(Array.isArray(value) ? [...value as string[]].sort() : value);
     for (const [field, value] of Object.entries(created.values ?? {})) {
       if (field !== 'assignee') compare(field, sorted(taken[field as keyof BoardTicket]) === sorted(value));
     }
 
-    const given = originOfTicket(project, taken);
+    const given = originOfTicket(taken);
     // Whether the assignment was kept was decided when the ticket was written; the members can be others since
     const withoutKept = (each: TicketOrigin | null): string => JSON.stringify(each, (key, value: unknown) => (key === 'kept' ? undefined : value));
     compare('original author and times', withoutKept(given) === withoutKept(JSON.parse(origin) as TicketOrigin));
@@ -262,8 +308,8 @@ export class TakeoverPlan implements Names {
 
     compare('deletion', (taken.deleted !== null) === (ticket.deletion !== null));
     const comments = rest.filter(({ kind }) => kind === 'comment.create').map(({ objectId, texts: written }) => [objectId, written?.['body'], written?.[ORIGIN]]);
-    compare('comments', JSON.stringify(comments) === JSON.stringify(taken.comments.map((each) => [each.id, project.text(each.body, 'comment', each.id, 'body'), project.text(each.origin, 'comment', each.id, ORIGIN)])));
-    wrong.push(...attachmentDifferences(project, taken, rest));
+    compare('comments', JSON.stringify(comments) === JSON.stringify(taken.comments.map((each) => [each.id, textOf(each.body), textOf(each.origin)])));
+    wrong.push(...attachmentDifferences(taken, rest));
     return wrong.length === 0 ? [] : [message('Ticket {id} "{title}" differs in: {fields}', { id, title, fields: wrong })];
   }
 }
@@ -272,32 +318,28 @@ export class TakeoverPlan implements Names {
 export const isSameColumns = (present: readonly string[], text: (field: string) => string, wanted: readonly ColumnDef[]): boolean =>
   JSON.stringify(present.map((id) => [id, text(titleField(id)), text(instructionField(id))])) === JSON.stringify(wanted.map(({ id, title, instruction = '' }) => [id, title, instruction]));
 
-/** Agent whose open tickets already hold a group in the new project. */
+/** Agent whose open tickets already hold a group in the new project. Deleted ones have no assignee. */
 export function holderOf({ state }: Project, group: string): string | undefined {
   const { last: finished } = boundsOf(state);
-  return [...state.tickets.values()].find((ticket) => ticket.group === group && ticket.assignee !== null && ticket.deleted === null && ticket.column !== finished)?.assignee ?? undefined;
+  // Nothing of a running takeover is on the board yet
+  const written = state.pending.flatMap(({ kind, content }) => (kind === 'ticket.create' && content?.['group'] === group && content['column'] !== finished ? [content['assignee']] : []));
+  return written.find((assignee) => typeof assignee === 'string');
 }
 
 // ---- Reading what is written next to taken over content ----
 
 export function originOfProject(project: Project): ProjectOrigin {
-  const origin = parse(project.text(project.state.sealed[ORIGIN], 'project', project.id, ORIGIN)) as ProjectOrigin | null;
+  const origin = readOrigin(project.state.texts[ORIGIN]) as ProjectOrigin | null;
   if (origin === null) throw new Error('The start of this takeover cannot be read. Reject it and start again');
   return origin;
 }
 
-export function originOfTicket(project: Project, ticket: BoardTicket): TicketOrigin | null {
-  return parse(project.text(ticket.sealed[ORIGIN], 'ticket', ticket.id, ORIGIN)) as TicketOrigin | null;
-}
+export const originOfTicket = ({ texts }: BoardTicket): TicketOrigin | null => readOrigin(texts[ORIGIN]) as TicketOrigin | null;
 
 /** Empty if the ticket was not taken over, or had no changes. */
-export function historyOf(project: Project, ticket: BoardTicket): EarlierChange[] {
-  return (parse(project.text(ticket.sealed[HISTORY], 'ticket', ticket.id, HISTORY)) as EarlierChange[] | null) ?? [];
-}
+export const historyOf = ({ texts }: BoardTicket): EarlierChange[] => (readOrigin(texts[HISTORY]) as EarlierChange[] | null) ?? [];
 
-export function originOfComment(project: Project, comment: BoardTicket['comments'][number]): CommentOrigin | null {
-  return parse(project.text(comment.origin, 'comment', comment.id, ORIGIN)) as CommentOrigin | null;
-}
+export const originOfComment = ({ origin }: BoardTicket['comments'][number]): CommentOrigin | null => readOrigin(origin) as CommentOrigin | null;
 
 /** Where nothing but a comment can hold the earlier changes. */
 export function describeHistory(changes: readonly EarlierChange[]): string {

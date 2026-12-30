@@ -1,4 +1,4 @@
-import type { Member } from '../../src/e2e/membership.js';
+import type { Member } from '../../src/e2e/entry.js';
 import { isSigned, keyId, parsePublicKeys, type PublicKeys, type Signature } from '../../src/e2e/keys.js';
 import type { Store } from './store.js';
 

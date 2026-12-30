@@ -10,14 +10,13 @@ import { graphql } from 'graphql';
 import { useServer } from 'graphql-ws/lib/use/ws';
 import { WebSocketServer } from 'ws';
 import type { AgentboardDB } from '../../src/db/database.js';
-import { reopenColumn } from '../../src/columns.js';
-import { BoardRuleError, boundsOf, unfinishedDependencies, type BoardState, type BoardTicket } from '../../src/e2e/board.js';
-import type { ChainEntry, ChainHead } from '../../src/e2e/chain.js';
+import { BoardRuleError } from '../../src/e2e/board.js';
+import type { ChainHead, Entry } from '../../src/e2e/entry.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { EVENTS, pubsub } from '../../src/graphql/pubsub.js';
 import { createResolvers, type GraphqlContext } from '../../src/graphql/resolvers.js';
 import { typeDefs } from '../../src/graphql/schema.js';
-import { DEFAULT_COLUMNS, type AgentPublic, type BoardEvent } from '../../src/types.js';
+import { DEFAULT_COLUMNS, type AgentPublic, type BoardEvent, type Comment, type Ticket } from '../../src/types.js';
 import { ValidationError } from '../../src/services/errors.js';
 import { ServerError } from './api.js';
 import { reasonOf } from './connection.js';
@@ -34,10 +33,11 @@ import type { OwnerDoor } from './owner.js';
 import { START } from './package.js';
 import { Invitation } from './pairing.js';
 import { Previews } from './previews.js';
-import { TamperError, type NewTicket, type Project, type Workspace } from './project.js';
+import { TamperError, type Project, type Workspace } from './project.js';
 import type { Identity } from './store.js';
-import { activityViews, agentOf, commentViews, deletedTicketViews, projectView, revisionViews, ticketView, ticketViews } from './view.js';
-import { ConflictError } from './expected.js';
+import { activityViews, agentOf, changeOf, commentViews, deletedTicketViews, projectView, refusedViews, revisionViews, ticketView, ticketViews } from './view.js';
+import { checkProject, ConflictError, withProjectVersion, withVersion } from './expected.js';
+import { createOnce } from './repeated.js';
 import { takeOverRoutes, TakeOverRuns } from './take-over-runs.js';
 import { PlainOperations } from './plain-operations.js';
 import { ticketRoutes } from './ticket-routes.js';
@@ -98,7 +98,7 @@ export class LocalUi {
   private problem: string | null = null;
 
   constructor(private readonly door: Door, private readonly files: UiFiles) {
-    const schema = makeExecutableSchema({ typeDefs, resolvers: createResolvers(this.data()) as IResolvers });
+    const schema = makeExecutableSchema({ typeDefs, resolvers: createResolvers(this.data(), (ticket) => this.commentsOf(ticket)) as IResolvers });
     this.server = createServer(this.routes(schema));
     this.sockets = new WebSocketServer({ server: this.server, path: '/graphql', verifyClient: ({ req }: { req: IncomingMessage }): boolean => this.isAllowed(req) });
     this.second.on('request', (req, res) => { this.server.emit('request', req, res); });
@@ -226,7 +226,7 @@ export class LocalUi {
   }
 
   /** Decrypted events for the browser, in the same form as the server sends them for plain projects. */
-  private publish(project: Project, entry: ChainEntry): void {
+  private publish(project: Project, entry: Entry): void {
     const projectId = project.id;
     for (const activity of activityViews(project, entry)) {
       const ticket = activity.ticketId === null ? undefined : project.state.tickets.get(activity.ticketId);
@@ -234,15 +234,16 @@ export class LocalUi {
       if (ticket === undefined) continue;
       const view = ticketView(project, ticket);
       if (activity.action === 'comment_added') {
-        const id = entry.changes.find((change) => change.kind === 'comment.create' && change.parentId === ticket.id)?.objectId;
+        const id = changeOf(project, entry, activity)?.objectId;
         pubsub.publish(EVENTS.COMMENT_ADDED, { commentAdded: commentViews(project, ticket).find((comment) => comment.id === id), projectId });
       } else if (activity.action === 'ticket_deleted') pubsub.publish(EVENTS.TICKET_DELETED, { ticketDeleted: view, projectId });
       else if (activity.action === 'ticket_created' || activity.action === 'ticket_restored') pubsub.publish(EVENTS.TICKET_CREATED, { ticketCreated: view, projectId });
       else if (activity.action === 'ticket_moved') pubsub.publish(EVENTS.TICKET_MOVED, { ticketMoved: view, projectId });
       else pubsub.publish(EVENTS.TICKET_UPDATED, { ticketUpdated: view, projectId });
     }
-    if (entry.changes.some((change) => /^(project|takeover)\./.test(change.kind)) && !project.state.purged) pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: projectView(project) });
-    if (entry.changes.some((change) => change.kind === 'members.update')) pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: this.agents()[0] ?? { id: '', name: '', createdAt: '' } });
+    const { admin } = entry;
+    if ((admin?.project !== undefined || admin?.takeover !== undefined || admin?.close !== undefined || project.changesAt(entry.seq).some((change) => change.kind.startsWith('project.'))) && !project.state.purged) pubsub.publish(EVENTS.PROJECT_CHANGED, { projectChanged: projectView(project) });
+    if (admin?.access !== undefined) pubsub.publish(EVENTS.AGENT_CHANGED, { agentChanged: this.agents()[0] ?? { id: '', name: '', createdAt: '' } });
     for (const event of this.boardEvents(project, entry)) pubsub.publish(EVENTS.BOARD_EVENT_ADDED, { boardEventAdded: this.addEvent(event) });
   }
 
@@ -252,7 +253,7 @@ export class LocalUi {
     return numbered;
   }
 
-  private boardEvents(project: Project, entry: ChainEntry): BoardEvent[] {
+  private boardEvents(project: Project, entry: Entry): BoardEvent[] {
     if (project.state.purged) return [];
     const { name, columns } = projectView(project);
     return activityViews(project, entry).map(({ action, ticketId, agentId, timestamp, details }) => {
@@ -271,8 +272,8 @@ export class LocalUi {
     for (const { state } of this.known) {
       for (const { agentId, name, computer } of state.authors.values()) {
         if (agentId === null || computer === true) continue;
-        const isActive = state.list?.members.some((member) => member.agentId === agentId) === true || found.get(agentId)?.deactivatedAt === null;
-        found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: isActive ? null : new Date(state.list === null ? 0 : state.createdAt).toISOString() });
+        const isActive = state.members.some((member) => member.agentId === agentId) || found.get(agentId)?.deactivatedAt === null;
+        found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: isActive ? null : new Date(state.createdAt).toISOString() });
       }
     }
     for (const { agentId, name } of this.workspace.preparedAgents()) if (found.get(agentId)?.deactivatedAt !== null) found.set(agentId, { id: agentId, name, createdAt: '', deactivatedAt: null });
@@ -289,7 +290,7 @@ export class LocalUi {
   /** The part of the database the resolvers of the server read. */
   private data(): AgentboardDB {
     const find = (id: string): Project | undefined => this.projects.find((project) => project.id === id);
-    const source: Pick<AgentboardDB, 'getAllProjects' | 'getProject' | 'getAllAgents' | 'getAgentById' | 'getTicketsByProject' | 'getCommentsByTicket'> = {
+    const source: Pick<AgentboardDB, 'getAllProjects' | 'getProject' | 'getAllAgents' | 'getAgentById' | 'getTicketsByProject'> = {
       getAllProjects: () => this.projects.map(projectView),
       getProject: (id) => { const project = find(id); return project === undefined ? undefined : projectView(project); },
       getAllAgents: () => this.agents(),
@@ -299,12 +300,15 @@ export class LocalUi {
         const data = project === undefined ? [] : ticketViews(project);
         return { data, total: data.length, page: 1, per_page: data.length, total_pages: 1 };
       },
-      getCommentsByTicket: (id) => this.projects.flatMap((project) => {
-        const ticket = project.state.tickets.get(id);
-        return ticket === undefined ? [] : commentViews(project, ticket);
-      }),
     };
     return source as AgentboardDB;
+  }
+
+  /** A member can choose the id of its ticket, so another project may have the same one. */
+  private commentsOf({ id, projectId }: Pick<Ticket, 'id' | 'projectId'>): Comment[] {
+    const project = this.projects.find((each) => each.id === projectId);
+    const ticket = project?.state.tickets.get(id);
+    return project === undefined || ticket === undefined ? [] : commentViews(project, ticket);
   }
 
   // ---- HTTP ----
@@ -352,7 +356,7 @@ export class LocalUi {
       res.type('html').send(html
         .replace('<head>', '<head>\n  <script src="/access.js"></script>')
         .replace('</head>', '  <link rel="stylesheet" href="/local.css">\n</head>')
-        .replace('</body>', '  <script src="/local.js"></script>\n  <script src="/edit-ticket.js"></script>\n  <script src="/take-over.js"></script>\n</body>'));
+        .replace('</body>', '  <script src="/local.js"></script>\n  <script src="/edit-ticket.js"></script>\n  <script src="/uncounted.js"></script>\n  <script src="/take-over.js"></script>\n</body>'));
     };
     app.get('/login.html', (_req, res) => { res.type('text').send(CLOSED); });
     app.get(['/protect', '/new-keys', '/join-keys'], (_req, res) => { res.sendFile(path.join(this.files.local, 'door.html')); });
@@ -369,52 +373,41 @@ export class LocalUi {
       if (project === undefined) throw new BoardRuleError('not_found', 'Project not found');
       return project;
     };
+    /** For everything about the content. */
+    const readable = (req: Request): Project => {
+      const project = find(req);
+      project.requireKnownRules();
+      return project;
+    };
     const ticket = (req: Request): [Project, ReturnType<Project['requireTicket']>] => {
       const project = find(req);
       return [project, project.requireTicket(String(req.params['ticketId']))];
     };
     const base = '/api/projects/:id';
-    app.get('/api/projects', this.answer(() => this.projects.map(projectView)));
+    const show = (project: Project): object => withProjectVersion(project, projectView(project));
+    app.get('/api/projects', this.answer(() => this.projects.map(show)));
     app.post('/api/projects', this.answer(async (req) => {
       const { name, description } = req.body as { name?: string; description?: string };
-      const project = await this.workspace.create(name ?? '', description ?? '', DEFAULT_COLUMNS);
+      const { project, isRepeated } = await createOnce(this.workspace, new PlainOperations(this.workspace.store), req.body as Record<string, unknown>, (ids) => this.workspace.create(name ?? '', description ?? '', DEFAULT_COLUMNS, [], undefined, ids));
+      if (!this.followed.has(project.id)) for (const entry of project.entries) this.publish(project, entry);
       this.follow(project);
-      for (const entry of project.entries) this.publish(project, entry);
-      return projectView(project);
+      return { ...show(project), ...(isRepeated ? { repeated: true } : {}) };
     }));
-    app.get(base, this.answer((req) => projectView(find(req))));
-    app.delete(base, this.answer((req) => find(req).delete()));
-    ticketRoutes(app, base, (work) => this.answer(work), find, ticket, () => new PlainOperations(this.workspace.store));
+    app.get(base, this.answer((req) => show(find(req))));
+    app.delete(base, this.answer((req) => { const project = find(req); return project.delete(checkProject(project, (req.body as { expected_version?: string }).expected_version)); }));
+    ticketRoutes(app, base, (work) => this.answer(work), readable, ticket, () => new PlainOperations(this.workspace.store));
+    app.get(`${base}/uncounted`, this.answer((req) => refusedViews(find(req))));
     app.get(`${base}/activity`, this.answer((req) => { const project = find(req); return project.entries.flatMap((entry) => activityViews(project, entry)).reverse(); }));
 
-    app.get(`${base}/tickets`, this.answer((req) => {
-      const data = ticketViews(find(req));
-      return { data, total: data.length, page: 1, per_page: data.length, total_pages: 1 };
-    }));
-    app.post(`${base}/tickets`, this.answer(async (req) => {
-      const project = find(req);
-      const { title, description, column, priority } = req.body as NewTicket;
-      return ticketView(project, project.requireTicket(await project.createTicket({ title, description, column, priority })));
-    }));
     app.get(`${base}/tickets/:ticketId/comments`, this.answer((req) => commentViews(...ticket(req))));
-    app.post(`${base}/tickets/:ticketId/comments`, this.answer((req) => { const [project, { id }] = ticket(req); return project.addComment(id, (req.body as { body?: string }).body ?? ''); }));
     app.get(`${base}/tickets/:ticketId/revisions`, this.answer((req) => revisionViews(...ticket(req))));
     attachmentRoutes(app, `${base}/tickets/:ticketId`, this.previews, (work) => this.answer(work), ticket);
-    const moveTo = (pick: (state: BoardState, ticket: BoardTicket) => string): express.RequestHandler => this.answer(async (req) => {
-      const [project, found] = ticket(req);
-      const { id } = found;
-      await project.updateTicket(id, { column: pick(project.state, found) });
-      return ticketView(project, project.requireTicket(id));
-    });
-    app.post(`${base}/tickets/:ticketId/close`, moveTo((state) => boundsOf(state).last));
-    app.post(`${base}/tickets/:ticketId/open`, moveTo((state, found) => reopenColumn(state.columns, unfinishedDependencies(state, found).length > 0)));
-
-    app.get(`${base}/trash`, this.answer((req) => deletedTicketViews(find(req))));
+    app.get(`${base}/trash`, this.answer((req) => { const project = readable(req); return deletedTicketViews(project).map((view) => withVersion(project, view)); }));
     app.get(`${base}/trash/:ticketId`, this.answer((req) => {
-      const project = find(req);
+      const project = readable(req);
       const deleted = project.state.tickets.get(String(req.params['ticketId']));
       if (!deleted?.deleted) throw new BoardRuleError('not_found', 'Deleted ticket not found');
-      return { ticket: ticketView(project, deleted), comments: commentViews(project, deleted), revisions: revisionViews(project, deleted), ...attachmentTitles(project, deleted) };
+      return { ticket: withVersion(project, ticketView(project, deleted)), comments: commentViews(project, deleted), revisions: revisionViews(project, deleted), ...attachmentTitles(deleted) };
     }));
     app.post(`${base}/trash/:ticketId/restore`, this.answer((req) => find(req).restoreTicket(String(req.params['ticketId']))));
     app.delete(`${base}/trash/:ticketId`, this.answer((req) => find(req).purgeTicket(String(req.params['ticketId']), deletionOf(req))));
@@ -425,7 +418,7 @@ export class LocalUi {
       return this.projects.flatMap((project) => {
         const { name, columns } = projectView(project);
         return ticketViews(project).filter((view) => view.id.includes(wanted) || view.title.toLowerCase().includes(wanted))
-          .map((view) => ({ ...view, projectName: name, columnTitle: columns.find((column) => column.id === view.column)?.title ?? view.column }));
+          .map((view) => ({ ...withVersion(project, view), projectName: name, columnTitle: columns.find((column) => column.id === view.column)?.title ?? view.column }));
       }).slice(0, 20);
     }));
     app.get('/api/notifications', this.answer((req) => {
@@ -479,7 +472,7 @@ export class LocalUi {
     app.post('/api/admin/key', this.answer((req) => this.workspace.api.request('POST', '/api/admin/key', { new_key: (req.body as { new_key?: unknown }).new_key }, { 'X-Admin-Key': String(req.headers['x-admin-key'] ?? '') })));
     app.delete('/api/trash/:id', this.answer((req) => purgeProject(this.workspace, deleted(req), deletionOf(req), (req.body as { accept_only_here?: string }).accept_only_here)));
 
-    app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? null, outdated: this.workspace.outdated })));
+    app.get('/api/local/status', this.answer(() => ({ server: this.workspace.identity.server, problem: this.problem ?? [...this.workspace.problems.values()][0]?.message ?? this.projects.find(({ isOutdated, state }) => !isOutdated && state.stuck !== null)?.state.stuck ?? null, outdated: this.workspace.outdated })));
     app.get('/api/local/server-agents', this.answer(() => this.invitable()));
     const invitations = ['/api/local/invitations', `${RESTORE_ROUTES}/invitations`];
     app.post(invitations, this.answer(async (req) => {

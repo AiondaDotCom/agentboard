@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request } from 'express';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { TamperError, Workspace, type Project } from '../src/project.js';
 import { format, MessageError } from '../src/message.js';
+import { AllowPlain } from '../src/allow-plain.js';
 import { TakeOver } from '../src/take-over.js';
 import { blockers, inParts } from '../src/take-over-plan.js';
 import { commentViews, deletedTicketViews, projectView, revisionViews, ticketViews } from '../src/view.js';
@@ -168,7 +169,7 @@ describe('taking over a project', () => {
     fill();
     await takeOver(owner, dialog(/Which agents/)).run();
     const project = await taken();
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
     expect(ticketViews(project).every(({ assigneeId }) => assigneeId === null)).toBe(true);
     // With no member left, nobody has to be asked about the group
     expect(shown.some((text) => text.includes('Who keeps it?'))).toBe(false);
@@ -200,10 +201,10 @@ describe('taking over a project', () => {
     await takeOver(owner, dialog(/Release/)).run();
     const project = await taken();
     const theirs = await agent.open(project.id);
-    for (const kind of ['takeover.release', 'takeover.reject'] as const) await expect(theirs.addTakenOver([{ kind, objectId: project.id }])).rejects.toThrow(/Only the owner/);
-    const [ticket] = ticketViews(project);
-    await expect(theirs.addComment(ticket?.id ?? '', 'Hi')).rejects.toThrow(/still being taken over/);
-    await expect(project.addComment(ticket?.id ?? '', 'Hi')).rejects.toThrow(/still being taken over/);
+    for (const end of [theirs.releaseTakeover(theirs.state.head), theirs.rejectTakeover(theirs.state.head)]) await expect(end).rejects.toThrow(/Only the owner/);
+    const ticket = project.state.pending.find(({ kind }) => kind === 'ticket.create')?.objectId ?? '';
+    await expect(theirs.addComment(ticket, 'Hi')).rejects.toThrow(/still being taken over/);
+    await expect(project.addComment(ticket, 'Hi')).rejects.toThrow(/still being taken over/);
     expect(project.state.takeover?.status).toBe('running');
     // The server does not let an agent read the old project this way either
     await expect(agent.api.call('GET', `/takeovers/${old.id}`)).rejects.toMatchObject({ status: 403 });
@@ -211,7 +212,7 @@ describe('taking over a project', () => {
 });
 
 describe('an agent with two keys', () => {
-  const given = async (): Promise<string | undefined> => (await taken()).state.list?.members.map(({ name }) => name).join();
+  const given = async (): Promise<string | undefined> => (await taken()).state.members.map(({ name }) => name).join();
   const pairAgain = async (projects: string[]): Promise<void> => {
     const { publicKeys: keys } = server.foreignKeys();
     const known = owner.prepared.list().find(({ agentId }) => agentId === ids.hermes);
@@ -257,7 +258,7 @@ describe('an interrupted takeover', () => {
   it('continues after a failure at every step without duplicates', async () => {
     const { top = '' } = fill();
     // Enough for the comments of one ticket to end up in several entries
-    for (let index = 0; index < 32; index++) server.service.createComment(old.id, top, ids.hermes, `Comment ${String(index)}`);
+    for (let index = 0; index < 332; index++) server.service.createComment(old.id, top, ids.hermes, `Comment ${String(index)}`);
     const { e2e } = server.service;
     const append = e2e.append.bind(e2e);
     let failures = 0;
@@ -279,9 +280,11 @@ describe('an interrupted takeover', () => {
     // Start, transfer and release, each of them once
     expect(failures).toBeGreaterThanOrEqual(6);
     const project = await taken();
+    // The server cannot tell from the size what an entry is about, or where the transfer was interrupted
+    expect(new Set(project.entries.slice(1, -1).map(({ blocks }) => blocks.length)).size).toBe(1);
     expect(ticketViews(project)).toHaveLength(5);
     expect(deletedTicketViews(project)).toHaveLength(1);
-    expect([...project.state.tickets.values()].reduce((sum, ticket) => sum + ticket.comments.length, 0)).toBe(35);
+    expect([...project.state.tickets.values()].reduce((sum, ticket) => sum + ticket.comments.length, 0)).toBe(335);
     expect(server.service.e2e.list('person')).toHaveLength(2);
   });
 
@@ -340,7 +343,7 @@ describe('an interrupted takeover', () => {
     vi.restoreAllMocks();
     const second = await server.owner();
     const results = await Promise.allSettled([takeOver().run(), takeOver(second).run()]);
-    for (const result of results) if (result.status === 'rejected') expect((result.reason as Error).message).toMatch(/Continue the takeover|No takeover is running/);
+    for (const result of results) if (result.status === 'rejected') expect((result.reason as Error).message).toMatch(/Continue the takeover|No takeover is running|already ended/);
     await takeOver().run();
     const project = await taken();
     expect(project.state.takeover?.status).toBe('released');
@@ -352,7 +355,7 @@ describe('an interrupted takeover', () => {
     fill();
     await takeOver(owner, dialog(/Release/)).run();
     const project = await taken();
-    await project.setMembers(project.state.list?.members.filter(({ agentId }) => agentId !== ids.hermes) ?? []);
+    await project.setMembers(project.state.members.filter(({ agentId }) => agentId !== ids.hermes));
     await takeOver().run();
     expect((await taken()).state.takeover?.status).toBe('released');
     expect(byTitle(project)['Top']?.assigneeId).toBeNull();
@@ -416,8 +419,8 @@ describe('a server that cheats', () => {
   it('is noticed when it did not keep the content of the new project', async () => {
     fill();
     server.tamper = (req, answer): unknown => {
-      const { entries } = answer as { entries?: { contents: unknown[] }[] };
-      if (req.path.endsWith('/entries') && req.query['after'] === '0' && entries?.[1] !== undefined) entries[1].contents[0] = null;
+      const { entries } = answer as { entries?: { blocks: unknown[] }[] };
+      if (req.path.endsWith('/entries') && req.query['after'] === '0' && entries?.[1] !== undefined) entries[1].blocks[0] = null;
       return answer;
     };
     await expect(takeOver().run()).rejects.toThrow(TamperError);
@@ -449,6 +452,52 @@ describe('deleting the old project', () => {
     expect(() => server.service.getProject(old.id)).toThrow(/not found/);
     await takeOver().run();
     expect(shown.at(-1)).toContain('was deleted for good');
+  });
+
+  it('leaves its name and id on no computer, and nothing takes its place', async () => {
+    fill();
+    const name = 'Old project';
+    const agent = async (): Promise<Workspace> => { const store = server.store('Hermes'); const workspace = new Workspace(store.requireIdentity(), store); await workspace.directory.load(); return workspace; };
+    const leftOn = (computer: string): string[] => fs.readdirSync(path.join(server.directory, computer)).filter((file) => fs.statSync(path.join(server.directory, computer, file)).isFile())
+      .filter((file) => { const text = fs.readFileSync(path.join(server.directory, computer, file), 'utf8'); return file === 'directory.json' ? text.includes(name) : text.includes(name) || text.includes(old.id); });
+    await owner.directory.sign({ [old.id]: 'plain' }, { [old.id]: name });
+    const { directory } = await agent();
+    await directory.created(old.id, name);
+    await directory.allow({ id: old.id, name });
+    await directory.choose({ id: old.id, name: `${name} 2` });
+    await directory.seen([{ id: old.id, name: `${name} 3` }]);
+    // As after a change of the owner's keys
+    for (const computer of ['owner', 'Hermes']) server.store(computer).write('former-plain.json', { [old.id]: [name], 'project-of-somebody': ['Other'] });
+    expect(leftOn('Hermes')).toEqual(['directory.json', 'former-plain.json', 'plain-projects.json']);
+    expect(directory.isPlain(old.id)).toBe(true);
+    await takeOver().run();
+    expect(server.service.directory.read().directory?.projects[old.id]).toBe('plain');
+
+    // The program ends before it has signed this. The next one makes up for it
+    vi.spyOn(owner, 'signDirectory').mockResolvedValueOnce();
+    await takeOver().deleteSource(() => Promise.resolve(ADMIN_KEY));
+    vi.restoreAllMocks();
+    owner = await server.owner();
+    await owner.refresh();
+    const signed = server.service.directory.read().directory;
+    expect(signed?.projects[old.id]).toBe('deleted');
+    expect(JSON.stringify(signed)).not.toContain(name);
+
+    const hermes = await agent();
+    for (const computer of ['owner', 'Hermes']) {
+      expect(leftOn(computer)).toEqual([]);
+      expect(server.store(computer).read('former-plain.json')).toEqual({ 'project-of-somebody': ['Other'] });
+    }
+    // The server shows something under the same id
+    for (const known of [owner.directory, hermes.directory]) {
+      await known.seen([{ id: old.id, name }]);
+      expect([known.isPlain(old.id), known.isEncrypted(old.id), known.isDeleted(old.id)]).toEqual([false, false, true]);
+      expect(known.reason(old.id)).toMatch(/deleted it for good.*Nothing was sent/);
+      expect(Object.keys(known.formerPlain())).toEqual(['project-of-somebody']);
+    }
+    expect(leftOn('Hermes')).toEqual([]);
+    await expect(owner.directory.sign({ [old.id]: 'plain' }, { [old.id]: name })).rejects.toThrow(/cannot come back/);
+    await expect(new AllowPlain(hermes, dialog()).run(old.id)).rejects.toThrow(/deleted for good/);
   });
 
   it('is decided once, also when the answer gets lost', async () => {

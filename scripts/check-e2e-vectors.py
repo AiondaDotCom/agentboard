@@ -44,51 +44,59 @@ for who in ('owner', 'agent'):
     check(f'{who}: key id', digest('key-id', pub) == V[who + 'Id'])
     check(f'{who}: public keys', raw(Ed25519PrivateKey.from_private_bytes(b64(sec['ed25519']))) == b64(pub['ed25519']) and raw(X25519PrivateKey.from_private_bytes(b64(sec['x25519']))) == b64(pub['x25519']))
 
-e = V['envelope']; context = {'v': 1, **V['field'], 'epoch': e['epoch'], 'version': e['version'], 'author': e['author']}
-key = hkdf(b64(V['projectKey']), b64(e['salt']), encode('envelope-key', None))
-check('envelope: text', AESGCM(key).decrypt(b64(e['nonce']), b64(e['ct']), encode('envelope', context)).decode() == V['text'])
-ed(V['agent']['publicKeys'], e['sig'], 'envelope', {**context, 'salt': e['salt'], 'nonce': e['nonce'], 'ct': e['ct']}); check('envelope: signature', True)
-check('envelope: hash', digest('envelope-hash', e) == V['envelopeHash'])
 check('wrapped key: hash', digest('wrapped-key-hash', V['wrapped']) == V['wrappedHash'])
-unsigned = without(V['list'], 'sig')
-ed(V['owner']['publicKeys'], V['list']['sig'], 'member-list', unsigned); check('member list: signature', True)
-check('member list: hash', digest('member-list-hash', {'list': unsigned, 'sig': V['list']['sig']}) == V['listHash'])
-check('member list: names the wrapped key', V['list']['keys'] == {'1/' + V['agentId']: V['wrappedHash']})
-o = V['plain']['opening']
-check('readable value', digest('plain-value', {**V['plain']['context'], 'salt': b64(o['salt']), 'value': o['value']}) == V['plain']['commitment'])
-entry = without(V['entry'], 'sig'); entry['changes'] = [{'refers': None, 'parentId': None, **c} for c in entry['changes']]
-ed(V['agent']['publicKeys'], V['entry']['sig'], 'chain-entry', entry); check('chain entry: signature', True)
-check('chain entry: hash', digest('chain-entry-hash', {'entry': entry, 'sig': V['entry']['sig']}) == V['entryHash'])
 o = V['ownerChange']; statement = {'owner': o['afterId'], 'former': [o['beforeId']]}
 check('owner change: key ids', [digest('key-id', o[name]) for name in ('before', 'after')] == [o['beforeId'], o['afterId']])
 ed(o['after'], o['line']['sig'], 'owner-line', statement); check('owner line: signature of the new key', o['line']['former'] == [o['before']])
 ed(o['before'], o['approval'], 'owner-change', statement); check('owner change: approval of the old key', True)
-unsigned = without(o['list'], 'sig')
-ed(o['after'], o['list']['sig'], 'member-list', unsigned); check('member list with a computer: signature', unsigned['members'][0]['computer'] is True)
-check('member list with a computer: hash', digest('member-list-hash', {'list': unsigned, 'sig': o['list']['sig']}) == o['listHash'])
-check('member list: all project keys for the new owner', sorted(o['list']['keys']) == [f"{epoch}/{o['afterId']}" for epoch in (1, 2)])
-entry = without(o['entry'], 'sig'); entry['changes'] = [{'refers': None, 'parentId': None, 'sealed': {}, 'plain': {}, **c} for c in entry['changes']]
-ed(o['after'], o['entry']['sig'], 'chain-entry', entry); check('owner change: signature of the entry', True)
-check('owner change: hash of the entry', digest('chain-entry-hash', {'entry': entry, 'sig': o['entry']['sig']}) == o['entryHash'])
-entry = without(V['deleteSource'], 'sig'); entry['changes'] = [{'refers': None, 'parentId': None, 'sealed': {}, 'plain': {}, **c} for c in entry['changes']]
-ed(V['owner']['publicKeys'], V['deleteSource']['sig'], 'chain-entry', entry); check('deleting the readable project: signature', True)
-check('deleting the readable project: hash', digest('chain-entry-hash', {'entry': entry, 'sig': V['deleteSource']['sig']}) == V['deleteSourceHash'])
-def signed_change(c):
-    c = {'refers': None, 'parentId': None, 'sealed': {}, 'plain': {}, **c}
-    if 'closing' in c:
-        closing = c['closing']
-        c['closing'] = {**closing, 'lost': [{'file': None, **part} for part in closing['lost']], 'purges': [{'entry': signed_entry(order), 'sig': order['sig']} for order in closing['purges']]}
-    return c
-def signed_entry(e): return {**without(e, 'sig'), 'changes': [signed_change(c) for c in e['changes']]}
-O = V['ownerChangeLost']; entry = signed_entry(O['entry'])
-ed(O['after'], O['entry']['sig'], 'chain-entry', entry); check('owner change with a lost project key: signature', entry['changes'][0]['epochs'] == [1])
-check('owner change with a lost project key: hash', digest('chain-entry-hash', {'entry': entry, 'sig': O['entry']['sig']}) == O['hash'])
-R = V['restored']
-for name in ('closing', 'withEpochs', 'purged'):
-    given = R[name]['entry']; entry = signed_entry(given)
-    ed(V['owner']['publicKeys'], given['sig'], 'chain-entry', entry); check(f'closing entry ({name}): signature', ('epochs' in given['changes'][0]['closing']) == (name == 'withEpochs'))
-    check(f'closing entry ({name}): hash', digest('chain-entry-hash', {'entry': entry, 'sig': given['sig']}) == R[name]['hash'])
-    for order in given['changes'][0]['closing']['purges']: ed(V['owner']['publicKeys'], order['sig'], 'chain-entry', signed_entry(order)); check(f'closing entry ({name}): deletion inside', True)
+
+# A whole project of format 2, from the stored blocks to the changes in them
+P = V['project']; block_length = 8192; people = {}; head = (0, ''); wrapped = {(f"{w['epoch']}/{w['recipient']}", digest('wrapped-key-hash', w)) for w in P['wrappedKeys']}
+owners = {digest('key-id', keys): keys for keys in P['line']}; seen = set(); removed = set()
+def signed_by(keys, given, purpose): ed(keys, given['sig'], purpose, without(given, 'sig'))
+def open_block(entry, index, data):
+    ref = entry['blocks'][index]; raw = b64(data)
+    assert len(raw) == 12 + block_length + 16 and digest('block-hash', raw) == ref['hash']
+    context = {'format': 2, 'projectId': P['id'], 'epoch': entry['epoch'], 'id': ref['id']}
+    plain = AESGCM(hkdf(b64(P['keys'][entry['epoch'] - 1]), bytes.fromhex(ref['id']), encode('block-key', None))).decrypt(raw[:12], raw[12:], encode('block', context))
+    length = struct.unpack('>I', plain[:4])[0]
+    assert not any(plain[4 + length:])
+    return plain[4:4 + length]
+for stored in P['entries']:
+    entry, blocks = stored['entry'], stored['blocks']; name = f"entry {entry['seq']}"; admin = entry.get('admin', {})
+    assert (entry['format'], entry['projectId'], entry['seq'], entry['prev']) == (2, P['id'], head[0] + 1, head[1]), name
+    if 'access' in admin:
+        people.update({digest('key-id', member['keys']): member['keys'] for member in admin['access']['members']})
+        assert set(admin['access']['keys'].items()) <= wrapped, name
+    signed_by({**people, **owners}[entry['author']], entry, 'entry')
+    if 'card' in admin: assert admin['card']['format'] == 2; signed_by(owners[admin['card']['owner']], admin['card'], 'project-card')
+    head = (entry['seq'], digest('entry-hash', {'entry': without(entry, 'sig'), 'sig': entry['sig']}))
+    ids = [ref['id'] for ref in entry['blocks']]
+    assert len(ids) in (0, 2, 4, 8, 16, 32, 64, 128) and not seen & set(ids), name
+    seen |= set(ids); removed |= set(admin.get('remove', {}).get('blocks', []))
+    contents = [None if data is None else open_block(entry, index, data) for index, data in enumerate(blocks)]
+    if contents:
+        size = struct.unpack('>H', contents[0][:2])[0]
+        changes = json.loads(b''.join(contents[:size])[2:])['changes']; used = set(range(size)); result = []
+        for change in changes:
+            back = {'head': without(change, 'content', 'file')}
+            for part in ('content', 'file'):
+                if part not in change: continue
+                place = change[part]; assert not used & set(place['blocks']), name
+                used |= set(place['blocks']); pieces = [contents[index] for index in place['blocks']]
+                if None in pieces: back[part] = None; continue
+                data = b''.join(pieces); assert len(data) == place['length'], name
+                back[part] = json.loads(data) if part == 'content' else base64.b64encode(data).decode()
+            result.append(back)
+        # Null where the blocks were removed for good
+        expected = [{**change, **{part: None for part in ('content', 'file') if part in change and got[part] is None}} for change, got in zip(stored['changes'], result)]
+        assert result == expected, name
+        assert all(contents[index] == b'' for index in range(len(contents)) if index not in used), name
+    check(f'{name}: signature, blocks and content', True)
+check('project: end of the chain', head == (P['head']['seq'], P['head']['hash']))
+gone = {ref['id'] for stored in P['entries'] for ref, data in zip(stored['entry']['blocks'], stored['blocks']) if data is None}
+check('project: exactly the listed blocks are removed', removed == gone and len(gone) == 1)
+R = V['statements']
 for name, who, purpose in (('unblock', 'owner', 'agent-unblock'), ('restart', 'agent', 'access-restart'), ('directory', 'owner', 'project-directory')):
     ed(V[who]['publicKeys'], R[name]['signature'], purpose, R[name]['value']); check(f'{purpose}: signature', True)
 p = V['pairing']

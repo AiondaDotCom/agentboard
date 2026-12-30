@@ -1,12 +1,12 @@
+import { createHash } from 'node:crypto';
 import type { BoardDiagram, BoardDraft, BoardScreenshot, DraftVersion } from '../../src/e2e/attachments.js';
-import { ORIGIN, type BoardTicket } from '../../src/e2e/board.js';
-import type { Envelope } from '../../src/e2e/envelope.js';
-import type { SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover.js';
+import { ORIGIN, type BoardTicket, type Text } from '../../src/e2e/board.js';
+import type { SourceDiagram, SourceDraft, SourceTicket } from '../../src/e2e/takeover-source.js';
 import { checkScreenshot, text, type DraftReview, type DraftScreenshot, type ScreenshotInput } from '../../src/services/html-drafts.js';
 import { label, LIMITS, validateDiagram, type ProcessDiagramInput } from '../../src/services/process-diagrams.js';
 import type { Api } from './api.js';
 import { message, type Message } from './message.js';
-import type { Project, TakeoverItem } from './project.js';
+import { textOf, type Project, type TakeoverItem } from './project.js';
 import { route } from './route.js';
 
 /**
@@ -17,7 +17,11 @@ import { route } from './route.js';
 
 /** Large content that still has to be read from the old project. */
 export interface SourceFile { readonly draftId: string; readonly version: number; readonly screenshot?: DraftScreenshot }
-export interface PlannedItem extends TakeoverItem { readonly source?: SourceFile }
+export interface PlannedItem extends TakeoverItem {
+  readonly source?: SourceFile;
+  /** Its place in the old project. */
+  readonly order?: number;
+}
 
 /** What the owner states about the past. Nobody can prove it. */
 export interface DraftOrigin {
@@ -106,30 +110,48 @@ export function attachmentItems(ticketId: string, { drafts, diagrams }: SourceTi
 }
 
 /** Reads and checks one file. The owner signs nothing that could not be shown later. */
-export async function readFile(api: Api, projectId: string, { draftId, version, screenshot }: SourceFile): Promise<{ field: string; content: Buffer }> {
+export async function readFile(api: Api, projectId: string, { draftId, version, screenshot }: SourceFile): Promise<Buffer> {
   const draft = route`/takeovers/${projectId}/drafts/${draftId}/${version}`;
   if (screenshot === undefined) {
     const { html } = await api.call<{ html: unknown }>('GET', draft);
-    return { field: 'html', content: Buffer.from(text(html, 'html', HTML_SIZE), 'utf8') };
+    return Buffer.from(text(html, 'html', HTML_SIZE), 'utf8');
   }
   const { id, width, height, theme } = screenshot;
   const { png_base64 } = await api.call<Pick<ScreenshotInput, 'png_base64'>>('GET', `${draft}${route`/screenshots/${id}`}`);
-  return { field: 'png', content: checkScreenshot({ png_base64, width, height, theme }).png };
+  return checkScreenshot({ png_base64, width, height, theme }).png;
+}
+
+/** Every file at these tickets. */
+export const filesIn = (tickets: readonly SourceTicket[]): SourceFile[] => tickets.flatMap(({ drafts }) => drafts.flatMap(
+  ({ id: draftId, version, screenshots }) => [{ draftId, version }, ...screenshots.map((screenshot) => ({ draftId, version, screenshot }))]));
+
+export interface LoadedFiles { readonly read: (source: SourceFile) => Promise<Buffer>; readonly digests: readonly string[] }
+/** Reads each of them once, so that everything that follows is about the same bytes. */
+export async function loadFiles(files: readonly SourceFile[], read: (source: SourceFile) => Promise<Buffer>, progress: (done: number, total: number) => void = (): void => undefined): Promise<LoadedFiles> {
+  const nameOf = ({ draftId, version, screenshot }: SourceFile): string => JSON.stringify([draftId, version, screenshot?.id ?? null]);
+  const contents = new Map<string, Buffer>();
+  const digests: string[] = [];
+  for (const [index, file] of files.entries()) {
+    progress(index, files.length);
+    const content = await read(file);
+    contents.set(nameOf(file), content);
+    digests.push(createHash('sha256').update(content).digest('hex'));
+  }
+  return { digests, read: (file) => Promise.resolve(contents.get(nameOf(file)) as Buffer) };
 }
 
 // ---- Comparison ----
 
 /** Names what differs, except the content of files. */
-export function attachmentDifferences(project: Project, taken: BoardTicket, items: readonly PlannedItem[]): string[] {
-  const read = (envelope: Envelope | null | undefined, type: string, id: string, field: string): string => project.text(envelope, type, id, field);
+export function attachmentDifferences(taken: BoardTicket, items: readonly PlannedItem[]): string[] {
   const itemsOf = (kind: string): readonly PlannedItem[] => items.filter((item) => item.kind === kind);
   const expectedShots = (draftId: string): unknown[] =>
     itemsOf('draft.screenshot').filter(({ values }) => values?.['draft'] === draftId).map(({ objectId, texts }) => [objectId, texts?.['info'], texts?.[ORIGIN]]);
   const expectedDrafts = itemsOf('draft.save').map(({ objectId, texts }) => [objectId, [[texts?.['title'], texts?.[ORIGIN], null, null]]]);
-  const drafts = taken.drafts.map(({ id, versions }) => [id, versions.map(({ sealed, review, approvedAt }) => [read(sealed['title'], 'draft', id, 'title'), read(sealed[ORIGIN], 'draft', id, ORIGIN), review, approvedAt])]);
-  const shots = ({ versions }: BoardDraft): unknown[] => versions.flatMap(({ screenshots }) => screenshots.map(({ id, info, origin }) => [id, read(info, 'screenshot', id, 'info'), read(origin, 'screenshot', id, ORIGIN)]));
+  const drafts = taken.drafts.map(({ id, versions }) => [id, versions.map(({ texts, review, approvedAt }) => [textOf(texts['title']), textOf(texts[ORIGIN]), review, approvedAt])]);
+  const shots = ({ versions }: BoardDraft): unknown[] => versions.flatMap(({ screenshots }) => screenshots.map(({ id, info, origin }) => [id, textOf(info), textOf(origin)]));
   const expectedDiagrams = itemsOf('diagram.save').map(({ objectId, texts }) => [objectId, null, [[texts?.['title'], texts?.['diagram'], texts?.[ORIGIN]]]]);
-  const diagrams = taken.diagrams.map(({ id, deleted, versions }) => [id, deleted, versions.map(({ sealed }) => ['title', 'diagram', ORIGIN].map((field) => read(sealed[field], 'diagram', id, field)))]);
+  const diagrams = taken.diagrams.map(({ id, deleted, versions }) => [id, deleted, versions.map(({ texts }) => ['title', 'diagram', ORIGIN].map((field) => textOf(texts[field])))]);
   const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
   return [
     ...(isSame(expectedDrafts, drafts) ? [] : ['HTML drafts']),
@@ -138,23 +160,26 @@ export function attachmentDifferences(project: Project, taken: BoardTicket, item
   ];
 }
 
-/** Whether one file of the new project has exactly the bytes the old one shows now. */
-export async function isSameFile(project: Project, { objectId, parentId = '', values, source }: PlannedItem, read: (source: SourceFile) => Promise<{ field: string; content: Buffer }>): Promise<boolean> {
+/** One file as the new project has it. Throws an `E2eError` if it is gone. */
+export function takenFile(project: Project, { objectId, parentId = '', values }: PlannedItem): Buffer {
   const draftId = values?.['draft'] ?? objectId;
   const version = project.state.tickets.get(parentId)?.drafts.find(({ id }) => id === draftId)?.versions[0] as DraftVersion;
-  const isDraft = draftId === objectId;
-  const { file } = isDraft ? version : version.screenshots.find(({ id }) => id === objectId) as BoardScreenshot;
-  const { field, content } = await read(source as SourceFile);
-  return project.content(file, parentId, { objectType: isDraft ? 'draft' : 'screenshot', objectId, field }).equals(content);
+  const { file } = draftId === objectId ? version : version.screenshots.find(({ id }) => id === objectId) as BoardScreenshot;
+  return project.content(file);
 }
+
+/** Whether it has exactly the bytes the old one shows now. */
+export const isSameFile = async (project: Project, item: PlannedItem, read: (source: SourceFile) => Promise<Buffer>): Promise<boolean> =>
+  takenFile(project, item).equals(await read(item.source as SourceFile));
 
 // ---- Reading what is written next to taken over attachments ----
 
-const originOf = (project: Project, envelope: Envelope | null | undefined, type: string, id: string): unknown => parse(project.text(envelope, type, id, ORIGIN));
+/** Null if it was not taken over. */
+export const readOrigin = (origin: Text | undefined): unknown => parse(origin ?? 'null');
 
-export const originOfDraft = (project: Project, { id }: BoardDraft, { sealed }: DraftVersion): DraftOrigin | null => originOf(project, sealed[ORIGIN], 'draft', id) as DraftOrigin | null;
-export const originOfScreenshot = (project: Project, { id, origin }: BoardScreenshot): ScreenshotOrigin | null => originOf(project, origin, 'screenshot', id) as ScreenshotOrigin | null;
-export const originOfDiagram = (project: Project, { id, versions }: BoardDiagram): DiagramOrigin | null => originOf(project, versions[0]?.sealed[ORIGIN], 'diagram', id) as DiagramOrigin | null;
+export const originOfDraft = ({ texts }: DraftVersion): DraftOrigin | null => readOrigin(texts[ORIGIN]) as DraftOrigin | null;
+export const originOfScreenshot = ({ origin }: BoardScreenshot): ScreenshotOrigin | null => readOrigin(origin) as ScreenshotOrigin | null;
+export const originOfDiagram = ({ versions }: BoardDiagram): DiagramOrigin | null => readOrigin(versions[0]?.texts[ORIGIN]) as DiagramOrigin | null;
 
 /** The diagram with the short ids it had before, so that steps keep the ones people have quoted. */
 export function withFormerRefs({ lanes, nodes, flows }: ProcessDiagramInput, origin: DiagramOrigin | null): ProcessDiagramInput | undefined {

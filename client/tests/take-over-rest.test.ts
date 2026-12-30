@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Request } from 'express';
 import { PNG } from 'pngjs';
-import type { TakeoverSource } from '../../src/e2e/takeover.js';
+import type { TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { diagramVersions, draftView } from '../src/attachment-view.js';
 import type { Project, Workspace } from '../src/project.js';
@@ -88,6 +88,28 @@ describe('deleting the old project', () => {
     expect(said()).toMatch(/Changed: ticket \S+ "Two": history/);
   });
 
+  it('names other data about a screenshot or a deletion, also if the content is the same', async () => {
+    const { service } = server;
+    old = service.createProject('With a deleted ticket');
+    const ticket = service.createTicket(old.id, 'With a draft').id;
+    const draft = service.htmlDrafts.save(old.id, ticket, 'Screen', '<p>one</p>', hermes).id;
+    service.htmlDrafts.screenshot(old.id, ticket, draft, 1, { png_base64: png(390), width: 390, height: 200, theme: 'light' }, hermes);
+    service.deleteTicket(old.id, service.createTicket(old.id, 'Gone').id);
+    await new TakeOver(owner, old.id, answering(shown)).run();
+    server.tamper = (req, answer): unknown => {
+      if (req.method !== 'GET' || !req.originalUrl.startsWith('/api/e2e/takeovers/')) return answer;
+      for (const { drafts, deletion } of (answer as Partial<TakeoverSource>).tickets ?? []) {
+        if (deletion !== null) Object.assign(deletion, { time: '2020-01-01 00:00:00' });
+        for (const { screenshots } of drafts) for (const shot of screenshots) Object.assign(shot, { theme: 'dark' });
+      }
+      return answer;
+    };
+    shown = [];
+    await remove(['stop']);
+    expect(said()).toMatch(/New or changed: screenshot of the HTML draft "Screen"/);
+    expect(said()).toMatch(/Changed: ticket \S+ "Gone": deletion/);
+  });
+
   it('names each new or changed thing, and deletes nothing before the owner has decided', async () => {
     const { service } = server;
     work(() => {
@@ -121,7 +143,7 @@ describe('deleting the old project', () => {
 
   it('names content that no encrypted project could hold, which can only be given up', async () => {
     server.tamper = (req, answer): unknown => {
-      if (req.method === 'GET' && req.originalUrl.startsWith('/api/e2e/takeovers/')) Object.assign((answer as TakeoverSource).tickets[0] ?? {}, { description: 'Half a character: \ud800' });
+      if (req.method === 'GET' && req.originalUrl.startsWith('/api/e2e/takeovers/')) Object.assign((answer as Partial<TakeoverSource>).tickets?.[0] ?? {}, { description: 'Half a character: \ud800' });
       return answer;
     };
     await expect(remove(['save'])).rejects.toThrow(/cannot be saved in an encrypted project/);
@@ -157,7 +179,7 @@ describe('deleting the old project', () => {
     expect(projectView(project)).toMatchObject({ name: 'Old project (2)', description: 'About' });
     expect(said()).toContain(project.id);
     // Whoever was in the old or the new project gets no access by itself
-    expect(project.state.list?.members).toEqual([]);
+    expect(project.state.members).toEqual([]);
     expect(said()).toContain('Only you have access to it');
     const tickets = Object.fromEntries(ticketViews(project).map((ticket) => [ticket.title, ticket]));
     expect(Object.keys(tickets).sort()).toEqual(['Base', 'Three', 'Two']);
@@ -193,7 +215,7 @@ describe('deleting the old project', () => {
     expect(isThere()).toBe(false);
   });
 
-  it('continues a saving that was interrupted, and deletes nothing if the server lost some of it', async () => {
+  it('continues a saving that was interrupted, and begins a new one if some of it was deleted for good', async () => {
     work(() => { for (let number = 0; number < 12; number++) server.service.createTicket(old.id, `Late ${String(number)}`); });
     const append = server.service.e2e.append.bind(server.service.e2e);
     let count = 0;
@@ -214,8 +236,9 @@ describe('deleting the old project', () => {
     const { id } = ticketViews(project)[0] ?? { id: '' };
     await project.deleteTicket(id);
     await project.purgeTicket(id, project.state.tickets.get(id)?.deleted ?? { seq: 0, hash: '' });
-    await expect(remove(['save'])).rejects.toThrow(/does not contain everything/);
-    expect(isThere()).toBe(true);
+    await remove(['save']);
+    expect(isThere()).toBe(false);
+    expect((await owner.refresh()).filter(({ state }) => state.takeover === null && state.deleted === null).map((each) => ticketViews(each).length).sort()).toEqual([11, 12]);
   });
 
   it('stops if somebody changes the old project while the owner decides', async () => {
@@ -289,6 +312,6 @@ describe('content that is gone in the new project', () => {
     await remove(['each', 'give-up', 'give-up']);
     expect(isThere()).toBe(false);
     expect(purged.state).toMatchObject({ purged: true, takeover: { status: 'released', sourceDeleted: true } });
-    expect(purged.entries.at(-1)?.changes).toEqual([{ kind: 'takeover.delete-source', objectId: project.id, parentId: old.id }]);
+    expect(purged.entries.at(-1)).toMatchObject({ blocks: [], admin: { takeover: { step: 'delete-source', source: old.id } } });
   });
 });

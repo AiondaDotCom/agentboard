@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import { BODY_TYPE, encodeBody } from '../../e2e/wire.js';
 import type { BoardService } from '../../services/board.service.js';
 import type { Actor } from '../../services/e2e-projects.js';
 import { createActorAuthMiddleware, createAdminAuthMiddleware, createPersonAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
@@ -13,11 +14,22 @@ const answer = (work: (req: Request) => unknown) => (req: Request, res: Response
   }
 };
 
+/** The same with bytes in the answer. Errors stay JSON. */
+const answerBytes = (work: (req: Request) => object) => (req: Request, res: Response): void => {
+  try {
+    const body = encodeBody(work(req));
+    res.setHeader('Cache-Control', 'no-store').type(BODY_TYPE).send(body);
+  } catch (error) {
+    handleServiceError(res, error);
+  }
+};
+
 const actorOf = (req: AuthenticatedRequest): Actor => (req.agentId === undefined ? 'person' : { agentId: req.agentId });
 
 /**
  * /api/e2e – end-to-end encrypted projects. Mounted before the audit middleware:
- * the service logs kinds and ids itself, never the content of a request.
+ * the service logs what it can see itself, never the content of a request. Entries
+ * travel as in `src/e2e/wire.ts`, in both directions.
  */
 export function createE2eRoutes(service: BoardService): Router {
   const { e2e, ownerVault, ownerKeys, directory, restore } = service;
@@ -40,8 +52,7 @@ export function createE2eRoutes(service: BoardService): Router {
 
   router.get('/projects', actor, answer((req) => e2e.list(actorOf(req))));
   router.post('/projects', actor, answer((req) => e2e.create(req.body, actorOf(req))));
-  router.get('/projects/:id/entries', actor, answer((req) => e2e.read(id(req), Number(req.query['after'] ?? 0), actorOf(req))));
-  router.get('/projects/:id/files/:hash', actor, answer((req) => e2e.file(id(req), routeParam(req, 'hash'), actorOf(req))));
+  router.get('/projects/:id/entries', actor, answerBytes((req) => e2e.read(id(req), Number(req.query['after'] ?? 0), actorOf(req))));
   router.post('/projects/:id/entries', actor, answer((req) => e2e.append(id(req), req.body, actorOf(req))));
 
   // Taking over a readable project. Every decision is a signed entry of the new one.
@@ -50,14 +61,15 @@ export function createE2eRoutes(service: BoardService): Router {
   const file = (req: Request): [string, string, number] => [id(req), routeParam(req, 'draftId'), Number(routeParam(req, 'version'))];
   router.get('/takeovers/:id/drafts/:draftId/:version', person, answer((req) => service.getTakeoverFile(...file(req))));
   router.get('/takeovers/:id/drafts/:draftId/:version/screenshots/:screenshotId', person, answer((req) => service.getTakeoverFile(...file(req), routeParam(req, 'screenshotId'))));
+  router.get('/takeovers/:id/versions/:objectId/:version', person, answer((req) => service.getTakeoverVersion(id(req), routeParam(req, 'objectId'), Number(routeParam(req, 'version')))));
   router.delete('/takeovers/:id', admin, answer((req) => service.deleteTakenOverProject(id(req), req.body)));
 
-  // After a backup was restored. Agents with check access see signed entries, but no content
+  // After a backup was restored. Agents with check access see signed entries, but no blocks
   router.get('/restore', actor, answer((req) => restore.status(actorOf(req))));
   router.put('/restore/claims', actor, answer((req) => { const by = actorOf(req); if (by !== 'person') restore.claim(req.body, by.agentId); }));
   router.put('/restore/checks/:id', person, answer((req) => { restore.setChecks(id(req), req.body); }));
   router.get('/restore/projects/:id/chain', actor, answer((req) => restore.chain(id(req), Number(req.query['after'] ?? 0), actorOf(req))));
-  router.get('/restore/projects/:id/aside', person, answer((req) => restore.aside(id(req), Number(req.query['from'] ?? 0))));
+  router.get('/restore/projects/:id/aside', person, answerBytes((req) => restore.aside(id(req), Number(req.query['from'] ?? 0))));
   router.post('/restore/projects/:id/entries', actor, answer((req) => restore.deliver(id(req), req.body, actorOf(req))));
   router.put('/restore/projects/:id/choice', person, answer((req) => restore.choose(id(req), req.body)));
   router.post('/agents/:id/unblock', person, answer((req) => { service.unblockAgent(id(req), req.body); }));

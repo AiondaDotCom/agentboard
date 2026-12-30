@@ -1,7 +1,8 @@
+import { randomFillSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Request } from 'express';
 import { PNG } from 'pngjs';
-import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover.js';
+import type { SourceTicket, TakeoverSource } from '../../src/e2e/takeover-source.js';
 import type { Project as OldProject } from '../../src/types.js';
 import { diagramVersions, draftView } from '../src/attachment-view.js';
 import { format } from '../src/message.js';
@@ -9,10 +10,16 @@ import type { Project, Workspace } from '../src/project.js';
 import { blockers } from '../src/take-over-plan.js';
 import { withFormerRefs } from '../src/take-over-attachments.js';
 import { TakeOver } from '../src/take-over.js';
-import { ticketViews } from '../src/view.js';
+import { activityViews, ticketViews } from '../src/view.js';
+import { submit } from './forge.js';
 import { answering, TestServer } from './server.js';
 
-const png = (width: number): string => PNG.sync.write(new PNG({ width, height: 200 })).toString('base64');
+const png = (width: number): string => {
+  const image = new PNG({ width, height: 200 });
+  // Noise, so that it is as large as a real one
+  randomFillSync(image.data);
+  return PNG.sync.write(image).toString('base64');
+};
 const FLOW = {
   lanes: [{ id: 'user', name: 'User' }],
   nodes: [{ id: 'a', type: 'start', label: 'Go', lane: 'user' }, { id: 'b', type: 'end', label: 'End', lane: 'user' }],
@@ -109,8 +116,10 @@ describe('attachments in a takeover', () => {
       expect((result as Error).message).toMatch(/may have been saved or not: .*Interrupted/);
       expect(++failures).toBeLessThan(40);
     }
-    // Every file has an entry of its own
-    expect(failures).toBeGreaterThan(6);
+    // Several entries for the files, and every one of them was interrupted
+    const { entries } = await taken();
+    expect(entries.length).toBeGreaterThan(4);
+    expect(failures).toBe(entries.length - 1);
     const tickets = [...(await taken()).state.tickets.values()];
     expect(tickets.map(({ drafts, diagrams }) => [drafts.map(({ versions }) => versions.map(({ screenshots }) => screenshots.length)), diagrams.length])).toEqual([[[[4]], 1], [[[0]], 0]]);
   });
@@ -118,10 +127,14 @@ describe('attachments in a takeover', () => {
   it('keep an approval out that somebody adds during the takeover', async () => {
     await takeOver(/Release/).run();
     const project = await taken();
-    const [ticket] = [...project.state.tickets.values()];
-    const draft = ticket?.drafts[0];
-    const { seq, hash } = draft?.versions[0] as { seq: number; hash: string };
-    await expect(project.changeAttachment(() => ({ kind: 'draft.approve', objectType: 'draft', objectId: draft?.id ?? '', ticketId: ticket?.id ?? '', refers: { seq, hash } }))).rejects.toThrow(/still being taken over/);
+    const draft = project.state.pending.find(({ kind }) => kind === 'draft.save');
+    const { seq, hash } = project.state.head;
+    const approval = { head: { kind: 'draft.approve', objectId: draft?.objectId ?? '', parentId: draft?.parentId ?? '', refers: { seq, hash } } };
+    await expect(project.changeAttachment(() => approval)).rejects.toThrow(/still being taken over/);
+    // Another program with the owner key could send it all the same. Then nothing is released
+    await submit(owner, project, { changes: [approval] });
+    await expect(takeOver().run()).rejects.toThrow(/does not belong to a takeover/);
+    expect((await taken()).state).toMatchObject({ takeover: { status: 'running' }, tickets: new Map() });
   });
 });
 
@@ -142,22 +155,29 @@ describe('a server that cheats with attachments', () => {
   };
   const first = ({ tickets }: TakeoverSource): SourceTicket => tickets.find(({ id }) => id === ticketId) as SourceTicket;
 
+  // Each file is read before the first entry, for the transfer and for the comparison
   it('is noticed when it exchanges the HTML of a draft', async () => {
-    during((answer) => { answer.html = '<p>other</p>'; }, (req) => isFile(req) && !req.originalUrl.includes('/screenshots/'), 1);
+    during((answer) => { answer.html = '<p>other</p>'; }, (req) => isFile(req) && req.originalUrl.includes(draftId) && !req.originalUrl.includes('/screenshots/'), 2);
     await notReleased(new RegExp(`HTML draft ${draftId} differs`));
   });
 
   it('is noticed when it exchanges the bytes of a screenshot', async () => {
     const other = new PNG({ width: 390, height: 200 });
     other.data.fill(200);
-    during((answer) => { answer.png_base64 = PNG.sync.write(other).toString('base64'); }, (req) => req.originalUrl.includes(shotId), 1);
+    during((answer) => { answer.png_base64 = PNG.sync.write(other).toString('base64'); }, (req) => req.originalUrl.includes(shotId), 2);
     await notReleased(new RegExp(`screenshot ${shotId} differs`));
   });
 
   it('is stopped before the owner signs something that is no image', async () => {
-    during((answer) => { answer.png_base64 = Buffer.from('<svg onload="alert(1)">').toString('base64'); }, (req) => req.originalUrl.includes(shotId), 1);
+    during((answer) => { answer.png_base64 = Buffer.from('<svg onload="alert(1)">').toString('base64'); }, (req) => req.originalUrl.includes(shotId), 2);
     await notReleased(/png/i);
-    expect((await taken()).state.tickets.values().next().value?.drafts[0]?.versions[0]?.screenshots.length).toBeLessThan(4);
+    expect((await taken()).state.pending).toEqual([]);
+    // Or even before the old project is locked
+    await takeOver().reject();
+    during((answer) => { answer.png_base64 = 'AAAA'; }, (req) => req.originalUrl.includes(shotId), 1);
+    await expect(takeOver().run()).rejects.toThrow(/png/i);
+    server.tamper = undefined;
+    expect((await owner.refresh()).some(({ state }) => state.takeover?.status === 'running')).toBe(false);
   });
 
   it.each<[string, (source: TakeoverSource) => void, RegExp]>([
@@ -204,5 +224,15 @@ describe('planning', () => {
     const origin = { id: 'p', version: 1, author: 'x', createdAt: '', nodes: { a: 'S7', b: '<b>' }, flows: [['a', 'b', 'F4']] as const };
     expect(withFormerRefs(FLOW as never, origin)).toMatchObject({ nodes: [{ id: 'a', ref: 'S7' }], flows: [{ ref: 'F4' }] });
     expect(withFormerRefs(FLOW as never, null)).toBeUndefined();
+  });
+
+  it('lists what the takeover did as activity', async () => {
+    await takeOver().run();
+    const project = await taken();
+    expect(project.entries.flatMap((entry) => activityViews(project, entry)).map(({ action, details }) => `${action} ${details}`).sort()).toEqual([
+      'ticket_created Created ticket "Deleted"', 'ticket_created Created ticket "With files"', 'ticket_deleted Deleted ticket "Deleted"',
+      'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1', 'ticket_updated HTML draft screenshot v1',
+      'ticket_updated HTML draft: Of a deleted ticket v1', 'ticket_updated HTML draft: Screen v1', 'ticket_updated Process diagram: Flow v1',
+    ]);
   });
 });

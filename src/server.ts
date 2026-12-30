@@ -82,6 +82,9 @@ function wipeRemovedContent(): void {
 }
 wipeRemovedContent();
 
+const unreadable = db.e2e.unreadableIds();
+if (unreadable.length > 0) console.warn(`This version cannot open ${String(unreadable.length)} encrypted projects of format 1. Nothing of them was deleted: ${unreadable.join(', ')}`);
+
 // Clean up MCP sessions older than 30 days
 db.pruneOldMcpSessions(30);
 

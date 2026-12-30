@@ -1,20 +1,21 @@
 import { createHash } from 'node:crypto';
 import type { Express, Request, RequestHandler } from 'express';
-import type { WrappedKey } from '../../src/e2e/envelope.js';
+import type { Entry } from '../../src/e2e/entry.js';
+import { titleField } from '../../src/e2e/board.js';
 import { fingerprint } from '../../src/e2e/keys.js';
-import { closingOf } from '../../src/e2e/restore.js';
 import { OWNER_ROUTES } from './owner-routes.js';
-import { Past, readHistory, type ChangeView } from './past.js';
+import { Chain } from './chain.js';
+import { Past, serverEntries } from './past.js';
+import { isNewer, readHistory, titlesOf, type ChangeView } from './reading.js';
 import type { Workspace } from './project.js';
 import { Rescue } from './rescue.js';
-import { Restore, waitingProjects, type Decision, type ProjectRestore, type RestoreView } from './restore.js';
-import { route } from './route.js';
-import type { Identity, LocalEntry } from './store.js';
+import { Restore, waitingProjects, type Decision, type ProjectRestore, type RestoreView, type Shown } from './restore.js';
+import type { Identity } from './store.js';
 
 /** They work although the board shows a problem: this is how the owner solves it. */
 export const RESTORE_ROUTES = `${OWNER_ROUTES}/restore`;
 
-/** What the page offers as a new value for a lost one, and titles for ids. */
+/** Names for ids. */
 interface Choices { readonly columns: readonly { readonly id: string; readonly title: string }[]; readonly tickets: Readonly<Record<string, string>> }
 export interface RestorePage extends RestoreView {
   readonly server: string;
@@ -30,38 +31,34 @@ export interface RestorePage extends RestoreView {
 interface Period { readonly epoch: number; readonly from: string; readonly until: string }
 interface History extends Choices { readonly periods: readonly Period[]; readonly name: string | undefined; readonly changes: readonly ChangeView[] }
 
-function periodsOf(entries: readonly LocalEntry[]): Period[] {
-  return [...new Set(entries.map(({ entry }) => entry.epoch))].map((epoch) => {
-    const times = entries.filter(({ entry }) => entry.epoch === epoch).map(({ entry }) => new Date(entry.time).toISOString());
+function periodsOf(entries: readonly Entry[]): Period[] {
+  return [...new Set(entries.map((entry) => entry.epoch))].map((epoch) => {
+    const times = entries.filter((entry) => entry.epoch === epoch).map((entry) => new Date(entry.time).toISOString());
     return { epoch, from: times[0] as string, until: times.at(-1) as string };
   });
 }
 
-function historyOf(workspace: Workspace, id: string, entries: readonly LocalEntry[], keys: readonly WrappedKey[]): History {
-  const { state, changes } = readHistory(id, entries, keys, workspace.identity);
-  const last = (kind: string, objectId: string, field: string): string | undefined => changes.filter((change) => change.objectId === objectId && change.kind.startsWith(kind) && change.texts[field] !== undefined).at(-1)?.texts[field];
+function historyOf(entries: readonly Entry[], { board, changes }: Pick<ReturnType<typeof readHistory>, 'board' | 'changes'>): History {
+  if (isNewer(board)) return { changes, periods: periodsOf(entries), name: undefined, columns: [], tickets: {} };
+  const { columns, texts, tickets } = board;
+  const titles = titlesOf(changes);
   return {
-    changes, periods: periodsOf(entries), name: last('project.', id, 'name'),
-    columns: state.columns.map((column) => ({ id: column, title: last('project.', id, `column:${column}`) ?? column })),
-    tickets: Object.fromEntries([...state.tickets.values()].filter(({ deleted }) => deleted === null).map((ticket) => [ticket.id, last('ticket.', ticket.id, 'title') ?? ticket.id])),
+    changes, periods: periodsOf(entries), name: texts['name'] ?? changes.filter(({ kind, texts: { name } }) => kind.startsWith('project.') && name !== undefined).at(-1)?.texts['name'],
+    columns: columns.map((column) => ({ id: column, title: texts[titleField(column)] ?? column })),
+    tickets: Object.fromEntries([...tickets.values()].filter(({ deleted }) => deleted === null).map((ticket) => [ticket.id, ticket.texts['title'] ?? titles.get(ticket.id) ?? ticket.id])),
   };
 }
 
 /** The history the server goes on with, also while the project is locked. */
-async function serverHistory(workspace: Workspace, id: string): Promise<History> {
-  const entries: LocalEntry[] = [];
-  const keys: WrappedKey[] = [];
-  for (;;) {
-    const answer = await workspace.api.call<{ entries: LocalEntry[]; keys: WrappedKey[] }>('GET', route`/projects/${id}/entries?after=${entries.length}`);
-    if (entries.length === 0) keys.push(...answer.keys);
-    entries.push(...answer.entries);
-    if (answer.entries.length === 0) return historyOf(workspace, id, entries, keys);
-  }
+async function serverHistory({ api, identity }: Workspace, id: string): Promise<History> {
+  const { entries, keys } = await serverEntries(api, id);
+  const chain = Chain.start(id, identity).with(entries.map(({ entry }) => entry));
+  return historyOf(chain.entries, readHistory(chain, (_, { seq }) => entries[seq - 1]?.blocks ?? [], keys, identity));
 }
 
 /** Who could read a project before it was closed. Its closing entry only names those that were set up again by then. */
-function membersBefore(entries: readonly LocalEntry[]): string[] {
-  const lists = entries.filter(({ entry }) => closingOf(entry) === undefined).flatMap(({ contents }) => contents.flatMap((content) => content?.list ?? []));
+function membersBefore(entries: readonly Entry[]): string[] {
+  const lists = entries.flatMap(({ admin }) => (admin?.close === undefined && admin?.access !== undefined ? [admin.access] : []));
   return (lists.at(-1)?.members ?? []).filter(({ computer }) => computer !== true).map(({ agentId }) => agentId);
 }
 
@@ -70,7 +67,7 @@ async function page(workspace: Workspace): Promise<RestorePage> {
   const view = await new Restore(workspace).view();
   const { projects: known } = await new Restore(workspace).status();
   const projects = await Promise.all(view.projects.map(async (project) => {
-    if (project.histories.length === 0) return { ...project, columns: [], tickets: {}, missingPeriods: [], disputed: false };
+    if (project.histories.length === 0 || project.head === null) return { ...project, columns: [], tickets: {}, missingPeriods: [], disputed: false };
     const { columns, tickets, changes, periods } = await serverHistory(workspace, project.id);
     // What the current history has on its own is lost if another one is chosen
     const others = project.histories.filter(({ current }) => !current).map(({ common }) => common);
@@ -85,14 +82,14 @@ async function page(workspace: Workspace): Promise<RestorePage> {
   const others = store.projectIds().filter((id) => !shown.has(id)).map((id) => {
     const entries = store.entries(id);
     for (const agentId of membersBefore(entries)) former.set(agentId, [...former.get(agentId) ?? [], id]);
-    return { id, name: historyOf(workspace, id, entries, new Past(id, api, store, identity).keys()).name ?? id };
+    return { id, name: historyOf(entries, new Past(id, api, store, identity).read(entries)).name ?? id };
   });
   const agents = view.agents.map((agent) => ({ ...agent, projects: [...agent.projects, ...former.get(agent.id) ?? []] }));
   return { ...view, server: identity.server, fingerprint: fingerprint(identity.owner), projects, agents, closed: others.filter(({ id }) => listed.has(id)), refused: others.filter(({ id }) => !listed.has(id)) };
 }
 
 /** Cheap enough to ask every few seconds. `state` changes as soon as somebody has brought back something. */
-async function progress(workspace: Workspace): Promise<{ open: number; agents: number; targets: number; unknown: number; disputed: readonly string[]; state: string }> {
+async function progress(workspace: Workspace): Promise<{ open: number; agents: number; targets: number; unknown: number; disputed: readonly string[]; keyless: readonly string[]; state: string }> {
   const waiting = await waitingProjects(workspace);
   const restore = new Restore(workspace);
   const status = await restore.status();
@@ -102,7 +99,9 @@ async function progress(workspace: Workspace): Promise<{ open: number; agents: n
   const unknown = workspace.store.projectIds().filter((id) => !listed.has(id)).length;
   // Also without a restore: whoever has a former key could have deleted something, or ended a restore
   const disputed = status.projects.filter((project) => !project.open && (project.disputed || restore.isDisputedHere(project.id))).map(({ id }) => id);
-  return { open: waiting.size, agents: status.agents.length, targets, unknown, disputed, state: createHash('sha256').update(JSON.stringify([...waiting, targets, status])).digest('hex') };
+  // Nobody can write there, or change it to new owner keys, before the owner has given up the key
+  const keyless = status.projects.filter(({ open, missing }) => !open && missing.epochs.length > 0).map(({ id }) => id);
+  return { open: waiting.size, agents: status.agents.length, targets, unknown, disputed, keyless, state: createHash('sha256').update(JSON.stringify([...waiting, targets, status])).digest('hex') };
 }
 
 /** Leads the owner through a restored backup of the server. Only for the person at the local board. */
@@ -110,11 +109,13 @@ export function restoreRoutes(app: Express, answer: (work: (req: Request) => unk
   const id = (req: Request): string => String(req.params['id']);
   app.get(RESTORE_ROUTES, answer(() => page(workspace())));
   app.get(`${RESTORE_ROUTES}/status`, answer(() => progress(workspace())));
-  app.post(`${RESTORE_ROUTES}/projects/:id/choice`, answer((req) => new Restore(workspace())
-    .choose(id(req), (req.body as { hash: string }).hash, (req.body as { orders?: string[] }).orders)));
+  app.post(`${RESTORE_ROUTES}/projects/:id/choice`, answer((req) => {
+    const { hash, orders, set, head } = req.body as Shown & { hash: string; orders?: string[] };
+    return new Restore(workspace()).choose(id(req), hash, orders, { set, head });
+  }));
   app.post(`${RESTORE_ROUTES}/projects/:id/close`, answer(async (req) => {
-    const { head, computers, orders, values, accept_lost: acceptLost, accept_gaps: acceptGaps, accept_only_here: acceptOnlyHere, confirm_owner: confirmOwner } = req.body as Decision & { accept_lost?: boolean; accept_gaps?: boolean; accept_only_here?: string; confirm_owner?: boolean };
-    await new Restore(workspace()).close(id(req), { head, computers, orders, values, acceptLost, acceptGaps, acceptOnlyHere, confirmOwner });
+    const { head, computers, orders, accept_lost: acceptLost, accept_gaps: acceptGaps, accept_only_here: acceptOnlyHere, confirm_owner: confirmOwner } = req.body as Decision & { accept_lost?: boolean; accept_gaps?: boolean; accept_only_here?: string; confirm_owner?: boolean };
+    await new Restore(workspace()).close(id(req), { head, computers, orders, acceptLost, acceptGaps, acceptOnlyHere, confirmOwner });
   }));
   app.post(`${RESTORE_ROUTES}/projects/:id/give-up`, answer((req) => new Restore(workspace()).giveUp(id(req), (req.body as { source: string | null }).source)));
   app.get(`${RESTORE_ROUTES}/projects/:id/unchecked`, answer((req) => new Rescue(workspace()).view(id(req))));

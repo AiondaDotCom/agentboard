@@ -1,10 +1,11 @@
 import type Database from 'better-sqlite3';
-import type { ChainEntry } from '../e2e/chain.js';
-import { ticketIdOf, type ChangeContent, type EntryContents } from '../e2e/board.js';
-import type { SignedFile } from '../e2e/attachments.js';
-import type { Envelope, WrappedKey } from '../e2e/envelope.js';
+import { FORMAT } from '../e2e/block.js';
+import type { BlockRef, Entry, ProjectCard } from '../e2e/entry.js';
+import type { WrappedKey } from '../e2e/wrapped-key.js';
+import type { StoredEntry } from '../e2e/wire.js';
 
-export interface StoredEntry { readonly entry: ChainEntry; readonly contents: EntryContents }
+export interface StoredProject { readonly id: string; readonly format: number; readonly card: ProjectCard }
+export interface BlockPlace { readonly id: string; readonly seq: number; readonly index: number }
 
 export interface PairingRow {
   readonly id: string;
@@ -20,15 +21,19 @@ export interface PairingRow {
 
 const PAIRING_COLUMNS = { request: 'request', ownerNonce: 'owner_nonce', agentNonce: 'agent_nonce', approval: 'approval' } as const;
 
-/** Characters of one answer. A single entry can be larger, and then travels in parts, see `src/e2e/parts.ts`. */
-const PAGE_SIZE = 4 * 1024 * 1024;
+/**
+ * Bytes of one answer. With keys and headers it still fits into a message of 4 MiB, see
+ * `src/e2e/transport.ts`. A single entry can be larger, and then travels in parts.
+ */
+export const PAGE_SIZE = (4 * 1024 - 256) * 1024;
 
 /** Data access for end-to-end encrypted projects. No rules, no cryptography. */
 export class E2eStore {
   constructor(private readonly db: Database.Database) {}
 
+  /** Also by a project of another format. */
   isIdUsed(id: string): boolean {
-    return ['projects', 'e2e_projects', 'purged_objects'].some((table) => this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id) !== undefined);
+    return ['projects', 'sealed_projects', 'purged_objects'].some((table) => this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id) !== undefined) || this.unreadableIds().includes(id);
   }
 
   /** A readable project with this id was deleted for good. */
@@ -36,83 +41,218 @@ export class E2eStore {
     return this.db.prepare('SELECT 1 FROM purged_objects WHERE id = ?').get(id) !== undefined;
   }
 
-  createProject(id: string): void {
-    this.db.prepare('INSERT INTO e2e_projects (id) VALUES (?)').run(id);
+  // ---- Projects ----
+
+  /** Encrypted projects of format 1, left by an earlier version. */
+  unreadableIds(): string[] {
+    if (this.db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'e2e_projects'`).get() === undefined) return [];
+    return this.db.prepare('SELECT id FROM e2e_projects ORDER BY created_at, id').pluck().all() as string[];
   }
 
+  createProject(id: string, card: ProjectCard): void {
+    this.db.prepare('INSERT INTO sealed_projects (id, format, card) VALUES (?, ?, ?)').run(id, card.format, JSON.stringify(card));
+  }
+
+  setCard(id: string, card: ProjectCard): void {
+    this.db.prepare('UPDATE sealed_projects SET card = ? WHERE id = ?').run(JSON.stringify(card), id);
+  }
+
+  /** Those this version can read. */
   projectIds(): string[] {
-    return (this.db.prepare('SELECT id FROM e2e_projects ORDER BY created_at, id').all() as { id: string }[]).map((row) => row.id);
+    return this.projects().filter(({ format }) => format === FORMAT).map(({ id }) => id);
   }
 
-  addEntry(entry: ChainEntry, contents: EntryContents): void {
-    this.db.prepare('INSERT INTO e2e_entries (project_id, seq, operation_id, entry) VALUES (?, ?, ?, ?)')
-      .run(entry.projectId, entry.seq, entry.operationId, JSON.stringify(entry));
-    const insert = this.db.prepare('INSERT INTO e2e_contents (project_id, seq, change_index, ticket_id, content) VALUES (?, ?, ?, ?, ?)');
-    entry.changes.forEach((change, index) => {
-      insert.run(entry.projectId, entry.seq, index, ticketIdOf(change), JSON.stringify(contents[index]));
-    });
-  }
-
-  entryOf(projectId: string, operationId: string): ChainEntry | undefined {
-    const row = this.db.prepare('SELECT entry FROM e2e_entries WHERE project_id = ? AND operation_id = ?').get(projectId, operationId) as { entry: string } | undefined;
-    return row === undefined ? undefined : JSON.parse(row.entry) as ChainEntry;
-  }
-
-  /** The next entries, fewer than `limit` if they are large. */
-  entries(projectId: string, after: number, limit: number): StoredEntry[] {
-    const rows = this.db.prepare('SELECT seq, entry FROM e2e_entries WHERE project_id = ? AND seq > ? ORDER BY seq LIMIT ?')
-      .all(projectId, after, limit) as { seq: number; entry: string }[];
-    const contents = this.db.prepare('SELECT content FROM e2e_contents WHERE project_id = ? AND seq = ? ORDER BY change_index');
-    const page: StoredEntry[] = [];
-    let size = 0;
-    for (const row of rows) {
-      const stored = contents.all(projectId, row.seq) as { content: string | null }[];
-      size += row.entry.length + stored.reduce((sum, { content }) => sum + (content?.length ?? 0), 0);
-      // At least one, or a reader would never get past a large entry
-      if (page.length > 0 && size > PAGE_SIZE) break;
-      page.push({ entry: JSON.parse(row.entry) as ChainEntry, contents: stored.map(({ content }) => (content === null ? null : JSON.parse(content) as ChangeContent)) });
-    }
-    return page;
+  projects(): StoredProject[] {
+    return (this.db.prepare('SELECT id, format, card FROM sealed_projects ORDER BY created_at, id').all() as { id: string; format: number; card: string }[])
+      .map(({ id, format, card }) => ({ id, format, card: JSON.parse(card) as ProjectCard }));
   }
 
   /** Encrypted projects that took over this readable one, rejected ones included. */
   takeoversOf(sourceId: string): string[] {
-    return (this.db.prepare(`SELECT p.id FROM e2e_projects p JOIN e2e_entries e ON e.project_id = p.id AND e.seq = 1
-      WHERE EXISTS (SELECT 1 FROM json_each(e.entry, '$.changes') c WHERE json_extract(c.value, '$.kind') = 'takeover.start' AND json_extract(c.value, '$.parentId') = ?)`)
-      .all(sourceId) as { id: string }[]).map((row) => row.id);
+    return this.db.prepare(`SELECT p.id FROM sealed_projects p JOIN sealed_entries e ON e.project_id = p.id AND e.seq = 1
+      WHERE p.format = ? AND json_extract(e.entry, '$.admin.takeover.step') = 'start' AND json_extract(e.entry, '$.admin.takeover.source') = ?`)
+      .pluck().all(FORMAT, sourceId) as string[];
   }
 
-  addFile(projectId: string, { hash, ticketId, envelope }: SignedFile): void {
-    this.db.prepare('INSERT INTO e2e_files (project_id, hash, ticket_id, envelope) VALUES (?, ?, ?, ?)').run(projectId, hash, ticketId, JSON.stringify(envelope));
+  // ---- Entries of the history that counts ----
+
+  /** Blocks that are known already, from another history, only get their place. */
+  addEntry(entry: Entry, blocks: readonly (Buffer | null)[]): void {
+    const { projectId, seq, operationId } = entry;
+    this.db.prepare('INSERT INTO sealed_entries (project_id, seq, operation_id, entry) VALUES (?, ?, ?, ?)').run(projectId, seq, operationId, JSON.stringify(entry));
+    this.placeBlocks(entry, blocks);
   }
 
-  file(projectId: string, hash: string): Envelope | undefined {
-    const row = this.db.prepare('SELECT envelope FROM e2e_files WHERE project_id = ? AND hash = ?').get(projectId, hash) as { envelope: string } | undefined;
-    return row === undefined ? undefined : JSON.parse(row.envelope) as Envelope;
+  private placeBlocks({ projectId, seq, author, blocks: refs }: Entry, blocks: readonly (Buffer | null)[]): void {
+    const insert = this.db.prepare(`INSERT INTO sealed_blocks (project_id, id, hash, author, seq, position, data) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET author = excluded.author, seq = excluded.seq, position = excluded.position, data = COALESCE(data, excluded.data)`);
+    refs.forEach(({ id, hash }, index) => { insert.run(projectId, id, hash, author, seq, index, blocks[index] ?? null); });
   }
 
-  /** Without a ticket: everything of the project except its member lists. */
-  removeContents(projectId: string, ticketId: string | null): void {
-    this.db.prepare('DELETE FROM e2e_files WHERE project_id = ? AND ticket_id = COALESCE(?, ticket_id)').run(projectId, ticketId);
-    if (ticketId !== null) {
-      this.db.prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND ticket_id = ?').run(projectId, ticketId);
-      return;
+  /** The signed entries say which blocks there are and what they contain, not the rows of a backup. */
+  renewPlaces(projectId: string, others: Iterable<Entry>): void {
+    this.db.prepare('DELETE FROM sealed_blocks WHERE project_id = ? AND data IS NULL').run(projectId);
+    this.db.prepare('UPDATE sealed_blocks SET seq = NULL, position = NULL WHERE project_id = ?').run(projectId);
+    const add = this.db.prepare('INSERT OR IGNORE INTO sealed_blocks (project_id, id, hash, author) VALUES (?, ?, ?, ?)');
+    for (const { author, blocks } of others) for (const { id, hash } of blocks) add.run(projectId, id, hash, author);
+    for (const entry of this.chain(projectId)) this.placeBlocks(entry, []);
+  }
+
+  /** Removes the entries after `seq`. Their blocks stay for the other history. */
+  shorten(projectId: string, seq: number): void {
+    this.db.prepare('DELETE FROM sealed_entries WHERE project_id = ? AND seq > ?').run(projectId, seq);
+    this.db.prepare('UPDATE sealed_blocks SET seq = NULL, position = NULL WHERE project_id = ? AND seq > ?').run(projectId, seq);
+  }
+
+  entryOf(projectId: string, operationId: string): Entry | undefined {
+    const row = this.db.prepare('SELECT entry FROM sealed_entries WHERE project_id = ? AND operation_id = ?').pluck().get(projectId, operationId) as string | undefined;
+    return row === undefined ? undefined : JSON.parse(row) as Entry;
+  }
+
+  /** The signed part only. */
+  *chain(projectId: string, after = 0): Generator<Entry> {
+    const next = this.db.prepare('SELECT seq, entry FROM sealed_entries WHERE project_id = ? AND seq > ? ORDER BY seq LIMIT 200');
+    let last = after;
+    for (;;) {
+      const rows = next.all(projectId, last) as { seq: number; entry: string }[];
+      if (rows.length === 0) return;
+      for (const { seq, entry } of rows) {
+        last = seq;
+        yield JSON.parse(entry) as Entry;
+      }
     }
-    this.db.prepare(`UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND 'members.update' <> (
-      SELECT json_extract(entry, '$.changes[' || change_index || '].kind') FROM e2e_entries
-      WHERE e2e_entries.project_id = e2e_contents.project_id AND e2e_entries.seq = e2e_contents.seq)`).run(projectId);
-    this.db.prepare('DELETE FROM e2e_wrapped_keys WHERE project_id = ?').run(projectId);
   }
+
+  entryAt(projectId: string, seq: number): Entry | undefined {
+    const row = this.db.prepare('SELECT entry FROM sealed_entries WHERE project_id = ? AND seq = ?').pluck().get(projectId, seq) as string | undefined;
+    return row === undefined ? undefined : JSON.parse(row) as Entry;
+  }
+
+  /** The next entries without their blocks. */
+  signedPage(projectId: string, after: number): Entry[] {
+    const page: Entry[] = [];
+    let size = 0;
+    for (const entry of this.chain(projectId, after)) {
+      size += JSON.stringify(entry).length;
+      if (page.length > 0 && size > PAGE_SIZE) break;
+      page.push(entry);
+    }
+    return page;
+  }
+
+  /** The next entries, as many as fit into one answer. */
+  entries(projectId: string, after: number): StoredEntry[] {
+    return this.page(projectId, this.chain(projectId, after));
+  }
+
+  /** The first of these with their blocks. At least one, or a reader would never get past a large entry. */
+  page(projectId: string, entries: Iterable<Entry>): StoredEntry[] {
+    const page: StoredEntry[] = [];
+    let size = 0;
+    for (const entry of entries) {
+      const blocks = this.blocksOf(projectId, entry.blocks);
+      size += JSON.stringify(entry).length + blocks.reduce((sum, block) => sum + (block?.length ?? 0), 0);
+      if (page.length > 0 && size > PAGE_SIZE) break;
+      page.push({ entry, blocks });
+    }
+    return page;
+  }
+
+  // ---- Blocks ----
+
+  /** Null for those that are missing or removed. */
+  blocksOf(projectId: string, refs: readonly BlockRef[]): (Buffer | null)[] {
+    const find = this.db.prepare('SELECT data FROM sealed_blocks WHERE project_id = ? AND id = ? AND hash = ?').pluck();
+    return refs.map(({ id, hash }) => (find.get(projectId, id, hash) as Buffer | null | undefined) ?? null);
+  }
+
+  /** In the history that counts. The earliest one if it is there twice. */
+  placeOf(projectId: string, id: string): BlockPlace | undefined {
+    return this.db.prepare('SELECT id, seq, position AS "index" FROM sealed_blocks WHERE project_id = ? AND id = ? AND seq IS NOT NULL ORDER BY seq LIMIT 1').get(projectId, id) as BlockPlace | undefined;
+  }
+
+  /** Also in another history, and also if it was removed. */
+  isBlockKnown(projectId: string, id: string): boolean {
+    return ['sealed_blocks', 'sealed_removed'].some((table) => this.db.prepare(`SELECT 1 FROM ${table} WHERE project_id = ? AND id = ?`).get(projectId, id) !== undefined);
+  }
+
+  /** Blocks without data in the history that counts, in their order. */
+  emptyBlocks(projectId: string): BlockPlace[] {
+    return this.db.prepare('SELECT id, seq, position AS "index" FROM sealed_blocks WHERE project_id = ? AND data IS NULL AND seq IS NOT NULL ORDER BY seq, position').all(projectId) as BlockPlace[];
+  }
+
+  /** The next ids after this one, the same in all histories. Without those that were removed for good. */
+  emptyBlockIds(projectId: string, after: string, limit: number, owner: string): string[] {
+    return this.db.prepare(`SELECT DISTINCT id FROM sealed_blocks WHERE project_id = ? AND data IS NULL AND id > ?
+      AND NOT EXISTS (SELECT 1 FROM sealed_removed gone WHERE gone.project_id = sealed_blocks.project_id AND gone.id IN (sealed_blocks.id, '*') AND gone.owner = ?) ORDER BY id LIMIT ?`)
+      .pluck().all(projectId, after, owner, limit) as string[];
+  }
+
+  /** Every block that is there, for checking them. */
+  *allBlocks(): Generator<{ row: number; hash: string; data: Buffer }> {
+    const next = this.db.prepare('SELECT rowid AS "row", hash, data FROM sealed_blocks WHERE rowid > ? AND data IS NOT NULL ORDER BY rowid LIMIT 200');
+    let rows: { row: number; hash: string; data: Buffer }[] = [];
+    do {
+      rows = next.all(rows.at(-1)?.row ?? 0) as typeof rows;
+      yield* rows;
+    } while (rows.length > 0);
+  }
+
+  /** What is there is not what was signed. */
+  dropBlock(row: number): void {
+    this.db.prepare('UPDATE sealed_blocks SET data = NULL WHERE rowid = ?').run(row);
+  }
+
+  /** Blocks this author has stored in the history that counts. */
+  countBlocks(projectId: string, author: string): number {
+    return this.db.prepare('SELECT COUNT(*) FROM sealed_blocks WHERE project_id = ? AND author = ? AND data IS NOT NULL AND seq IS NOT NULL').pluck().get(projectId, author) as number;
+  }
+
+  /** A block that was missing or damaged is there again. */
+  fillBlock(projectId: string, { id, hash }: BlockRef, data: Buffer): void {
+    this.db.prepare('UPDATE sealed_blocks SET data = ? WHERE project_id = ? AND id = ? AND hash = ? AND data IS NOT ?').run(data, projectId, id, hash, data);
+  }
+
+  /** Ids of all blocks this owner key has removed for good, or `*` for everything. */
+  removedIds(projectId: string, owner: string): Set<string> {
+    return new Set(this.db.prepare('SELECT id FROM sealed_removed WHERE project_id = ? AND owner = ?').pluck().all(projectId, owner) as string[]);
+  }
+
+  addRemoved(projectId: string, ids: Iterable<string>, owner: string): void {
+    const add = this.db.prepare('INSERT OR REPLACE INTO sealed_removed (project_id, id, owner) VALUES (?, ?, ?)');
+    for (const id of ids) add.run(projectId, id, owner);
+  }
+
+  /** In every history. Returns how many were still there. */
+  removeBlocks(projectId: string, ids: Iterable<string>): number {
+    const remove = this.db.prepare('UPDATE sealed_blocks SET data = NULL WHERE project_id = ? AND id = ? AND data IS NOT NULL');
+    let removed = 0;
+    for (const id of ids) removed += remove.run(projectId, id).changes;
+    return removed;
+  }
+
+  removeAllBlocks(projectId: string): number {
+    return this.db.prepare('UPDATE sealed_blocks SET data = NULL WHERE project_id = ? AND data IS NOT NULL').run(projectId).changes;
+  }
+
+  // ---- Project keys, wrapped ----
 
   addWrappedKey(key: WrappedKey): void {
-    this.db.prepare('INSERT OR REPLACE INTO e2e_wrapped_keys (project_id, epoch, recipient, wrapped) VALUES (?, ?, ?, ?)')
+    this.db.prepare('INSERT OR REPLACE INTO sealed_keys (project_id, epoch, recipient, wrapped) VALUES (?, ?, ?, ?)')
       .run(key.projectId, key.epoch, key.recipient, JSON.stringify(key));
   }
 
-  wrappedKeys(projectId: string, recipient: string): WrappedKey[] {
-    return (this.db.prepare('SELECT wrapped FROM e2e_wrapped_keys WHERE project_id = ? AND recipient = ? ORDER BY epoch').all(projectId, recipient) as { wrapped: string }[])
-      .map((row) => JSON.parse(row.wrapped) as WrappedKey);
+  /** Without a recipient, those of everybody. */
+  wrappedKeys(projectId: string, recipient?: string): WrappedKey[] {
+    return (this.db.prepare('SELECT wrapped FROM sealed_keys WHERE project_id = ? AND recipient = COALESCE(?, recipient) ORDER BY epoch, recipient').pluck().all(projectId, recipient ?? null) as string[])
+      .map((wrapped) => JSON.parse(wrapped) as WrappedKey);
   }
+
+  removeWrappedKeys(projectId: string): number {
+    return this.db.prepare('DELETE FROM sealed_keys WHERE project_id = ?').run(projectId).changes;
+  }
+
+  // ---- Pairing ----
 
   createPairing(id: string, agentId: string, expiresAt: number): void {
     this.db.prepare('DELETE FROM e2e_pairings WHERE agent_id = ? OR expires_at < ?').run(agentId, Date.now() - 86_400_000);
@@ -124,11 +264,11 @@ export class E2eStore {
       agent_nonce AS agentNonce, approval, rejected, claimed_at AS claimedAt FROM e2e_pairings WHERE id = ?`).get(id) as PairingRow | undefined;
   }
 
-  /** Stores a value once. Returns the stored one, which may be an earlier one. */
   openPairings(): string[] {
     return this.db.prepare('SELECT id FROM e2e_pairings WHERE expires_at >= ? AND rejected = 0').pluck().all(Date.now()) as string[];
   }
 
+  /** Stores a value once. Returns the stored one, which may be an earlier one. */
   setPairingValue(id: string, field: keyof typeof PAIRING_COLUMNS, value: string): string {
     const column = PAIRING_COLUMNS[field];
     this.db.prepare(`UPDATE e2e_pairings SET ${column} = COALESCE(${column}, ?) WHERE id = ?`).run(value, id);

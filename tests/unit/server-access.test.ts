@@ -8,10 +8,11 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import type { Encodable } from '../../src/e2e/encoding.js';
 import { generateKeyPair, keyId, sign } from '../../src/e2e/keys.js';
-import { startHandshake } from '../../src/e2e/transport.js';
+import { decodeFrame, encodeFrame, startHandshake, type Session } from '../../src/e2e/transport.js';
+import { BODY_TYPE, decodeBody, encodeBody } from '../../src/e2e/wire.js';
 import type { BoardService } from '../../src/services/board.service.js';
-import { Forge, type Submission, type Wish } from './e2e/forge.js';
 import { exampleVault, secretsOf } from './e2e/example-vault.js';
+import { SealedForge, type Submission } from './e2e/sealed-forge.js';
 
 // Runs the real server in this process, so its route table can be read.
 // A new route is covered automatically; making one public needs an entry here.
@@ -124,6 +125,18 @@ describe('access to the running server', () => {
     expect(open).toEqual([]);
   }, 30_000);
 
+  /** Opens an encrypted connection and sends requests through it. */
+  const connect = async (): Promise<(request: { method: string; path: string; headers: object; body?: Buffer }) => Promise<{ status: number }>> => {
+    const { hello, finish } = startHandshake();
+    const answer = await fetch(`${base}/e/handshake`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(hello) });
+    const session: Session = finish(await answer.json(), keyId(service.e2e.serverKeys().publicKeys));
+    return async (request) => {
+      const frame = session.seal('request', encodeBody(request));
+      const response = await fetch(`${base}/e`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Agentboard-Session': session.id }, body: encodeFrame(frame) });
+      return decodeBody(session.open('request', decodeFrame(Buffer.from(await response.arrayBuffer())), frame.n).content) as { status: number };
+    };
+  };
+
   it('keeps the database for its own user', () => {
     const files = fs.readdirSync(dir).filter((name) => name.startsWith('board.db'));
     expect(files).toHaveLength(3);
@@ -131,15 +144,9 @@ describe('access to the running server', () => {
   });
 
   it('refuses them just the same when they arrive encrypted', async () => {
-    const post = async (route: string, body: unknown, headers = {}): Promise<unknown> =>
-      (await fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })).json();
-    const { hello, finish } = startHandshake();
-    const session = finish(await post('/e/handshake', hello), keyId(service.e2e.serverKeys().publicKeys));
-    const inside = async (method: string, route: string, headers: Record<string, string>): Promise<number> => {
-      const frame = session.seal('request', Buffer.from(JSON.stringify({ method, path: route, headers: { 'content-type': 'application/json', ...headers }, ...(method === 'GET' ? {} : { body: '{}' }) })));
-      const answer = await post('/e', { frame }, { 'Agentboard-Session': session.id }) as { frame: unknown };
-      return (JSON.parse(session.open('request', answer.frame, frame.n).content.toString()) as { status: number }).status;
-    };
+    const send = await connect();
+    const inside = async (method: string, route: string, headers: Record<string, string>): Promise<number> =>
+      (await send({ method, path: route, headers: { 'content-type': 'application/json', ...headers }, ...(method === 'GET' ? {} : { body: Buffer.from('{}') }) })).status;
     const open: string[] = [];
     const api = routes.filter(([method, route]) => route.startsWith('/api/') && !PUBLIC.has(`${method} ${route}`));
     for (const [method, route] of api) {
@@ -322,50 +329,45 @@ describe('access to the running server', () => {
     vi.spyOn(service.e2e, 'getOwner').mockReturnValue(owner.publicKeys);
     vi.spyOn(service.e2e as unknown as { requireOwner: () => unknown }, 'requireOwner').mockReturnValue(owner.publicKeys);
     const [agent, keys] = [service.createAgent('Writer'), generateKeyPair()];
-    const forge = new Forge(owner);
+    const forge = new SealedForge(owner);
     const post = async (route: string, body: unknown, headers: Record<string, string> = {}, method = 'POST'): Promise<Response> =>
-      fetch(base + route, { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
-    const { hello, finish } = startHandshake();
-    const session = finish(await (await post('/e/handshake', hello)).json(), keyId(service.e2e.serverKeys().publicKeys));
-    const inside = async (path: string, body: unknown, headers: Record<string, string> = {}, method = 'POST'): Promise<{ status: number }> => {
-      const frame = session.seal('request', Buffer.from(JSON.stringify({ method, path, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })));
-      const answer = await (await post('/e', { frame }, { 'Agentboard-Session': session.id })).json() as { frame: unknown };
-      return JSON.parse(session.open('request', answer.frame, frame.n).content.toString()) as { status: number };
-    };
+      fetch(base + route, { method, headers: { 'Content-Type': BODY_TYPE, ...headers }, body: encodeBody(body) });
+    const send = await connect();
+    const inside = async (path: string, body: unknown, headers: Record<string, string> = {}, method = 'POST'): Promise<{ status: number }> =>
+      send({ method, path, headers: { 'content-type': BODY_TYPE, ...headers }, body: encodeBody(body) });
     const [person, member] = [{ 'X-Admin-Key': ADMIN_KEY }, { 'X-Api-Key': agent.apiKey }];
     const sent: Submission[] = [];
     const entries = `/api/e2e/projects/${forge.projectId}/entries`;
-    const wish = (id: string): Wish => ({ kind: 'ticket.create', id, texts: { title: 'Title', description: 'Text' }, values: { column: 'todo' } });
     const creation = forge.creation([{ agentId: agent.id, name: agent.name, keys: keys.publicKeys }]);
     sent.push(creation);
     expect((await post('/api/e2e/projects', creation, person)).status).toBe(200);
     forge.accept(creation);
-    for (const [index, send] of [post, inside].entries()) {
-      const taken = forge.sign(keys, [wish(`ticket-000${String(index)}`)]);
-      const stale = forge.sign(keys, [wish('ticket-0008')]);
+    for (const via of [post, inside]) {
+      const taken = forge.sign(keys);
+      const stale = forge.sign(keys);
       sent.push(taken, stale);
-      expect((await send(entries, taken, member)).status).toBe(200);
+      expect((await via(entries, taken, member)).status).toBe(200);
       forge.accept(taken);
-      expect((await send(entries, stale, member)).status).toBe(409);
-      expect((await send(entries, { ...stale, keys: 'x' }, member)).status).toBe(400);
-      expect((await send(entries, stale)).status).toBe(401);
+      expect((await via(entries, stale, member)).status).toBe(409);
+      expect((await via(entries, { ...stale, keys: 'x' }, member)).status).toBe(400);
+      expect((await via(entries, stale)).status).toBe(401);
       // Ways that do not exist
-      expect((await send(entries, stale, member, 'PUT')).status).toBe(404);
-      for (const credential of [member, { Cookie: `agentboard_session=${service.signIn(ADMIN_KEY) ?? ''}` }]) expect((await send(`${entries}/more`, stale, credential)).status).toBe(404);
-      expect((await send('/api/e2e', stale)).status).toBe(404);
+      expect((await via(entries, stale, member, 'PUT')).status).toBe(404);
+      for (const credential of [member, { Cookie: `agentboard_session=${service.signIn(ADMIN_KEY) ?? ''}` }]) expect((await via(`${entries}/more`, stale, credential)).status).toBe(404);
+      expect((await via('/api/e2e', stale)).status).toBe(404);
     }
     expect(service.getAllAuditEntries(1000).filter(({ path: route }) => route === `/e2e/projects/${forge.projectId}`).map((row) => [row.agentId, row.statusCode, row.requestBody])).toEqual([
-      [agent.id, 200, 'ticket.create ticket-0001'], [agent.id, 200, 'ticket.create ticket-0000'], [null, 200, expect.stringMatching(/^project\.create /)],
+      [agent.id, 200, 'entry 3'], [agent.id, 200, 'entry 2'], [null, 200, 'entry 1, access'],
     ]);
 
     const { db } = (service as unknown as { db: { db: { prepare: (sql: string) => { all: () => unknown[] } } } }).db;
     const stored = JSON.stringify(['activity_log', 'audit_log', 'board_events'].map((table) => db.prepare(`SELECT * FROM ${table}`).all()));
-    /** Everything long: ciphertexts, signatures, wrapped keys, hashes of texts. */
+    /** Everything long: signatures, wrapped keys, ids and hashes of blocks. */
     const secrets = (value: unknown): string[] => (typeof value === 'string' ? [value] : Object.values(value ?? {}).flatMap(secrets)).filter((text) => text.length > 20 && text !== forge.projectId && text !== agent.id);
     const envelopes = sent.flatMap(secrets);
     expect(envelopes.length).toBeGreaterThan(50);
     expect(envelopes.filter((text) => stored.includes(text))).toEqual([]);
-    expect(stored).not.toMatch(/"ct|"sealed|"wrapped/);
+    expect(stored).not.toMatch(/"ct|"blocks|"wrapped/);
   });
 
   it('keeps new admin keys and search texts out of the audit log', async () => {

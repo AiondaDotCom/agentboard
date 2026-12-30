@@ -270,7 +270,7 @@ it('two computers of the owner sign one after the other', async () => {
 
 describe('a batch for both kinds', () => {
   it('keeps the order, and a failure stops only what belongs together', async () => {
-    const second = await owner.create('Second', '', DEFAULT_COLUMNS, project.state.list?.members ?? []);
+    const second = await owner.create('Second', '', DEFAULT_COLUMNS, project.state.members);
     const call = await connect(agent);
     const create = (id: string, title?: string): object => ({ op: 'create_ticket', args: { project_id: id, title } });
     const results = await call('batch', { operations: [
@@ -573,7 +573,7 @@ describe('an encrypted project after a lost answer', () => {
     const image = { png_base64: PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64'), width: 390, height: 200, theme: 'light' };
     const operations = [
       { op: 'create_ticket', args: { project_id: project.id, title: 'A' } }, { op: 'list_tickets', args: { project_id: project.id } }, { op: 'create_ticket', args: { project_id: project.id, title: 'B' } },
-      { op: 'move_ticket', args: { ...target, column: 'done' } }, { op: 'add_comment', args: { ...target, body: 'Hi' } }, { op: 'update_project', args: { project_id: project.id, description: 'New' } },
+      { op: 'move_ticket', args: { ...target, column: 'done' } }, { op: 'add_comment', args: { ...target, body: 'Hi' } }, { op: 'update_project', args: { project_id: project.id, description: 'New', expected_version: (await call('get_project', { project_id: project.id })).version_id } },
       { op: 'delete_ticket', args: { project_id: project.id, ticket_id: other.id, expected_version: other.version_id } }, { op: 'add_draft_screenshot', args: { ...saved, version: 1, expected_version: draft.version_id, ...image } },
       { op: 'save_process_diagram', args: { ...target, ...diagram } },
     ];
@@ -686,7 +686,7 @@ describe('a server that lies about a change', () => {
     append.mockRestore();
     const { id } = await call('create_ticket', args);
     expect(await titles()).toEqual([id]);
-    expect(agent.store.entries(project.id).at(-1)?.entry.operationId).toBe(pending?.operationId);
+    expect(agent.store.entries(project.id).at(-1)?.operationId).toBe(pending?.operationId);
   });
 
   it.each(['invalid', 'owner_changed'])('cannot cause a duplicate by refusing what it has saved (%s)', async (code) => {
@@ -888,7 +888,7 @@ describe('names of readable projects', () => {
     rename(open, 'Secret');
     server.tamper = (req, answer): unknown => (req.originalUrl === '/api/e2e/projects' ? [] : answer);
     const listed = await call('list_projects');
-    expect(listed).toContainEqual({ id: project.id, error: expect.stringMatching(/no longer lists this encrypted project "Secret".*Do not use another project/) as string });
+    expect(listed).toContainEqual({ id: project.id, error: expect.stringMatching(/no longer lists the encrypted project [0-9a-f-]{36}, .*Do not use another project/) as string });
     expect(listed).toContainEqual(expect.objectContaining({ id: open, writable: false, reason: expect.stringMatching(/allowed under the name "Open".*called it "Secret"/) as string }));
     await expect(call('create_ticket', { project_id: open, title: 'Secret plan' })).rejects.toThrow(/passing it off/);
     // Taking it back does not help: the agent may have remembered the id under the wrong name
@@ -896,8 +896,8 @@ describe('names of readable projects', () => {
     await call('list_projects');
     await expect(call('create_ticket', { project_id: open, title: 'Secret plan' })).rejects.toThrow(/passing it off/);
     expect(plainTickets()).toEqual([]);
-    // Without the name after a restart, because nobody has the key then
-    expect(await (await connect(restarted(agent)))('list_projects')).toContainEqual({ id: project.id, error: expect.stringContaining('encrypted project, of which') as string });
+    // The same after a restart
+    expect(await (await connect(restarted(agent)))('list_projects')).toContainEqual({ id: project.id, error: expect.stringContaining(`encrypted project ${project.id}, of which`) as string });
   });
 
   it('can be changed once a person agrees, here or as the owner for everyone', async () => {
@@ -1004,7 +1004,7 @@ it('a project the owner has removed the agent from, or deleted, is no missing on
   server.tamper = (req, answer): unknown => (req.originalUrl === '/api/e2e/projects' ? [] : answer);
   await agent.refresh();
   expect([...agent.problems.keys()]).toEqual([]);
-  fs.appendFileSync(`${agent.store.directory}/projects/${project.id}.jsonl`, '{"entry":{"seq":99},"contents":[]}\n');
+  fs.appendFileSync(server.chainFile('Hermes', project.id), '{"seq":99,"blocks":[]}\n');
   const again = restarted(agent);
   await again.refresh();
   expect(again.problems.get(project.id)?.message).toContain('damaged');

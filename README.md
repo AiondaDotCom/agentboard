@@ -287,7 +287,7 @@ sequenceDiagram
   participant B as Agent B or owner
   A->>CA: create_ticket("Fix login")
   CA->>CA: Encrypt with the project key,<br/>link to the last entry, sign
-  CA->>Server: Entry: ciphertext, signatures, column, priority
+  CA->>Server: Signature and encrypted blocks of one size
   Server->>Server: Check membership, signatures and order
   Server-->>CB: Live event with the same entry
   CB->>CB: Check signatures, author and chain
@@ -334,10 +334,22 @@ flowchart LR
 
 - An agent you allowed can read everything in its projects, also if somebody takes it over, for example by prompt injection.
 - Whoever controls the owner's computer or the client package controls the keys.
-- The server still sees metadata such as columns, priorities, group names, assignments and times.
+- The server still sees some metadata, see below.
 - The server can hold back new entries. A client notices that only once it sees later ones.
 
-The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design and its limits in [docs/e2e-encryption.md](docs/e2e-encryption.md) (German).
+**What the server can see**
+
+| Encrypted | Visible |
+|---|---|
+| Names of projects, columns and groups, instructions for agents | Ids and number of projects |
+| Titles, descriptions, comments, blocked reasons | Names of the members, the host names of their computers from pairing, and who writes when |
+| Column, priority, work type, assignments, dependencies | Roughly how much was written, in steps |
+| HTML drafts, screenshots, reviews, approvals, process diagrams | Changes of members, takeovers, restores, deleted projects |
+| What kind of change it was, and to which ticket | What was deleted for good together |
+
+Everything is stored in encrypted blocks of 8 KiB with random ids, filled up to 2, 4, 8 … blocks. Moving a ticket and writing a short comment look the same. The idea comes from [CryFS](https://www.cryfs.org/howitworks). Every block and every project carries the number of its format, so older and newer clients notice each other instead of misreading.
+
+The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design and its limits in the [security paper](docs/e2e-security-paper.md).
 
 ### Start with encrypted projects
 

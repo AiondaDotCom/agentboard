@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendEntry, entryHash } from '../../src/e2e/chain.js';
+import { ORIGIN, type FileRef } from '../../src/e2e/board.js';
 import { fingerprint, keyId } from '../../src/e2e/keys.js';
 import { PNG } from 'pngjs';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
@@ -11,11 +9,13 @@ import { addScreenshot, approveDraft, reviewDraft, saveDiagram, saveDraft } from
 import { Directory } from '../src/directory.js';
 import { confirmRestore, lostChanges, renewAccess } from '../src/after-restore.js';
 import { ownerStatus } from '../src/owner-projects.js';
-import { LOST, Project, Workspace } from '../src/project.js';
+import { LOST, Project, textOf, Workspace } from '../src/project.js';
 import { format, type Message } from '../src/message.js';
 import { Invitation, pairAgent } from '../src/pairing.js';
 import { Rescue } from '../src/rescue.js';
 import { Restore, type ReviewedHead, waitingProjects, type ProjectRestore, type RestoreView } from '../src/restore.js';
+import { forged } from './forge.js';
+import { blocksLeft, contentOf, damageEntry, forgetProject, loseBlocks, snapshot, storedIn } from './losing.js';
 import { ADMIN_KEY, TestServer } from './server.js';
 
 // Several computers with real keys, next to all other tests
@@ -39,7 +39,7 @@ afterEach(async () => { vi.restoreAllMocks(); await server.stop(); });
 /** Reads everything again, as a client does that was started a moment ago. */
 const again = (workspace: Workspace): Workspace => new Workspace(workspace.store.requireIdentity(), workspace.store);
 const add = async (workspace: Workspace, title: string): Promise<string> => (await workspace.open(id)).createTicket({ title });
-const titlesOf = (project: Project): string[] => [...project.state.tickets.values()].filter(({ deleted }) => deleted === null).map((ticket) => project.text(ticket.sealed['title'], 'ticket', ticket.id, 'title')).sort();
+const titlesOf = (project: Project): string[] => [...project.state.tickets.values()].filter(({ deleted }) => deleted === null).map((ticket) => textOf(ticket.texts['title'])).sort();
 const titles = async (workspace: Workspace): Promise<string[]> => titlesOf(await again(workspace).open(id));
 const lines = (workspace: Workspace): string[] => lostChanges(workspace.store).flatMap(({ changes }) => changes.map(({ kind, texts }) => `${kind} ${Object.values(texts).join(' ')}`));
 const restore = (): Restore => new Restore(owner);
@@ -61,7 +61,6 @@ const pairAgain = async (workspace: Workspace, projects = [id]): Promise<Workspa
   return new Workspace(await paired, workspace.store);
 };
 const sqlite = (): Database.Database => (server.db as unknown as { db: Database.Database }).db;
-const copyOf = ({ store }: Workspace): string => path.join(store.directory, `projects/${id}.jsonl`);
 const entriesOf = (workspace: Workspace): number => workspace.store.entries(id).length;
 
 describe('pairing while projects wait for the restore', () => {
@@ -82,7 +81,7 @@ describe('pairing while projects wait for the restore', () => {
     hermes = await pairAgain(hermes, []);
     expect(keyId(hermes.identity.keys.publicKeys)).not.toBe(keyId(keys.publicKeys));
     const project = await close();
-    expect(project.state.list?.members.filter((member) => member.agentId === agentId).map((member) => keyId(member.keys))).toEqual([keyId(hermes.identity.keys.publicKeys)]);
+    expect(project.state.members.filter((member) => member.agentId === agentId).map((member) => keyId(member.keys))).toEqual([keyId(hermes.identity.keys.publicKeys)]);
   });
 });
 
@@ -111,7 +110,7 @@ describe('bringing back what the backup does not have', () => {
       const copy = await again(workspace).open(id);
       const ticket = copy.state.tickets.get(second);
       expect(ticket).toMatchObject({ dependsOn: [first] });
-      expect(copy.text(ticket?.comments[0]?.body, 'comment', ticket?.comments[0]?.id as string, 'body')).toBe('Comment');
+      expect(textOf(ticket?.comments[0]?.body)).toBe('Comment');
       const [saved] = [...ticket?.drafts.values() ?? []];
       expect(saved?.versions[0]?.screenshots).toHaveLength(1);
     }
@@ -137,10 +136,7 @@ describe('bringing back what the backup does not have', () => {
     const listed = server.service.e2e.stateOf(other.id);
     expect(listed).toBeDefined();
     expect(await waitingProjects(owner)).toEqual(new Set());
-    const sql = sqlite();
-    for (const table of ['e2e_contents', 'e2e_entries', 'e2e_wrapped_keys']) sql.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(other.id);
-    sql.prepare('DELETE FROM e2e_projects WHERE id = ?').run(other.id);
-    server.replace(server.backup());
+    forgetProject(server, other.id);
     expect(await waitingProjects(owner)).toEqual(new Set([other.id]));
     const late = await server.agent(owner, 'Late', [id]);
     expect(await titles(late)).toEqual([]);
@@ -152,7 +148,7 @@ describe('bringing back what the backup does not have', () => {
     const removed = await server.agent(owner, 'Removed', [id]);
     await add(late, 'Only Late has it');
     const project = await owner.open(id);
-    await project.setMembers((project.state.list?.members ?? []).filter(({ agentId }) => agentId !== removed.identity.agentId));
+    await project.setMembers(project.state.members.filter(({ agentId }) => agentId !== removed.identity.agentId));
     owner = await server.restore(backup, owner);
     const offered = async (): Promise<unknown[]> => (await viewOf()).agents.map(({ name, suspended }) => [name, suspended]);
     expect(await offered()).toEqual([['Hermes', true], ['Iris', true], ['Late', true]]);
@@ -227,7 +223,7 @@ describe('returning clients', () => {
     owner.store.shorten(id, copy.length, () => undefined);
     owner = await server.restore(start, owner);
     await close();
-    await (await owner.open(id)).setMembers((await owner.open(id)).state.list?.members.filter(({ agentId }) => agentId !== iris.identity.agentId) ?? []);
+    await (await owner.open(id)).setMembers((await owner.open(id)).state.members.filter(({ agentId }) => agentId !== iris.identity.agentId));
     const known = entriesOf(owner);
     server.replace(first);
     const { store, identity } = owner;
@@ -266,6 +262,8 @@ describe('different histories', () => {
     await hermes.open(id);
     const backup = server.backup();
     const project = await owner.open(id);
+    const content = contentOf(project, ({ objectId }) => objectId === ticket);
+    expect(blocksLeft(hermes.store, id, content)).toEqual(content);
     await project.deleteTicket(ticket);
     await project.purgeTicket(ticket, project.state.head);
     owner = await server.restore(backup, owner);
@@ -277,37 +275,28 @@ describe('different histories', () => {
     await close();
     expect(await titles(owner)).toEqual([]);
     expect(await titles(hermes)).toEqual([]);
-    expect(JSON.stringify(hermes.store.entries(id).filter(({ entry }) => entry.changes.some(({ objectId }) => objectId === ticket)).map(({ contents }) => contents))).not.toContain('ct');
+    for (const { store } of [owner, hermes]) expect(blocksLeft(store, id, content)).toEqual([]);
   });
 });
 
 describe('lost content', () => {
-  /** Out of the server and the copies of both agents, but the signed entry stays everywhere. */
-  const lose = async (match: (kind: string) => boolean): Promise<number> => {
-    const found = owner.store.entries(id).filter(({ entry }) => entry.changes.some(({ kind }) => match(kind)));
-    for (const { entry } of found) sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND seq = ?').run(id, entry.seq);
-    const hashes = new Set(found.map(({ entry }) => entryHash(entry)));
-    for (const { store } of [owner, hermes, iris]) {
-      const rows = store.entries(id).map((local) => (hashes.has(entryHash(local.entry)) ? { ...local, contents: local.contents.map(() => null) } : local));
-      store.write(`projects/${id}.jsonl`, {});
-      fs.writeFileSync(path.join(store.directory, `projects/${id}.jsonl`), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
-    }
-    await Promise.resolve();
-    return found.length;
+  /** Out of the server and all copies, but the signed entry stays everywhere. */
+  const lose = (kind: string): void => {
+    loseBlocks(server, id, contentOf(new Project(id, owner.identity, owner.api, owner.store), (change) => change.kind === kind), owner.store, hermes.store, iris.store);
   };
 
   it('Inhalt fehlt überall: is named, accepted and shown as lost, and the project can be written again', async () => {
     const ticket = await add(owner, 'Kept');
     await (await owner.open(id)).addComment(ticket, 'Gone');
     owner = await server.restore(server.backup(), owner);
-    expect(await lose((kind) => kind === 'comment.create')).toBe(1);
+    lose('comment.create');
     const view = await projectOf();
-    expect(view.missing).toMatchObject([{ ticketId: ticket, title: 'Kept', fields: ['body'], needed: {} }]);
+    expect(view.missing).toMatchObject([{ ticketId: ticket, title: 'Kept', kind: 'comment.create' }]);
     await expect(close()).rejects.toThrow(/Content is missing/);
     await close({ acceptLost: true });
     const project = await again(owner).open(id);
     const comment = project.state.tickets.get(ticket)?.comments[0];
-    expect(project.text(comment?.body, 'comment', comment?.id as string, 'body')).toBe(LOST);
+    expect(textOf(comment?.body)).toBe(LOST);
     await project.addComment(ticket, 'Next');
     expect(titlesOf(project)).toEqual(['Kept']);
   });
@@ -319,32 +308,32 @@ describe('lost content', () => {
     await addScreenshot(project, { ...draft, ticketId: ticket } as never, { png_base64: PNG.sync.write(new PNG({ width: 390, height: 200 })).toString('base64'), width: 390, height: 200, theme: 'light' });
     await owner.open(id);
     const backup = server.backup();
-    const { hash } = [...project.state.tickets.get(ticket)?.drafts[0]?.versions[0]?.screenshots ?? []].map(({ file }) => ({ hash: file }))[0] as { hash: string };
+    const file = project.state.tickets.get(ticket)?.drafts[0]?.versions[0]?.screenshots[0]?.file as FileRef;
     owner = await server.restore(backup, owner);
-    sqlite().prepare('DELETE FROM e2e_files WHERE hash = ?').run(hash);
-    fs.rmSync(path.join(owner.store.directory, `projects/${id}.files/${ticket}/${hash}.json`));
+    loseBlocks(server, id, file.blocks, owner.store);
     const found = await projectOf();
-    expect(found.missing).toMatchObject([{ file: hash, ticketId: ticket, title: 'With a draft' }]);
+    expect(found.missing).toMatchObject([{ kind: 'draft.screenshot', ticketId: ticket, title: 'With a draft' }]);
     await expect(add(owner, 'Too early')).rejects.toThrow();
     await expect(close()).rejects.toThrow(/missing/);
     await close({ acceptLost: true });
     const after = await again(owner).open(id);
-    expect(after.state.lost.has(hash)).toBe(true);
+    expect(file.blocks.every((block) => after.state.lost.has(block))).toBe(true);
     expect(after.state.tickets.get(ticket)?.drafts).toHaveLength(1);
+    expect(() => after.content(file)).toThrow(LOST);
     await add(again(owner), 'Goes on');
     expect(await titles(owner)).toEqual(['Goes on', 'With a draft']);
   });
 
-  it('Spalte fehlt: needs a new value, the last known one is suggested', async () => {
+  it('Spalte fehlt: the last known value takes its place', async () => {
     const ticket = await add(owner, 'Moved');
     await (await owner.open(id)).updateTicket(ticket, { column: 'done' });
     owner = await server.restore(server.backup(), owner);
-    await lose((kind) => kind === 'ticket.update');
-    const [missing] = (await projectOf()).missing;
-    expect(missing).toMatchObject({ ticketId: ticket, needed: { column: 'concept_backlog' } });
-    await expect(close({ acceptLost: true })).rejects.toThrow();
-    await close({ acceptLost: true, values: { [ticket]: { column: 'done' } } });
-    expect((await again(owner).open(id)).state.tickets.get(ticket)?.column).toBe('done');
+    lose('ticket.update');
+    expect((await projectOf()).missing).toMatchObject([{ kind: 'ticket.update', ticketId: ticket, title: 'Moved' }]);
+    await expect(close()).rejects.toThrow(/Content is missing/);
+    await close({ acceptLost: true });
+    expect((await again(owner).open(id)).state.tickets.get(ticket)).toMatchObject({ column: DEFAULT_COLUMNS[0]?.id, texts: { title: 'Moved' } });
+    await (await again(owner).open(id)).updateTicket(ticket, { column: 'done' });
   });
 });
 
@@ -353,26 +342,27 @@ describe('check access', () => {
     await add(owner, 'Private');
     owner = await server.restore(server.backup(), owner);
     hermes = await pairAgain(hermes);
-    const answer = await hermes.api.call<{ entries: { contents: ({ list?: object } | null)[] }[] }>('GET', `/restore/projects/${id}/chain?after=0`);
-    expect(answer.entries.flatMap(({ contents }) => contents).every((content) => content === null || content.list !== undefined)).toBe(true);
+    const answer = await hermes.api.call<{ entries: { blocks: object[] }[] }>('GET', `/restore/projects/${id}/chain?after=0`);
+    expect(Object.keys(answer).sort()).toEqual(['entries', 'head', 'open']);
+    expect(answer.entries.length).toBeGreaterThan(1);
+    expect(new Set(answer.entries.flatMap(({ blocks }) => blocks.map((block) => Object.keys(block).sort().join())))).toEqual(new Set(['hash,id']));
     await expect(hermes.api.call('GET', `/projects/${id}/entries?after=0`)).rejects.toThrow();
     await expect(hermes.api.call('GET', `/restore/projects/${id}/aside?from=0`)).rejects.toThrow();
     await expect(hermes.api.call('PUT', `/restore/projects/${id}/choice`, { hash: 'a'.repeat(64) })).rejects.toThrow();
-    const { state } = new Project(id, hermes.identity, hermes.api, hermes.store);
-    const entry = appendEntry(state.head, { projectId: id, epoch: state.epoch, time: Date.now(), operationId: randomUUID(), changes: [{ kind: 'project.delete', objectId: id }] }, hermes.identity.keys);
-    await expect(hermes.api.call('POST', `/projects/${id}/entries`, { entry, contents: [{}] })).rejects.toThrow();
+    const stored = forged(hermes, new Project(id, hermes.identity, hermes.api, hermes.store), { admin: { project: { step: 'delete' } } });
+    await expect(hermes.api.call('POST', `/projects/${id}/entries`, { ...stored, keys: [] })).rejects.toThrow();
   });
 
   it('Agent nicht neu gekoppelt: his old access is refused, and he is no member of the closing entry', async () => {
     owner = await server.restore(server.backup(), owner);
     await expect(again(hermes).open(id)).rejects.toThrow();
     const project = await close();
-    expect(project.state.list?.members.every(({ computer }) => computer === true)).toBe(true);
+    expect(project.state.members.every(({ computer }) => computer === true)).toBe(true);
     await add(owner, 'New');
     expect(await titles(owner)).toEqual(['New']);
     // Also with an extract of the database, his key opens nothing new
     const own = new Set([hermes, iris].map(({ identity }) => keyId(identity.keys.publicKeys)));
-    const wrapped = sqlite().prepare('SELECT recipient FROM e2e_wrapped_keys WHERE project_id = ? AND epoch = ?').all(id, project.state.list?.epoch) as { recipient: string }[];
+    const wrapped = sqlite().prepare('SELECT recipient FROM sealed_keys WHERE project_id = ? AND epoch = ?').all(id, project.state.epoch) as { recipient: string }[];
     expect(wrapped.length).toBeGreaterThan(0);
     expect(wrapped.filter(({ recipient }) => own.has(recipient))).toEqual([]);
   });
@@ -437,11 +427,11 @@ describe('what the owner signs', () => {
     const early = server.backup();
     await add(hermes, 'Gap');
     await add(hermes, 'Behind the gap');
-    const all = hermes.store.entries(id);
+    const all = storedIn(hermes.store, id);
     owner.store.shorten(id, all.length - 2, () => undefined);
     owner = await server.restore(early, owner);
     hermes = await pairAgain(hermes);
-    server.db.e2e.entries(id, 0, 1);
+    server.db.e2e.entries(id, 0);
     await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: all.slice(-1) });
     const view = await projectOf();
     expect(view.gaps).toMatchObject([{ missingUntil: all.length - 1, known: [{ seq: all.length, kinds: ['ticket.create'] }] }]);
@@ -453,7 +443,7 @@ describe('what the owner signs', () => {
   it('Zwei Rechner mit unterschiedlichen Lücken: together they give the whole history, without a loss', async () => {
     const early = server.backup();
     for (const title of ['One', 'Two', 'Three']) await add(hermes, title);
-    const all = hermes.store.entries(id);
+    const all = storedIn(hermes.store, id);
     const start = all.length - 3;
     owner.store.shorten(id, start, () => undefined);
     owner = await server.restore(early, owner);
@@ -483,7 +473,7 @@ describe('an entry of the valid history is gone', () => {
     owner = await server.restore(server.backup(), owner);
     await close();
     await add(owner, 'Behind the gap');
-    const all = owner.store.entries(id);
+    const all = storedIn(owner.store, id);
     const whole = server.store('third computer');
     fs.cpSync(owner.store.directory, whole.directory, { recursive: true });
     owner.store.shorten(id, known, () => undefined);
@@ -518,30 +508,27 @@ describe('an entry of the valid history is gone', () => {
     await add(at(whole), 'Goes on');
   });
 
-  it('Letzte Einträge und eine frühere Spalte fehlen: both are named, and the project goes on with a new value', async () => {
+  it('Letzte Einträge und eine frühere Spalte fehlen: the loss is named, and the project goes on with the usual value', async () => {
     const ticket = await add(hermes, 'Kept');
     await add(hermes, 'Also gone');
-    const all = hermes.store.entries(id);
-    const at = all.length - 2;
-    owner.store.shorten(id, at + 1, () => undefined);
+    const at = hermes.store.entries(id).length - 1;
+    const content = contentOf(await hermes.open(id), ({ objectId }) => objectId === ticket);
     const copies = [owner.store, hermes.store, iris.store];
-    for (const store of copies) store.shorten(id, Math.min(store.entries(id).length, at + 1), () => undefined);
-    const forget = sqlite();
-    forget.prepare('DELETE FROM e2e_entries WHERE project_id = ? AND seq > ?').run(id, at + 1);
-    const { content } = forget.prepare('SELECT content FROM e2e_contents WHERE project_id = ? AND seq = ?').get(id, at + 1) as { content: string };
-    forget.prepare('UPDATE e2e_contents SET content = NULL WHERE project_id = ? AND seq = ?').run(id, at + 1);
-    expect(content).toMatch(/column/);
-    for (const store of copies) fs.rmSync(path.join(store.directory, `projects/${id}.jsonl`), { force: true });
+    for (const store of copies) store.shorten(id, at, () => undefined);
+    server.db.e2e.shorten(id, at);
+    loseBlocks(server, id, content, ...copies);
+    for (const store of copies) store.remove(`projects/${id}.chain`);
     owner = await server.restore(server.backup(), owner);
     const view = await projectOf();
     expect(view.until).not.toBeNull();
-    const [missing] = view.missing;
-    expect(missing).toMatchObject({ ticketId: ticket });
-    expect(Object.keys(missing?.needed ?? {})).toContain('column');
-    await expect(close({ acceptLost: true })).rejects.toThrow();
-    const project = await close({ acceptLost: true, values: { [ticket]: { ...missing?.needed, column: 'backlog' } as never } });
-    expect(project.state.tickets.get(ticket)?.column).toBe('backlog');
+    expect(view.missing).toMatchObject([{ kind: 'ticket.create', ticketId: ticket }]);
+    await expect(close()).rejects.toThrow(/Content is missing/);
+    const project = await close({ acceptLost: true });
+    expect(project.state.tickets.get(ticket)?.column).toBe(DEFAULT_COLUMNS[0]?.id);
+    expect(titlesOf(project)).toEqual([LOST]);
+    await project.updateTicket(ticket, { title: 'Named again', column: 'backlog' });
     await add(owner, 'Goes on');
+    expect(await titles(owner)).toEqual(['Goes on', 'Named again']);
   });
 });
 
@@ -557,7 +544,7 @@ describe('two confirmed histories', () => {
     const early = new Workspace(owner.identity, copy);
     // The second time nobody remembers the first
     const known = owner.store.entries(id);
-    const length = known.findIndex(({ entry }) => entry.changes.some(({ kind }) => kind === 'restore.close'));
+    const length = known.findIndex(({ admin }) => admin?.close !== undefined);
     owner.store.shorten(id, length, () => undefined);
     owner = await server.restore(start, owner);
     await close();
@@ -591,13 +578,14 @@ describe('deletions that went missing', () => {
     const ticket = await add(owner, 'Delete me');
     await hermes.open(id);
     const backup = server.backup();
-    const older = fs.readFileSync(copyOf(owner));
+    const older = snapshot(owner.store);
     const project = await owner.open(id);
+    const content = contentOf(project, ({ objectId }) => objectId === ticket);
     await project.deleteTicket(ticket);
     await project.purgeTicket(ticket, project.state.head);
     await hermes.open(id);
     // Only Iris is there at first, and she has seen nothing of it. The owner starts from an older copy
-    fs.writeFileSync(copyOf(owner), older);
+    older();
     owner = await server.restore(backup, owner);
     await close();
     expect((await again(owner).open(id)).state.tickets.has(ticket)).toBe(true);
@@ -610,21 +598,18 @@ describe('deletions that went missing', () => {
     expect(titlesOf(after)).toEqual([]);
     hermes = await pairAgain(hermes);
     await again(hermes).open(id);
-    for (const { store } of [owner, hermes]) {
-      const contents = store.entries(id).filter(({ entry }) => entry.changes.some(({ kind, objectId }) => kind === 'ticket.create' && objectId === ticket)).flatMap((local) => local.contents);
-      expect(contents).toEqual([null]);
-    }
+    for (const { store } of [owner, hermes]) expect(blocksLeft(store, id, content)).toEqual([]);
   });
 
   it('Der Eigentümer lässt einen belegten Löschauftrag weg: this is refused', async () => {
     const ticket = await add(owner, 'Delete me');
     const backup = server.backup();
-    const older = fs.readFileSync(copyOf(owner));
+    const older = snapshot(owner.store);
     const project = await owner.open(id);
     await project.deleteTicket(ticket);
     await project.purgeTicket(ticket, project.state.head);
-    const all = owner.store.entries(id);
-    fs.writeFileSync(copyOf(owner), older);
+    const all = storedIn(owner.store, id);
+    older();
     owner = await server.restore(backup, owner);
     await close();
     await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: all });
@@ -648,21 +633,18 @@ describe('decisions in the project directory', () => {
     const source = server.service.createProject('Old').id;
     server.service.createTicket(source, 'Readable');
     const target = await owner.create('New', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
+    await target.addTakenOver([{ kind: 'ticket.create', objectId: '11111111-1111-4111-8111-111111111111', texts: { title: 'Readable', [ORIGIN]: '{}' }, values: { column: 'backlog' } }], 2);
     return { source, target };
-  };
-  const loseList = (projectId: string): void => {
-    sqlite().prepare('UPDATE e2e_contents SET content = NULL WHERE seq = 1 AND change_index = 1 AND project_id = ?').run(projectId);
-    owner.store.remove(`projects/${projectId}.jsonl`);
   };
   const isWritable = (source: string): boolean => { try { server.service.createTicket(source, 'More'); return true; } catch { return false; } };
 
   it('Erste Mitgliederliste fehlt überall: the project stays locked, and giving up its takeover opens the old one', async () => {
     const { source, target } = await start();
     owner = await server.restore(server.backup(), owner);
-    loseList(target.id);
+    damageEntry(server, target.id, 2, owner.store);
     const find = async (): Promise<ProjectRestore> => (await viewOf()).projects.find((project) => project.id === target.id) as ProjectRestore;
     expect(await find()).toMatchObject({ head: null, stuck: { source, sourceExists: true, givenUp: false } });
-    expect((await find()).problem).toMatch(/first member list/);
+    expect((await find()).problem).toMatch(/damaged or incomplete/);
     await expect(restore().giveUp(id, null)).rejects.toThrow(/cannot be checked/);
     expect(isWritable(source)).toBe(false);
     await restore().giveUp(target.id, source);
@@ -683,7 +665,7 @@ describe('decisions in the project directory', () => {
   it('Projekt ohne Übernahme ohne prüfbaren Anfang: is recorded as no longer checkable', async () => {
     const other = await owner.create('Alone', '', DEFAULT_COLUMNS);
     owner = await server.restore(server.backup(), owner);
-    loseList(other.id);
+    damageEntry(server, other.id, 1, owner.store);
     await restore().giveUp(other.id, null);
     expect(owner.directory.decided[other.id]).toEqual({ as: 'uncheckable', of: null });
     expect((await waitingProjects(owner)).has(other.id)).toBe(false);
@@ -701,7 +683,7 @@ describe('decisions in the project directory', () => {
     const { seq, hash } = other.state.tickets.get(gone)?.deleted as { seq: number; hash: string };
     await other.purgeTicket(gone, { seq, hash });
     owner = await server.restore(server.backup(), owner);
-    loseList(other.id);
+    damageEntry(server, other.id, 1, owner.store);
     const rescue = new Rescue(owner);
     const { name, tickets } = await rescue.view(other.id);
     expect(name).toBe('Alone');
@@ -715,7 +697,7 @@ describe('decisions in the project directory', () => {
     const project = await again(owner).open((await rescue.bring(await rescue.view(other.id), 'New', [kept])).id);
     expect(titlesOf(project)).toEqual(['Renamed']);
     const [ticket] = [...project.state.tickets.values()];
-    const comments = ticket?.comments.map((comment) => project.text(comment.body, 'comment', comment.id, 'body')) ?? [];
+    const comments = ticket?.comments.map((comment) => textOf(comment.body)) ?? [];
     expect(comments[0]).toMatch(new RegExp(`Nobody could check who wrote this, .*: ticket ${kept}`));
     expect(comments[1]).toMatch(/^Owner, .*\n\nA comment$/);
   });
@@ -735,10 +717,9 @@ describe('decisions in the project directory', () => {
     await saveDiagram(other, top, { title: 'Flow', diagram });
     const shots = other.state.tickets.get(top)?.drafts[0]?.versions[0]?.screenshots ?? [];
     owner = await server.restore(server.backup(), owner);
-    loseList(other.id);
-    const { file } = shots.find((shot) => shot.id === lost) as { file: string };
-    sqlite().prepare('DELETE FROM e2e_files WHERE hash = ?').run(file);
-    fs.rmSync(path.join(owner.store.directory, `projects/${other.id}.files`), { recursive: true });
+    damageEntry(server, other.id, 1, owner.store);
+    loseBlocks(server, other.id, shots.find((shot) => shot.id === lost)?.file.blocks ?? [], owner.store);
+    owner.store.removeAllBlocks(other.id);
 
     const rescue = new Rescue(owner);
     const { tickets } = await rescue.view(other.id);
@@ -754,19 +735,19 @@ describe('decisions in the project directory', () => {
     await expect(rescue.bring(await rescue.view(other.id), 'New', [base, top], true)).rejects.toThrow();
     server.tamper = undefined;
     const { id: saved } = await new Rescue(again(owner)).bring(await rescue.view(other.id), 'New', [base, top], true);
-    const all = (await again(owner).refresh()).filter(({ state }) => state.sealed['name'] !== undefined);
-    expect(all.filter((project) => project.text(project.state.sealed['name'], 'project', project.id, 'name') === 'New').map((project) => project.id)).toEqual([saved]);
+    const all = (await again(owner).refresh()).filter(({ state }) => state.texts['name'] !== undefined);
+    expect(all.filter((project) => project.state.texts['name'] === 'New').map((project) => project.id)).toEqual([saved]);
     const project = all.find((each) => each.id === saved) as Project;
     expect(titlesOf(project)).toEqual(['Base', 'Top']);
-    expect(project.state.list?.members.filter(({ computer }) => computer !== true)).toEqual([]);
+    expect(project.state.members.filter(({ computer }) => computer !== true)).toEqual([]);
     const [first, second] = [...project.state.tickets.values()];
     expect(second?.dependsOn).toEqual([first?.id]);
     expect(second?.diagrams).toHaveLength(1);
     const version = second?.drafts[0]?.versions[0];
     expect(version).toMatchObject({ review: null, approvedAt: null });
     expect(version?.screenshots).toHaveLength(1);
-    expect(project.content(version?.file as string, second?.id as string, { objectType: 'draft', objectId: second?.drafts[0]?.id as string, field: 'html' }).toString()).toContain('Draft');
-    const comments = second?.comments.map((comment) => project.text(comment.body, 'comment', comment.id, 'body')).join('\n') ?? '';
+    expect(project.content(version?.file as NonNullable<typeof version>['file']).toString()).toContain('Draft');
+    const comments = second?.comments.map((comment) => textOf(comment.body)).join('\n') ?? '';
     for (const part of [`Not brought over: ${missing}`, 'Review by', 'All fine', 'does not count here']) expect(comments).toContain(part);
   });
 
@@ -776,13 +757,13 @@ describe('decisions in the project directory', () => {
     await (await owner.open(id)).setMembers([]);
     const later = await add(owner, 'After the list');
     owner = await server.restore(backup, owner);
-    // The owner was the only one with it, and that copy is damaged
+    // The owner was the only one with it, and the list is damaged there
     const count = server.service.e2e.stateOf(id)?.head.seq ?? 0;
-    const local = owner.store.entries(id);
-    const damaged = local.map(({ entry, contents }, index) => ({ entry, contents: index > count - 1 && entry.changes.some(({ kind }) => kind === 'members.update') ? contents.map(() => null) : contents }));
-    fs.writeFileSync(copyOf(owner), damaged.map((each) => `${JSON.stringify(each)}\n`).join(''));
+    const local = storedIn(owner.store, id);
+    const list = local.findIndex(({ entry }, index) => index >= count && entry.admin?.access !== undefined);
+    owner.store.shorten(id, count, () => undefined);
+    await owner.api.call('POST', `/restore/projects/${id}/entries`, { entries: local.filter((_, index) => index !== list), keys: [] });
     const found = await projectOf();
-    fs.writeFileSync(copyOf(owner), damaged.slice(0, count).map((each) => `${JSON.stringify(each)}\n`).join(''));
     expect(found.gaps).toHaveLength(1);
     await expect(close()).rejects.toThrow();
     const { tickets } = await new Rescue(owner).view(id);
@@ -793,15 +774,13 @@ describe('decisions in the project directory', () => {
 
   it('Zwei freigegebene Ziele: the owner sees both and chooses one', async () => {
     const { source, target: first } = await start();
-    await first.addTakenOver([{ kind: 'takeover.release', objectId: first.id }]);
+    await first.releaseTakeover(first.state.head);
     // The server forgets the first one, and the owner takes the project over again
     const backup = server.backup();
     owner = await server.restore(backup, owner);
-    for (const table of ['e2e_contents', 'e2e_entries', 'e2e_wrapped_keys', 'e2e_restores']) sqlite().prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(first.id);
-    sqlite().prepare('DELETE FROM e2e_projects WHERE id = ?').run(first.id);
-    server.replace(server.backup());
+    forgetProject(server, first.id);
     const second = await owner.create('Again', '', DEFAULT_COLUMNS, [], { source, origin: '{}' });
-    await second.addTakenOver([{ kind: 'takeover.release', objectId: second.id }]);
+    await second.releaseTakeover(second.state.head);
     const { targets } = await viewOf();
     expect(targets).toEqual([{ source, name: 'Old', candidates: expect.arrayContaining([first.id, second.id]) as unknown }]);
     expect(isWritable(source)).toBe(false);

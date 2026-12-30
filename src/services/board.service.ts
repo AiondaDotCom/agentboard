@@ -10,16 +10,17 @@ import { randomUUID } from 'node:crypto';
 import { HtmlDraftService, type ScreenshotInput } from './html-drafts.js';
 import { ProcessDiagramService } from './process-diagrams.js';
 import { DeviceSignInService } from './device-sign-in.js';
-import { E2eProjectService } from './e2e-projects.js';
+import { E2eProjectService, fieldsOf, SavedCopyChangedError } from './e2e-projects.js';
 import { checkOperationIds, OperationService } from './operations.js';
 import { RestoreService } from './restore.js';
 import { OwnerVaultService } from './owner-vault.js';
 import { ProjectDirectoryService } from './project-directory.js';
 import { OwnerKeyService } from './owner-keys.js';
 import { fingerprint, keyId } from '../e2e/keys.js';
-import { readSource, readSourceFile, WriteProtectedError } from './takeover-source.js';
-import type { ChainHead } from '../e2e/chain.js';
-import type { Takeover, TakeoverSource } from '../e2e/takeover.js';
+import { readSource, readSourceFile, readSourceVersion, WriteProtectedError } from './takeover-source.js';
+import type { AccessState, Takeover } from '../e2e/access.js';
+import type { ChainHead } from '../e2e/entry.js';
+import type { TakeoverSource } from '../e2e/takeover-source.js';
 import { reopenColumn, waitingColumns, withoutShownInstruction } from '../columns.js';
 import type { AgentboardDB } from '../db/database.js';
 import { pubsub, EVENTS } from '../graphql/pubsub.js';
@@ -665,6 +666,11 @@ export class BoardService {
     return readSourceFile(this.db, this.requireProject(id).id, draftId, version, screenshotId);
   }
 
+  /** An earlier version of a draft or process diagram, to compare a copy with it. */
+  getTakeoverVersion(id: string, objectId: string, version: number): ReturnType<typeof readSourceVersion> {
+    return readSourceVersion(this.db, this.requireProject(id).id, objectId, version);
+  }
+
   /** Lets in an agent whose own computer was restored from a backup. */
   unblockAgent(id: string, input: unknown): void {
     const { name } = this.getAgentById(id);
@@ -687,17 +693,25 @@ export class BoardService {
   /**
    * Deletes the archive for good. The decision is a signed entry of the encrypted project, stored
    * in the same transaction, so that it is still known after a backup was restored. Once it is
-   * there, the call needs no entry and only removes what is left or has come back.
+   * there, the call needs no entry and only removes what is left or has come back. Then `head` is
+   * the state of the encrypted project that was compared: the readable one could be the last copy
+   * of what was removed there since.
    */
   deleteTakenOverProject(id: string, input: unknown): { wiped: boolean; head: ChainHead | null } {
-    const { project_id: projectId, submission } = input as { project_id?: unknown; submission?: unknown };
+    const { project_id: projectId, submission, head: compared, saved } = input as { project_id?: unknown; submission?: unknown; head?: unknown; saved?: unknown };
     const takenOver = this.e2e.takeoverOf(id);
     if (takenOver?.candidates !== undefined) throw new ConflictError('This project was released to several encrypted ones. Choose the one that counts first');
     if (takenOver?.status !== 'released' || takenOver.projectId !== projectId) throw new ConflictError('Only a project whose takeover was released can be deleted this way');
     if (submission === undefined && takenOver.sourceDeleted !== true) throw new ConflictError('The signed entry that deletes the old project is missing');
+    const copy = saved === undefined ? undefined : fieldsOf(saved);
+    if (copy !== undefined && typeof copy['id'] !== 'string') throw new ValidationError('Invalid "saved" value');
     const project = this.db.getProject(id);
+    const isThere = project !== undefined || this.db.getDeletedProject(id) !== undefined;
+    if (submission === undefined && isThere && (this.e2e.stateOf(takenOver.projectId) as AccessState).head.hash !== compared) throw new ConflictError('The encrypted project was changed since it was compared with the old one. Compare them again');
     // Nothing was added to it since the takeover, so marking and removing it is one step
     const remove = (): void => {
+      // The only other place of what the takeover does not have
+      if (copy !== undefined && isThere && this.e2e.stateOf(copy['id'] as string)?.head.hash !== copy['head']) throw new SavedCopyChangedError('The project with what was saved from the old project was changed since it was checked. Nothing was deleted');
       this.db.deleteProject(id, null);
       const deleted = this.db.getDeletedProject(id);
       if (deleted !== undefined) this.removeProject(deleted);

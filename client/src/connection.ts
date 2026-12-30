@@ -2,7 +2,8 @@ import { isIP } from 'node:net';
 import { keyId, parsePublicKeys } from '../../src/e2e/keys.js';
 import { E2eError } from '../../src/e2e/encoding.js';
 import { fitsInMessage, inParts, Joined, parsePart, type Part } from '../../src/e2e/parts.js';
-import { LARGEST_FIRST_MESSAGE, LARGEST_MESSAGE, startHandshake, type HelloAnswer, type Session } from '../../src/e2e/transport.js';
+import { decodeFrame, encodeFrame, LARGEST_FIRST_MESSAGE, LARGEST_MESSAGE, OutdatedError, startHandshake, type HelloAnswer, type Session } from '../../src/e2e/transport.js';
+import { decodeBody, encodeBody } from '../../src/e2e/wire.js';
 
 /** An answer of the server that is not a success. */
 export class ServerError extends Error {
@@ -40,16 +41,20 @@ export class IncompleteAnswerError extends Error {
 export interface Answer {
   readonly status: number;
   readonly headers: Readonly<Record<string, unknown>>;
+  /** As text. */
   readonly body: string;
+  readonly bytes: Buffer;
 }
 
-export interface InnerRequest { readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly body?: string }
+export interface InnerRequest { readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly body?: string | Buffer }
 
 /** Runs right after the handshake. Nothing else is sent before it is done. */
 export type SignIn = (session: Session, send: (request: InnerRequest) => Promise<Answer>) => Promise<void>;
 
-/** `body` is in Base64 if it is only a part. */
-type Received = Answer & { readonly part?: Part };
+/** As it arrives. `body` can be only a part. */
+interface Received { readonly status: number; readonly headers: Readonly<Record<string, unknown>>; readonly body: Buffer; readonly part?: Part }
+/** Large answers with bytes are never read as text. */
+const answerOf = ({ status, headers }: Received, bytes: Buffer): Answer => ({ status, headers, bytes, get body(): string { return bytes.toString('utf8'); } });
 /** The server has one part of a request and waits for the next. */
 const CONTINUE = 202;
 /** The server has accepted the credentials. */
@@ -57,11 +62,23 @@ const RECOGNISED = 204;
 /** More than any answer needs. The server must not fill the memory of this computer. */
 const MOST_PARTS = 24;
 
+/** Says before any signature that one side is too old. */
+const UPGRADE = 426;
+
 const TIMEOUT = 30_000;
 /** Bytes per millisecond a slow connection still manages. Screenshots make messages of several megabytes. */
 const SLOWEST = 100;
 const FINGERPRINT = /^[0-9a-f]{40}$/;
 const KEY_ID = /^[0-9a-f]{64}$/;
+
+/** Empty if it is something else, for example the page of a proxy. */
+function jsonOf(body: Buffer): Record<string, unknown> {
+  try {
+    return (JSON.parse(body.toString('utf8')) ?? {}) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
 
 const isLoopback = (host: string): boolean => host === 'localhost' || host === '[::1]' || (isIP(host) === 4 && host.startsWith('127.'));
 
@@ -105,7 +122,9 @@ export class Connection {
   /** A new connection of its own, for example for live messages. */
   async open(): Promise<Session> {
     const { hello, finish } = startHandshake(this.credential);
-    const { status, answer } = await this.post('/e/handshake', hello);
+    const { status, body } = await this.post('/e/handshake', 'application/json', Buffer.from(JSON.stringify(hello), 'utf8'));
+    const answer = jsonOf(body);
+    if (status === UPGRADE) throw new OutdatedError(answer['code'] === 'client_outdated' ? 'client_outdated' : 'server_outdated');
     if (status !== 200) throw new ConnectionError(status);
     const shown = keyId(parsePublicKeys((answer as unknown as HelloAnswer).server));
     const expected = shown.startsWith(this.expected) ? shown : this.expected;
@@ -145,17 +164,18 @@ export class Connection {
 
   /** The answer of the server, or only the status if it did not come from the server. */
   private async exchange(session: Session, request: InnerRequest): Promise<Answer | number> {
-    const whole = Buffer.from(JSON.stringify(request), 'utf8');
+    const body = Buffer.from(request.body ?? '');
+    const whole = encodeBody({ ...request, body });
     if (whole.length > LARGEST_FIRST_MESSAGE && !this.recognised.has(session)) {
-      const answer = await this.message(session, Buffer.from(JSON.stringify({ credentials: request.headers }), 'utf8'));
-      if (typeof answer === 'number' || answer.status !== RECOGNISED) return answer;
+      const answer = await this.message(session, encodeBody({ credentials: request.headers }));
+      if (typeof answer === 'number') return answer;
+      if (answer.status !== RECOGNISED) return answerOf(answer, answer.body);
       this.recognised.add(session);
     }
     if (fitsInMessage(whole)) return this.whole(session, await this.message(session, whole));
-    const body = Buffer.from(request.body ?? '', 'utf8');
     let answer: Received | number = 0;
     for (const { part, body: piece } of inParts(body)) {
-      answer = await this.message(session, Buffer.from(JSON.stringify({ ...request, part, body: piece }), 'utf8'));
+      answer = await this.message(session, encodeBody({ ...request, part, body: piece }));
       if (typeof answer === 'number' || answer.status !== CONTINUE) break;
     }
     return this.whole(session, answer);
@@ -163,17 +183,18 @@ export class Connection {
 
   /** Fetches the other parts of an answer that did not fit into one message. */
   private async whole(session: Session, first: Received | number): Promise<Answer | number> {
-    if (typeof first === 'number' || first.part === undefined) return first;
+    if (typeof first === 'number') return first;
+    if (first.part === undefined) return answerOf(first, first.body);
     try {
       const { id, count } = parsePart(first.part, MOST_PARTS);
       const joined = new Joined(id, count);
       let body = joined.add(first.part, first.body);
       for (let index = 1; body === undefined; index++) {
-        const next = await this.message(session, Buffer.from(JSON.stringify({ rest: { id, index } }), 'utf8'));
+        const next = await this.message(session, encodeBody({ rest: { id, index } }));
         if (typeof next === 'number' || next.part === undefined) throw new IncompleteAnswerError();
         body = joined.add(next.part, next.body);
       }
-      return { status: first.status, headers: first.headers, body: body.toString('utf8') };
+      return answerOf(first, body);
     } catch (error) {
       if (error instanceof E2eError) throw new IncompleteAnswerError();
       throw error;
@@ -182,8 +203,8 @@ export class Connection {
 
   private async message(session: Session, content: Buffer): Promise<Received | number> {
     const frame = session.seal('request', content);
-    const { status, answer } = await this.post('/e', { frame }, { 'Agentboard-Session': session.id });
-    return status === 200 ? JSON.parse(session.open('request', answer['frame'], frame.n).content.toString('utf8')) as Received : status;
+    const { status, body } = await this.post('/e', 'application/octet-stream', encodeFrame(frame), { 'Agentboard-Session': session.id });
+    return status === 200 ? decodeBody(session.open('request', decodeFrame(body), frame.n).content) as Received : status;
   }
 
   private async current(): Promise<Session> {
@@ -197,17 +218,16 @@ export class Connection {
     }
   }
 
-  private async post(path: string, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; answer: Record<string, unknown> }> {
-    const text = JSON.stringify(body);
+  private async post(path: string, type: string, content: Buffer, headers: Record<string, string> = {}): Promise<{ status: number; body: Buffer }> {
     // Extended once it is known how much is coming back
     const patience = new AbortController();
     const wait = (length: number): NodeJS.Timeout => setTimeout(() => { patience.abort(new DOMException('The server did not answer in time', 'TimeoutError')); }, TIMEOUT + Math.ceil(length / SLOWEST));
-    let timer = wait(text.length);
+    let timer = wait(content.length);
     try {
-      const response = await fetch(this.server + path, { method: 'POST', redirect: 'error', signal: patience.signal, headers: { 'Content-Type': 'application/json', ...headers }, body: text });
+      const response = await fetch(this.server + path, { method: 'POST', redirect: 'error', signal: patience.signal, headers: { 'Content-Type': type, ...headers }, body: content as Buffer<ArrayBuffer> });
       clearTimeout(timer);
       timer = wait(Number(response.headers.get('content-length') ?? LARGEST_MESSAGE));
-      return { status: response.status, answer: (await response.json().catch(() => null) ?? {}) as Record<string, unknown> };
+      return { status: response.status, body: Buffer.from(await response.arrayBuffer()) };
     } finally {
       clearTimeout(timer);
     }

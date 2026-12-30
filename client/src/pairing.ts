@@ -61,8 +61,8 @@ export class Invitation {
     // The approval could not write there, and the code would be used up by then. Projects that wait after a restore take the agent when they are closed
     const waiting = await waitingProjects(this.workspace);
     const projects = await this.projects(waiting, id !== undefined);
-    const isMember = ({ state }: Project): boolean => id !== undefined && state.list?.members.some((member) => member.agentId === id) === true;
-    const outdated = projects.filter((project) => project.warning !== null && !waiting.has(project.id) && (this.projectIds.includes(project.id) || isMember(project)));
+    const isMember = ({ state }: Project): boolean => id !== undefined && state.members.some((member) => member.agentId === id);
+    const outdated = projects.filter((project) => project.isOutdated && !waiting.has(project.id) && (this.projectIds.includes(project.id) || isMember(project)));
     if (outdated.length > 0) throw new MessageError(message('These projects still belong to the earlier owner keys: {projects}. First change them to the new keys, under "Owner keys and computers". Then create the code.', { projects: listOf(outdated) }));
     const later = projects.filter((project) => waiting.has(project.id) && !project.state.purged && isMember(project));
     this.notes = [];
@@ -71,7 +71,7 @@ export class Invitation {
     if (id !== undefined && unseen.length > 0) this.notes.push(message('Your signed list names encrypted projects that the server does not show and this computer does not know: {projects}. They may be lost, or the server hides them. If this agent is a member there, its old key stays valid in them. Check this on the computer that created them.', { projects: unseen }));
     const { agentId } = await this.call('', { pairingId: this.pairingId, ...(id === undefined ? { name } : { agentId: id }) }) as { agentId: string };
     // The id only counts together with the keys in the signed list, but it must not take over a member
-    const members = [...projects.flatMap((project) => project.state.list?.members ?? []), ...this.workspace.prepared.list()];
+    const members = [...projects.flatMap((project) => project.state.members), ...this.workspace.prepared.list()];
     if (id !== undefined && agentId !== id) throw new Error('The server answered with another agent');
     // The person chose by name, and the server says which id belongs to it
     const signed = id === undefined ? undefined : members.find((member) => member.agentId === id);
@@ -114,7 +114,7 @@ export class Invitation {
     // If one cannot be read, this can be tried again
     const projects = await this.projects(waiting, this.hadKey);
     this.closed = true;
-    const joined = projects.filter(({ state }) => state.list?.members.some((member) => member.agentId === agent.id) === true);
+    const joined = projects.filter(({ state }) => state.members.some((member) => member.agentId === agent.id));
     const chosen = [...new Set([...this.projectIds, ...joined.map((project) => project.id)])];
     // After a restore, the agent first brings back what is missing there. The closing entry makes it a member
     const failed: string[] = [];

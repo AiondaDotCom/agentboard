@@ -3,8 +3,9 @@
 // ---------------------------------------------------------------------------
 
 import type { AgentboardDB } from '../db/database.js';
-import type { Ticket } from '../types.js';
-import type { StoredEntry } from '../db/e2e-store.js';
+import type { Comment, Ticket } from '../types.js';
+import type { ChainHead } from '../e2e/entry.js';
+import { encodeBody, type StoredEntry } from '../e2e/wire.js';
 import { pubsub, EVENTS } from './pubsub.js';
 
 interface SubscriptionArgs {
@@ -17,7 +18,8 @@ export interface GraphqlContext {
   readonly isPerson?: () => boolean;
 }
 
-export function createResolvers(db: AgentboardDB): Record<string, unknown> {
+/** `commentsOf`: the local client can have the same ticket id in two projects. */
+export function createResolvers(db: AgentboardDB, commentsOf = ({ id }: Pick<Ticket, 'id' | 'projectId'>): Comment[] => db.getCommentsByTicket(id)): Record<string, unknown> {
   return {
     Query: {
       projects: (): ReturnType<typeof db.getAllProjects> => db.getAllProjects(),
@@ -36,7 +38,7 @@ export function createResolvers(db: AgentboardDB): Record<string, unknown> {
         if (parent.assigneeId === null) return null;
         return db.getAgentById(parent.assigneeId) ?? null;
       },
-      comments: (parent: { id: string }): ReturnType<typeof db.getCommentsByTicket> => db.getCommentsByTicket(parent.id),
+      comments: (parent: Pick<Ticket, 'id' | 'projectId'>): Comment[] => commentsOf(parent),
     },
     Comment: {
       agent: (parent: { agentId: string }): ReturnType<typeof db.getAgentById> | null => {
@@ -114,8 +116,8 @@ export function createResolvers(db: AgentboardDB): Record<string, unknown> {
           if (!mayRead()) throw new Error('Project not found');
           return pubsub.asyncIterableIterator(EVENTS.ENCRYPTED_ENTRY_ADDED, (payload) => payload['projectId'] === args.projectId && mayRead());
         },
-        resolve: ({ projectId, stored }: { projectId: string; stored: StoredEntry }) => ({
-          projectId, seq: stored.entry.seq, entry: JSON.stringify(stored.entry), contents: JSON.stringify(stored.contents),
+        resolve: ({ projectId, head, stored }: { projectId: string; head: ChainHead; stored: StoredEntry | null }) => ({
+          projectId, ...head, stored: stored === null ? null : encodeBody(stored).toString('base64'),
         }),
       },
     },

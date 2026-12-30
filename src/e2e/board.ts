@@ -1,31 +1,18 @@
 import { waitingColumns } from '../columns.js';
 import { COLUMN_ID_RE, PRIORITIES, WORK_TYPES } from '../types.js';
+import { emptyAccess, type AccessState, type Mark } from './access.js';
 import { applyAttachment, isAttachment, type BoardDiagram, type BoardDraft } from './attachments.js';
-import { E2eError, type Encodable } from './encoding.js';
-import { EMPTY_CHAIN, openingHash, verifyEntry, type ChainChange, type ChainEntry, type ChainHead, type Opening } from './chain.js';
-import { envelopeHash, isEnvelopeSigned, parseEnvelope, type Envelope } from './envelope.js';
-import { keyId, type PublicKeys } from './keys.js';
-import { memberListHash, verifyMemberList, type MemberList } from './membership.js';
-import { isOwnerChange, ownerChangeProblem, ownerIn } from './owner-change.js';
-import { applyClosing, CLOSE, closingOf, closingProblem, lostTexts, missingPart, partKey, type MissingPart } from './restore.js';
-import { DELETE_SOURCE, isTakeoverEntry, takeoverProblem, type Takeover } from './takeover.js';
+import type { Encodable } from './encoding.js';
+import type { ChainHead } from './entry.js';
+import type { PublicKeys } from './keys.js';
+import type { OpenedChange, PlacedFile } from './payload.js';
 
 /**
- * Builds the board of an encrypted project from its signed chain.
- *
- * Server and clients run the same code: the server to enforce the board rules
- * without knowing any content, clients to check that the server did not cheat.
+ * The rules of the board, applied to decrypted changes. Only clients can do that.
+ * Every client comes to the same result, see `history.ts` for the entries that do not count.
  */
 
-/** What a change contains besides the hashes in the chain. Null once removed for good. */
-export interface ChangeContent {
-  readonly sealed?: Readonly<Record<string, Envelope>>;
-  readonly plain?: Readonly<Record<string, Opening>>;
-  readonly list?: MemberList;
-}
-export type EntryContents = readonly (ChangeContent | null)[];
-
-/** The change is valid cryptographically but not allowed on this board. */
+/** The change can be read but is not allowed on this board. */
 export class BoardRuleError extends Error {
   constructor(readonly code: 'forbidden' | 'invalid' | 'not_found' | 'group_claimed' | 'dependencies_open' | 'project_deleted' | 'changed' | 'takeover_running' | 'outdated', message: string) {
     super(message);
@@ -33,18 +20,13 @@ export class BoardRuleError extends Error {
   }
 }
 
-export interface Revision {
-  readonly seq: number;
-  readonly time: number;
-  readonly author: string;
-  readonly field: string;
-  readonly before: Encodable | Envelope;
-  readonly after: Encodable | Envelope;
-}
+/** Null if the text is gone. */
+export type Text = string | null;
+export type Texts = Readonly<Record<string, Text>>;
 
-export interface BoardComment { readonly id: string; readonly author: string; readonly time: number; readonly body: Envelope | null; readonly origin: Envelope | null }
-
-export interface Deletion { readonly seq: number; readonly hash: string; readonly time: number; readonly author: string }
+export interface Revision { readonly seq: number; readonly time: number; readonly author: string; readonly field: string; readonly before: Encodable; readonly after: Encodable }
+export interface BoardComment { readonly id: string; readonly author: string; readonly time: number; readonly body: Text; readonly origin: Text }
+export type Deletion = Mark;
 
 export interface BoardTicket {
   readonly id: string;
@@ -57,50 +39,47 @@ export interface BoardTicket {
   readonly group: string | null;
   readonly assignee: string | null;
   readonly dependsOn: readonly string[];
-  readonly sealed: Readonly<Record<string, Envelope>>;
+  readonly texts: Texts;
   readonly comments: readonly BoardComment[];
   readonly drafts: readonly BoardDraft[];
   readonly diagrams: readonly BoardDiagram[];
   readonly revisions: readonly Revision[];
   readonly deleted: Deletion | null;
-  /** Parts are missing. Fine only if the ticket is removed for good later in the chain. */
+  /** Parts are gone. Fine only if the ticket is removed for good later in the chain. */
   readonly incomplete: boolean;
 }
 
-export interface Author { readonly agentId: string | null; readonly name: string; readonly keys: PublicKeys; readonly computer?: true }
+/** Where a file is. The blocks belong to the entry `seq`. */
+export interface FileRef extends PlacedFile { readonly seq: number; readonly epoch: number }
 
-export interface BoardState {
-  readonly projectId: string;
-  /** The owner at this point of the chain. An earlier one than the current until the project is changed to it. */
-  readonly owner: PublicKeys;
-  readonly head: ChainHead;
-  readonly epoch: number;
+/** One change as its author wrote it. */
+export interface Change {
+  readonly kind: string;
+  readonly objectId: string;
+  /** The ticket, for whatever belongs to one. */
+  readonly parentId?: string;
+  /** The version or deletion it is about. */
+  readonly refers?: ChainHead;
+  readonly content?: Readonly<Record<string, unknown>> | null;
+  readonly file?: FileRef;
+}
+
+export interface BoardState extends AccessState {
   readonly columns: readonly string[];
   /** Project fields such as `name`, `description`, `column:<id>` and `instruction:<id>`. */
-  readonly sealed: Readonly<Record<string, Envelope>>;
-  readonly createdAt: number;
-  readonly list: MemberList | null;
-  /** `<epoch>/<key id>` → hash of the wrapped project key the owner signed last. */
-  readonly wrappedKeys: ReadonlyMap<string, string>;
-  /** Key id → agent, also of former members. The owner has the agent id null. */
-  readonly authors: ReadonlyMap<string, Author>;
+  readonly texts: Texts;
   readonly tickets: ReadonlyMap<string, BoardTicket>;
   readonly usedIds: ReadonlySet<string>;
-  /** Set if the content came from a readable project. */
-  readonly takeover: Takeover | null;
-  readonly deleted: Deletion | null;
-  readonly purged: boolean;
-  readonly incomplete: boolean;
-  /** The last entry that ended the restore of a backup. */
-  readonly closing: (ChainHead & { readonly number: number }) | null;
-  /** By `partKey`: content that is gone, unless its ticket is removed for good later in the chain. */
-  readonly missing: ReadonlyMap<string, MissingPart>;
-  /** What the owner has accepted as lost: `partKey` of contents and hashes of files. */
-  readonly lost: ReadonlySet<string>;
-  /** Epochs whose project key the owner has given up. */
-  readonly lostEpochs: ReadonlySet<number>;
-  /** Agents that were not set up again after a restore. Their tickets stay assigned. */
-  readonly away: ReadonlySet<string>;
+  /** What a running takeover has written. It counts all together with the release. */
+  readonly pending: readonly Change[];
+  /** Entries that do not count, by number, with the reason. They stay in the chain and change nothing. */
+  readonly refused: ReadonlyMap<number, string>;
+  /** Entries nobody can read any more. */
+  readonly gaps: ReadonlySet<number>;
+  /** The entry in which the owner has written down the whole board after a loss. Nothing before it counts. */
+  readonly since: number;
+  /** Why nothing after this point can be shown, or null. */
+  readonly stuck: string | null;
 }
 
 export const TICKET_TEXTS = ['title', 'description', 'blockedReason'] as const;
@@ -112,25 +91,19 @@ export const HISTORY = 'history';
 export const titleField = (column: string): string => `column:${column}`;
 export const instructionField = (column: string): string => `instruction:${column}`;
 const TICKET_VALUES = ['column', 'priority', 'workType', 'group', 'assignee', 'dependsOn'] as const;
-const OWNER_KINDS = new Set([CLOSE, 'owner.change', 'project.create', 'project.restore', 'project.purge', 'members.update', 'ticket.restore', 'ticket.purge', 'takeover.start', 'takeover.release', 'takeover.reject', DELETE_SOURCE, 'draft.approve']);
-/**
- * All a project still accepts after it was removed for good: decisions of the owner,
- * each as an entry of its own, without content, new epoch, member list or keys. None opens it again.
- */
-const PURGED_PROJECT_KINDS = new Set([CLOSE, 'owner.change', 'takeover.reject', DELETE_SOURCE]);
-const DELETED_PROJECT_KINDS = new Set([CLOSE, 'owner.change', 'members.update', 'project.restore', 'project.purge', 'ticket.purge']);
-const MAX_COLUMNS = 20;
+type ValueField = (typeof TICKET_VALUES)[number];
+/** Removing for good needs an order of the owner around it anyway, see `history.ts`. */
+const OWNER_KINDS = new Set(['project.create', 'ticket.restore', 'draft.approve']);
+const REFERRING = new Set(['ticket.purge', 'draft.screenshot', 'draft.review', 'draft.approve', 'diagram.delete']);
+export const MAX_COLUMNS = 20;
 /** One spelling only, so that people and agents can use ids without regard to case. */
 const ID = /^[a-z0-9-]{8,64}$/;
 export const isObjectId = (id: unknown): id is string => typeof id === 'string' && ID.test(id);
-const CONTENT_KINDS = new Set(['project.create', 'project.update', 'members.update', 'ticket.create', 'ticket.update', 'comment.create']);
 
 export function emptyBoard(projectId: string, owner: PublicKeys): BoardState {
   return {
-    projectId, owner, head: EMPTY_CHAIN, epoch: 1, columns: [], sealed: {}, createdAt: 0, list: null, wrappedKeys: new Map(),
-    authors: new Map([[keyId(owner), { agentId: null, name: '', keys: owner }]]),
-    tickets: new Map(), usedIds: new Set([projectId]), takeover: null, deleted: null, purged: false, incomplete: false,
-    closing: null, missing: new Map(), lost: new Set(), lostEpochs: new Set(), away: new Set(),
+    ...emptyAccess(projectId, owner), columns: [], texts: {}, tickets: new Map(), usedIds: new Set([projectId]),
+    pending: [], refused: new Map(), gaps: new Set(), since: 0, stuck: null,
   };
 }
 
@@ -144,65 +117,32 @@ export function rule(ok: boolean, code: BoardRuleError['code'], message: string)
 }
 
 /** The ticket a change belongs to. Its content goes when that ticket is removed for good, and only then. */
-export function ticketIdOf({ kind, objectId, parentId }: ChainChange): string | null {
+export function ticketIdOf({ kind, objectId, parentId }: Pick<Change, 'kind' | 'objectId' | 'parentId'>): string | null {
   if (kind === 'comment.create' || isAttachment(kind)) return parentId ?? null;
   return kind.startsWith('ticket.') ? objectId : null;
 }
 
-/** Keeps only what belongs to a change. Anything else would be stored and passed on unchecked. */
-export function parseContents(entry: ChainEntry, contents: unknown): EntryContents {
-  if (!Array.isArray(contents) || contents.length !== entry.changes.length) throw new E2eError('Content does not match the signed changes');
-  const fields = <T>(value: unknown, parse: (item: unknown) => T): Record<string, T> => {
-    if (typeof value !== 'object' || value === null) throw new E2eError('Malformed content');
-    return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, parse(item)]));
+/** The change of an opened head. Anything unknown in it is refused: another client could understand it differently. */
+export function parseChange({ head, content, file }: OpenedChange, seq: number, epoch: number): Change {
+  const { kind, objectId, parentId, refers, ...rest } = head;
+  const { seq: number, hash, ...more } = (refers ?? {}) as Record<string, unknown>;
+  const isReference = refers === undefined || (Number.isSafeInteger(number) && typeof hash === 'string' && Object.keys(more).length === 0);
+  rule(typeof kind === 'string' && typeof objectId === 'string' && (parentId === undefined || typeof parentId === 'string') && isReference && Object.keys(rest).length === 0, 'invalid', 'Malformed change');
+  return {
+    kind, objectId, ...(parentId === undefined ? {} : { parentId }), ...(refers === undefined ? {} : { refers: { seq: number as number, hash: hash as string } }),
+    ...(content === undefined ? {} : { content }), ...(file === undefined ? {} : { file: { ...file, seq, epoch } }),
   };
-  const opening = (item: unknown): Opening => {
-    const { salt, value } = item as Opening;
-    return { salt, value };
-  };
-  return entry.changes.map(({ kind }, index): ChangeContent | null => {
-    const content = (contents as unknown[])[index];
-    if (content === null) return null;
-    if (typeof content !== 'object') throw new E2eError('Malformed content');
-    const { sealed, plain, list } = content as { sealed?: unknown; plain?: unknown; list?: MemberList };
-    return {
-      ...(sealed === undefined ? {} : { sealed: fields(sealed, parseEnvelope) }),
-      ...(plain === undefined ? {} : { plain: fields(plain, opening) }),
-      ...(kind === 'members.update' && list !== undefined ? { list } : {}),
-    };
-  });
 }
 
-type Draft = { -readonly [K in keyof BoardState]: BoardState[K] } & { tickets: Map<string, BoardTicket>; usedIds: Set<string>; authors: Map<string, Author> };
+export type Draft = { -readonly [K in keyof BoardState]: BoardState[K] } & { tickets: Map<string, BoardTicket>; usedIds: Set<string> };
 
 export interface Step {
   readonly draft: Draft;
-  readonly entry: ChainEntry;
-  readonly change: ChainChange;
-  readonly content: ChangeContent | null;
-  /** This entry, as it is noted at whatever it deletes or saves. */
-  readonly deletion: Deletion;
-}
-
-/** Content must be exactly what was signed: same fields, same hashes, right place and author. */
-export function checkContent({ draft, entry, change, content }: Step, objectType: string, before: Readonly<Record<string, Envelope>>): void {
-  if (content === null) return;
-  const same = (signed: object | undefined, given: object | undefined): boolean =>
-    JSON.stringify(Object.keys(signed ?? {}).sort()) === JSON.stringify(Object.keys(given ?? {}).sort());
-  if (!same(change.sealed, change.kind === 'members.update' ? { list: content.list } : content.sealed) || !same(change.plain, content.plain)) throw new E2eError('Content does not match the signed change');
-  const { projectId } = draft;
-  const { objectId } = change;
-  for (const [field, opening] of Object.entries(content.plain ?? {})) {
-    if (openingHash(opening, { projectId, objectId, field }) !== change.plain?.[field]) throw new E2eError(`Value of "${field}" was changed`);
-  }
-  const author = draft.authors.get(entry.author)?.keys as PublicKeys;
-  for (const [field, given] of Object.entries(content.sealed ?? {})) {
-    const envelope = parseEnvelope(given);
-    if (envelopeHash(envelope) !== change.sealed?.[field]) throw new E2eError(`Content of "${field}" was changed`);
-    if (envelope.author !== entry.author || !isEnvelopeSigned(envelope, { projectId, objectType, objectId, field }, author)) throw new E2eError(`Signature of "${field}" is invalid`);
-    if (envelope.epoch !== entry.epoch) throw new E2eError(`"${field}" uses the key of another epoch`);
-    if (Object.hasOwn(before, field) && envelope.version !== (before[field] as Envelope).version + 1) throw new E2eError(`Unexpected version of "${field}"`);
-  }
+  readonly change: Change;
+  /** The entry, as it is noted at whatever it deletes or saves. */
+  readonly mark: Mark;
+  /** Part of a takeover: with what the owner states about the origin. */
+  readonly isTakenOver: boolean;
 }
 
 export function claimId(draft: Draft, id: string): void {
@@ -218,60 +158,85 @@ export function ticketOf({ draft, change }: Step, id = change.objectId): BoardTi
 }
 
 const isTextOrNull = (value: unknown): boolean => value === null || (typeof value === 'string' && value.trim() !== '' && value.length <= 200);
+const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === 'string');
+const isMember = (draft: Draft, agentId: unknown): boolean => draft.members.some((member) => member.agentId === agentId && member.computer !== true);
 
-function checkValue(draft: Draft, ticketId: string, field: string, value: unknown): void {
+function checkValue(draft: Draft, ticketId: string, field: ValueField, value: unknown): void {
   switch (field) {
-    // With a lost list of columns nobody can tell
-    case 'column': rule(draft.incomplete || draft.columns.includes(value as string), 'invalid', 'Unknown column'); break;
+    case 'column': rule(draft.columns.includes(value as string), 'invalid', 'Unknown column'); break;
     case 'priority': rule((PRIORITIES as readonly unknown[]).includes(value), 'invalid', `"priority" must be one of ${PRIORITIES.join(', ')}`); break;
     case 'workType': rule(value === null || (WORK_TYPES as readonly unknown[]).includes(value), 'invalid', `"work_type" must be one of ${WORK_TYPES.join(', ')}`); break;
     case 'group': rule(isTextOrNull(value), 'invalid', 'Invalid group name'); break;
-    case 'assignee': rule(value === null || draft.list?.members.some((member) => member.agentId === value && member.computer !== true) === true, 'invalid', 'Tickets can only be assigned to members of the project'); break;
-    default: {
-      rule(Array.isArray(value) && value.length <= 100 && new Set(value).size === value.length, 'invalid', 'Dependencies must be a list of different tickets');
-      for (const id of value as unknown[]) {
-        const ticket = draft.tickets.get(id as string);
-        rule(id !== ticketId && ticket?.deleted === null, 'invalid', 'A dependency must be another ticket of this project');
-      }
-    }
+    case 'assignee': rule(value === null || isMember(draft, value), 'invalid', 'Tickets can only be assigned to members of the project'); break;
+    case 'dependsOn':
+      rule(isStrings(value) && value.length <= 100 && new Set(value).size === value.length, 'invalid', 'Dependencies must be a list of different tickets');
+      for (const id of value) rule(id !== ticketId && draft.tickets.get(id)?.deleted === null, 'invalid', 'A dependency must be another ticket of this project');
   }
 }
 
+/** A ticket as the owner has written it down. The same rules as for a change, except for what a taken over ticket or an agent that is not back yet may do. */
+export function checkTicket(draft: Draft, ticket: BoardTicket): void {
+  const { id, assignee, texts } = ticket;
+  checkValue(draft, id, 'priority', ticket.priority);
+  checkValue(draft, id, 'workType', ticket.workType);
+  checkValue(draft, id, 'group', ticket.group);
+  rule(texts['title'] !== undefined && texts['title'] !== '' && Object.keys(texts).every((field) => [...TICKET_TEXTS, ORIGIN, HISTORY].includes(field)), 'invalid', 'A ticket needs a title');
+  rule(isStrings(ticket.dependsOn) && new Set(ticket.dependsOn).size === ticket.dependsOn.length && ticket.dependsOn.length <= 100 && ticket.dependsOn.every((each) => draft.tickets.has(each)) && !dependsOnItself(draft, id), 'invalid', 'Dependencies must be other tickets and not form a circle');
+  rule(ticket.deleted !== null || (draft.columns.includes(ticket.column) && (assignee === null || draft.away.has(assignee) || isMember(draft, assignee))), 'invalid', 'A ticket is in an unknown column or assigned to nobody of the project');
+}
+
+/** Of the ticket and everything in it. */
+export function idsOf({ id, comments, drafts, diagrams }: BoardTicket): string[] {
+  return [id, ...comments.map((comment) => comment.id), ...drafts.flatMap((draft) => [draft.id, ...draft.versions.flatMap(({ screenshots }) => screenshots.map((shot) => shot.id))]), ...diagrams.map((diagram) => diagram.id)];
+}
+
+/** Fields that may be there, and only with text in them. */
+export function textsOf(content: Readonly<Record<string, unknown>>, allowed: readonly string[], message: string): Record<string, string> {
+  rule(Object.entries(content).every(([field, value]) => allowed.includes(field) && typeof value === 'string'), 'invalid', message);
+  return content as Record<string, string>;
+}
+
+export const newTicket = ({ draft, change, mark }: Pick<Step, 'draft' | 'change' | 'mark'>): BoardTicket => ({
+  id: change.objectId, author: mark.author, createdAt: mark.time, updatedAt: mark.time, column: boundsOf(draft).first, priority: 'medium',
+  workType: null, group: null, assignee: null, dependsOn: [], texts: {}, comments: [], drafts: [], diagrams: [], revisions: [], deleted: null, incomplete: false,
+});
+
+export const revise = ({ seq, time, author }: Mark, field: string, before: Encodable, after: Encodable): Revision => ({ seq, time, author, field, before, after });
+
 function changeTicket(step: Step, before: BoardTicket | null): void {
-  const { draft, entry, change, content } = step;
-  const base: BoardTicket = before ?? {
-    id: change.objectId, author: entry.author, createdAt: entry.time, updatedAt: entry.time, column: boundsOf(draft).first, priority: 'medium',
-    workType: null, group: null, assignee: null, dependsOn: [], sealed: {}, comments: [], drafts: [], diagrams: [], revisions: [], deleted: null, incomplete: false,
-  };
-  checkContent(step, 'ticket', base.sealed);
-  const fields = { sealed: Object.keys(change.sealed ?? {}), plain: Object.keys(change.plain ?? {}) };
-  rule(fields.sealed.includes(ORIGIN) === (entry.takeover === true), 'invalid', 'Only taken over tickets have an origin, and they need one');
-  rule(fields.sealed.every((field) => field === ORIGIN || (field === HISTORY && entry.takeover === true) || (TICKET_TEXTS as readonly string[]).includes(field)) && fields.plain.every((field) => (TICKET_VALUES as readonly string[]).includes(field)), 'invalid', 'Unknown ticket field');
+  const { draft, change: { content = {} }, mark, isTakenOver } = step;
+  const base = before ?? newTicket(step);
   if (content === null) {
-    draft.tickets.set(base.id, { ...base, updatedAt: entry.time, sealed: { ...base.sealed, ...lostTexts(step, base.sealed) }, incomplete: true });
+    // What it changed is gone with its content. A new ticket has at least its place
+    draft.tickets.set(base.id, { ...base, updatedAt: mark.time, texts: before === null ? { title: null } : base.texts, incomplete: true });
     return;
   }
-  const values = Object.fromEntries(Object.entries(content.plain ?? {}).map(([field, opening]) => [field, opening.value]));
-  for (const [field, value] of Object.entries(values)) checkValue(draft, base.id, field, value);
-  const revision = (field: string, old: Encodable | Envelope, after: Encodable | Envelope): Revision => ({ seq: entry.seq, time: entry.time, author: entry.author, field, before: old, after });
+  const isValue = (field: string): field is ValueField => (TICKET_VALUES as readonly string[]).includes(field);
+  const given = Object.entries(content);
+  const values = Object.fromEntries(given.filter(([field]) => isValue(field))) as Record<string, Encodable>;
+  const texts = textsOf(Object.fromEntries(given.filter(([field]) => !isValue(field))), [...TICKET_TEXTS, ...(isTakenOver ? [ORIGIN, HISTORY] : [])], 'Unknown ticket field');
+  rule(!isTakenOver || texts[ORIGIN] !== undefined, 'invalid', 'A taken over ticket needs its origin');
+  for (const [field, value] of Object.entries(values)) checkValue(draft, base.id, field as ValueField, value);
   const revisions = before === null ? [] : [
-    ...Object.entries(content.sealed ?? {}).map(([field, envelope]) => revision(field, base.sealed[field] ?? null, envelope)),
-    ...Object.entries(values).map(([field, value]) => revision(field, base[field as (typeof TICKET_VALUES)[number]], value)),
+    ...Object.entries(texts).map(([field, text]) => revise(mark, field, base.texts[field] ?? null, text)),
+    ...Object.entries(values).map(([field, value]) => revise(mark, field, base[field as ValueField], value)),
   ];
-  const next: BoardTicket = { ...base, ...values, updatedAt: entry.time, sealed: { ...base.sealed, ...content.sealed }, revisions: [...base.revisions, ...revisions] };
-  rule(next.sealed['title'] !== undefined, 'invalid', 'A ticket needs a title');
+  const next: BoardTicket = { ...base, ...values, updatedAt: mark.time, texts: { ...base.texts, ...texts }, revisions: [...base.revisions, ...revisions] };
+  rule(next.texts['title'] !== undefined && next.texts['title'] !== '', 'invalid', 'A ticket needs a title');
   draft.tickets.set(next.id, next);
   if ('dependsOn' in values) rule(!dependsOnItself(draft, next.id), 'invalid', 'Dependencies must not form a circle');
   // Readable projects allow reopening a dependency later, so a taken over ticket can already be further
-  if (entry.takeover !== true && ('dependsOn' in values || 'column' in values)) checkDependencies(draft, next);
+  if (!isTakenOver && ('dependsOn' in values || 'column' in values)) checkDependencies(draft, next);
 }
 
-function dependsOnItself(draft: Draft, id: string): boolean {
+export function dependsOnItself(draft: Pick<BoardState, 'tickets'>, id: string): boolean {
   const seen = new Set<string>();
-  const open = [...(draft.tickets.get(id) as BoardTicket).dependsOn];
+  /** A ticket only goes once nothing depends on it any more. */
+  const dependenciesOf = (each: string): readonly string[] => (draft.tickets.get(each) as BoardTicket).dependsOn;
+  const open = [...dependenciesOf(id)];
   for (let next = open.pop(); next !== undefined; next = open.pop()) {
     if (next === id) return true;
-    if (!seen.has(next)) open.push(...(draft.tickets.get(next) as BoardTicket).dependsOn);
+    if (!seen.has(next)) open.push(...dependenciesOf(next));
     seen.add(next);
   }
   return false;
@@ -280,7 +245,7 @@ function dependsOnItself(draft: Draft, id: string): boolean {
 /** Nothing is known about an incomplete ticket, so it cannot stand in the way. */
 export function unfinishedDependencies(state: Pick<BoardState, 'columns' | 'tickets'>, ticket: BoardTicket): string[] {
   const { last } = boundsOf(state);
-  return ticket.dependsOn.filter((id) => { const other = state.tickets.get(id) as BoardTicket; return !other.incomplete && other.column !== last; });
+  return ticket.dependsOn.filter((id) => { const other = state.tickets.get(id); return other !== undefined && !other.incomplete && other.column !== last; });
 }
 
 function checkDependencies(draft: Draft, ticket: BoardTicket): void {
@@ -291,123 +256,82 @@ function checkDependencies(draft: Draft, ticket: BoardTicket): void {
 }
 
 function deleteTicket(step: Step): void {
-  const { draft, entry, deletion } = step;
+  const { draft, mark } = step;
   const ticket = ticketOf(step);
+  rule(ticket.deleted === null, 'invalid', 'The ticket is already deleted');
   // Dependencies end in both directions; the history keeps them
   const without = (other: BoardTicket, dependsOn: readonly string[]): BoardTicket => ({
-    ...other, dependsOn, updatedAt: entry.time,
-    revisions: [...other.revisions, { seq: entry.seq, time: entry.time, author: entry.author, field: 'dependsOn', before: other.dependsOn, after: dependsOn }],
+    ...other, dependsOn, updatedAt: mark.time, revisions: [...other.revisions, revise(mark, 'dependsOn', other.dependsOn, dependsOn)],
   });
   for (const other of draft.tickets.values()) {
     if (other.dependsOn.includes(ticket.id)) draft.tickets.set(other.id, without(other, other.dependsOn.filter((id) => id !== ticket.id)));
   }
-  draft.tickets.set(ticket.id, { ...(ticket.dependsOn.length > 0 ? without(ticket, []) : ticket), updatedAt: entry.time, deleted: deletion });
+  draft.tickets.set(ticket.id, { ...(ticket.dependsOn.length > 0 ? without(ticket, []) : ticket), updatedAt: mark.time, deleted: mark });
 }
 
 function restoreTicket(step: Step): void {
-  const { draft, entry } = step;
+  const { draft, mark } = step;
   const ticket = ticketOf(step);
+  rule(ticket.deleted !== null, 'invalid', 'The ticket is not deleted');
   const { first } = boundsOf(draft);
-  const revision = (field: 'assignee' | 'column', after: Encodable): Revision[] =>
-    (ticket[field] === after ? [] : [{ seq: entry.seq, time: entry.time, author: entry.author, field, before: ticket[field], after }]);
   draft.tickets.set(ticket.id, {
-    ...ticket, deleted: null, assignee: null, column: first, updatedAt: entry.time,
-    revisions: [...ticket.revisions, ...revision('assignee', null), ...revision('column', first)],
+    ...ticket, deleted: null, assignee: null, column: first, updatedAt: mark.time,
+    revisions: [
+      ...ticket.revisions, ...(ticket.assignee === null ? [] : [revise(mark, 'assignee', ticket.assignee, null)]),
+      ...(ticket.column === first ? [] : [revise(mark, 'column', ticket.column, first)]),
+    ],
   });
 }
 
 /** An order must name the deletion it was given for, or later content would be lost. */
-function requireSameDeletion(change: ChainChange, deletion: Deletion | null): void {
-  rule(deletion !== null, 'invalid', 'Only deleted items can be removed for good');
-  rule(change.refers?.seq === deletion.seq && change.refers.hash === deletion.hash, 'changed', 'It was restored and deleted again in the meantime. Check it once more before deleting it for good');
+function purgeTicket(step: Step): void {
+  const { deleted } = ticketOf(step);
+  const { refers, objectId } = step.change;
+  rule(deleted !== null, 'invalid', 'Only deleted items can be removed for good');
+  rule(refers?.seq === deleted.seq && refers.hash === deleted.hash, 'changed', 'It was restored and deleted again in the meantime. Check it once more before deleting it for good');
+  step.draft.tickets.delete(objectId);
 }
 
-function updateProject(step: Step): void {
-  const { draft, entry, change, content } = step;
-  checkContent(step, 'project', draft.sealed);
-  if (content === null) { draft.incomplete = true; draft.sealed = { ...draft.sealed, ...lostTexts(step, draft.sealed) }; return; }
-  const columns = (content.plain?.['columns']?.value ?? draft.columns) as string[];
-  rule(Array.isArray(columns) && columns.length >= 2 && columns.length <= MAX_COLUMNS && new Set(columns).size === columns.length && columns.every((id) => typeof id === 'string' && COLUMN_ID_RE.test(id)), 'invalid', `A board needs 2 to ${String(MAX_COLUMNS)} different columns`);
-  rule(Object.keys(change.plain ?? {}).every((field) => field === 'columns'), 'invalid', 'Unknown project field');
-  const sealed = { ...draft.sealed, ...content.sealed };
-  const columnFields = new Set(columns.flatMap((id) => [titleField(id), instructionField(id)]));
-  for (const field of Object.keys(content.sealed ?? {})) {
-    rule(['name', 'description'].includes(field) || (field === ORIGIN && entry.takeover === true) || columnFields.has(field), 'invalid', 'Unknown project field');
-  }
-  rule(sealed['name'] !== undefined && columns.every((id) => sealed[`column:${id}`] !== undefined), 'invalid', 'A name for the project and every column is needed');
+function updateProject({ draft, change: { content = {} }, isTakenOver }: Step): void {
+  if (content === null) return;
+  const { columns = draft.columns, ...rest } = content;
+  rule(isStrings(columns) && columns.length >= 2 && columns.length <= MAX_COLUMNS && new Set(columns).size === columns.length && columns.every((id) => COLUMN_ID_RE.test(id)), 'invalid', `A board needs 2 to ${String(MAX_COLUMNS)} different columns`);
+  const allowed = ['name', 'description', ...(isTakenOver ? [ORIGIN] : []), ...columns.flatMap((id) => [titleField(id), instructionField(id)])];
+  const texts = { ...draft.texts, ...textsOf(rest, allowed, 'Unknown project field') };
+  const isNamed = (field: string): boolean => texts[field] !== undefined && texts[field] !== '';
+  rule(isNamed('name') && columns.every((id) => isNamed(titleField(id))), 'invalid', 'A name for the project and every column is needed');
   rule([...draft.tickets.values()].every((ticket) => ticket.deleted !== null || ticket.incomplete || columns.includes(ticket.column)), 'invalid', 'Columns that still contain tickets cannot be removed');
   draft.columns = columns;
-  // Texts of removed columns stay, so that their version keeps counting
-  draft.sealed = sealed;
+  // Those of a removed column go with it. It starts empty if it comes back
+  draft.texts = Object.fromEntries(Object.entries(texts).filter(([field]) => allowed.includes(field) || field === ORIGIN));
 }
 
-function updateMembers(step: Step, owner: PublicKeys): void {
-  const { draft, change, content } = step;
-  const list = content?.list;
-  if (list === undefined) throw new E2eError('Member list is missing');
-  checkContent(step, 'members', {});
-  if (memberListHash(list) !== change.sealed?.['list']) throw new E2eError('Member list was changed');
-  verifyMemberList(list, draft.list, draft.projectId, owner);
-  draft.list = list;
-  draft.epoch = list.epoch;
-  draft.wrappedKeys = new Map([...draft.wrappedKeys, ...Object.entries(list.keys)]);
-  for (const { agentId, name, keys, computer } of list.members) draft.authors.set(keyId(keys), { agentId, name, keys, ...(computer === undefined ? {} : { computer }) });
+function addComment(step: Step): void {
+  const { draft, change, mark, isTakenOver } = step;
+  const ticket = ticketOf(step, change.parentId);
+  rule(ticket.deleted === null, 'invalid', 'The ticket is deleted');
+  claimId(draft, change.objectId);
+  const { content = {} } = change;
+  const { body = null, [ORIGIN]: origin = null }: Record<string, string | null> = content === null ? {} : textsOf(content, ['body', ...(isTakenOver ? [ORIGIN] : [])], 'A comment needs a text');
+  rule(content === null || (body !== null && body.trim() !== '' && (origin !== null) === isTakenOver), 'invalid', 'A comment needs a text');
+  const comment = { id: change.objectId, author: mark.author, time: mark.time, body, origin };
+  draft.tickets.set(ticket.id, { ...ticket, comments: [...ticket.comments, comment], updatedAt: mark.time, incomplete: ticket.incomplete || content === null });
 }
 
-function applyChange(step: Step, line: readonly [PublicKeys, ...PublicKeys[]]): void {
-  const [owner] = line;
-  const { draft, entry, change, content, deletion } = step;
-  const isOwner = entry.author === keyId(owner);
-  rule(isOwner || !OWNER_KINDS.has(change.kind), 'forbidden', 'Only the owner may do this');
-  rule(draft.deleted === null || DELETED_PROJECT_KINDS.has(change.kind) || (change.kind === 'ticket.update' && isOwner) || closingOf(entry) !== undefined || (draft.purged && PURGED_PROJECT_KINDS.has(change.kind)), 'project_deleted', 'The project is deleted');
-  if (isAttachment(change.kind)) { applyAttachment(step); return; }
-  if (!change.kind.startsWith('ticket.') && change.kind !== 'comment.create') rule(change.objectId === draft.projectId, 'invalid', 'Change names another project');
-
-  rule(change.parentId === undefined || ['comment.create', 'takeover.start', DELETE_SOURCE].includes(change.kind), 'invalid', 'Only a comment belongs to another item');
-  rule(change.refers === undefined || change.kind.endsWith('.purge'), 'invalid', 'Only removing for good refers to a deletion');
-  rule((change.closing !== undefined) === (change.kind === CLOSE), 'invalid', 'Only a closing entry says how a restore ends');
-  if (!CONTENT_KINDS.has(change.kind)) {
-    rule(Object.keys({ ...change.sealed, ...change.plain }).length === 0, 'invalid', 'This kind of change has no content');
-    checkContent(step, 'none', {});
-  }
-
-  switch (change.kind) {
+export function applyChange(step: Step, isOwner: boolean): void {
+  const { draft, change } = step;
+  const { kind, objectId, parentId, refers, content, file } = change;
+  rule(isOwner || !OWNER_KINDS.has(kind), 'forbidden', 'Only the owner may do this');
+  rule((refers !== undefined) === (REFERRING.has(kind) && !step.isTakenOver), 'invalid', 'This kind of change must name a version or deletion, or must not');
+  if (isAttachment(kind)) { applyAttachment(step); return; }
+  rule(file === undefined && (parentId === undefined) === (kind !== 'comment.create'), 'invalid', 'Only a comment belongs to another item');
+  rule(!kind.startsWith('project.') || objectId === draft.projectId, 'invalid', 'Change names another project');
+  rule((content !== undefined) === ['project.create', 'project.update', 'ticket.create', 'ticket.update', 'comment.create'].includes(kind), 'invalid', 'This kind of change needs content, or has none');
+  switch (kind) {
     case 'project.create':
-      rule(draft.columns.length === 0, 'invalid', 'The project already exists');
-      draft.createdAt = entry.time;
-      updateProject(step);
-      break;
     case 'project.update': updateProject(step); break;
-    // Who may sign this is decided before, see `ownerIn`
-    case 'owner.change':
-      draft.owner = owner;
-      draft.authors.set(entry.author, { agentId: null, name: '', keys: owner });
-      draft.lostEpochs = new Set([...draft.lostEpochs, ...change.epochs ?? []]);
-      break;
-    case 'members.update': updateMembers(step, owner); break;
-    case CLOSE: applyClosing(step, line.slice(1)); break;
-    case 'project.delete': rule(draft.deleted === null, 'invalid', 'The project is already deleted'); draft.deleted = deletion; break;
-    case 'project.restore': rule(draft.deleted !== null, 'invalid', 'The project is not deleted'); rule(draft.takeover?.status !== 'rejected', 'invalid', 'A rejected takeover cannot be restored. Start a new one instead'); draft.deleted = null; break;
-    case 'takeover.start':
-      rule(change.parentId !== undefined && change.parentId !== draft.projectId, 'invalid', 'A takeover names the readable project');
-      draft.takeover = { source: change.parentId, status: 'running' };
-      break;
-    case 'takeover.release': draft.takeover = { ...draft.takeover as Takeover, status: 'released' }; break;
-    // Hides the new project for good, so that work continues in one place only
-    case 'takeover.reject': draft.takeover = { ...draft.takeover as Takeover, status: 'rejected' }; draft.deleted ??= deletion; break;
-    case DELETE_SOURCE:
-      rule(change.parentId === draft.takeover?.source, 'invalid', 'Only the readable project of this takeover can be deleted');
-      draft.takeover = { ...draft.takeover as Takeover, sourceDeleted: true };
-      break;
-    case 'project.purge':
-      requireSameDeletion(change, draft.deleted);
-      draft.tickets = new Map();
-      draft.sealed = {};
-      draft.incomplete = false;
-      draft.purged = true;
-      break;
     case 'ticket.create':
-      claimId(draft, change.objectId);
+      claimId(draft, objectId);
       changeTicket(step, null);
       break;
     case 'ticket.update': {
@@ -416,87 +340,30 @@ function applyChange(step: Step, line: readonly [PublicKeys, ...PublicKeys[]]): 
       changeTicket(step, ticket);
       break;
     }
-    case 'ticket.delete': rule(ticketOf(step).deleted === null, 'invalid', 'The ticket is already deleted'); deleteTicket(step); break;
-    case 'ticket.restore': rule(ticketOf(step).deleted !== null, 'invalid', 'The ticket is not deleted'); restoreTicket(step); break;
-    case 'ticket.purge':
-      requireSameDeletion(change, ticketOf(step).deleted);
-      draft.tickets.delete(change.objectId);
-      break;
-    case 'comment.create': {
-      const ticket = ticketOf(step, change.parentId);
-      rule(ticket.deleted === null, 'invalid', 'The ticket is deleted');
-      claimId(draft, change.objectId);
-      checkContent(step, 'comment', {});
-      rule(Object.keys(change.sealed ?? {}).sort().join() === (entry.takeover === true ? `body,${ORIGIN}` : 'body') && Object.keys(change.plain ?? {}).length === 0, 'invalid', 'A comment needs a text');
-      const { body = null, [ORIGIN]: origin = null } = content?.sealed ?? lostTexts(step);
-      const comment = { id: change.objectId, author: entry.author, time: entry.time, body, origin };
-      draft.tickets.set(ticket.id, { ...ticket, comments: [...ticket.comments, comment], updatedAt: entry.time, incomplete: ticket.incomplete || content === null });
-      break;
-    }
-    default: throw new E2eError('Unknown kind of change');
+    case 'ticket.delete': deleteTicket(step); break;
+    case 'ticket.restore': restoreTicket(step); break;
+    case 'ticket.purge': purgeTicket(step); break;
+    case 'comment.create': addComment(step); break;
+    default: throw new BoardRuleError('invalid', 'Unknown kind of change');
   }
 }
 
-/** Rules that concern several tickets at once and hold after every entry. */
-function checkBoard(draft: Draft): void {
-  if (draft.deleted !== null) return;
+/** Assignments of whoever the owner removed end. Whoever is only not back yet after a restore keeps them. */
+export function releaseTickets(draft: Draft, mark: Mark, isGone: (agentId: string) => boolean): void {
+  for (const ticket of [...draft.tickets.values()]) {
+    if (ticket.deleted !== null || ticket.assignee === null || !isGone(ticket.assignee)) continue;
+    draft.tickets.set(ticket.id, { ...ticket, assignee: null, updatedAt: mark.time, revisions: [...ticket.revisions, revise(mark, 'assignee', ticket.assignee, null)] });
+  }
+}
+
+/** Agent → group rule: concerns several tickets at once and holds after every entry. */
+export function checkGroups(draft: Pick<BoardState, 'columns' | 'tickets'>): void {
   const { last } = boundsOf(draft);
   const claims = new Map<string, string>();
   for (const ticket of draft.tickets.values()) {
-    if (ticket.deleted !== null || ticket.incomplete || ticket.assignee === null) continue;
-    rule(draft.away.has(ticket.assignee) || draft.list?.members.some((member) => member.agentId === ticket.assignee) === true, 'invalid', 'Tickets of a former member must be unassigned');
-    if (ticket.group === null || ticket.column === last) continue;
+    if (ticket.deleted !== null || ticket.incomplete || ticket.assignee === null || ticket.group === null || ticket.column === last) continue;
     const holder = claims.get(ticket.group) ?? ticket.assignee;
     rule(holder === ticket.assignee, 'group_claimed', `Group "${ticket.group}" already belongs to another agent`);
     claims.set(ticket.group, holder);
   }
-}
-
-/**
- * Returns the board after this entry, or throws and leaves the given one untouched.
- * `confirmed` is the current owner, `former` the ones before, newest first.
- */
-export function applyEntry(state: BoardState, entry: ChainEntry, contents: EntryContents, confirmed: PublicKeys, former: readonly PublicKeys[] = []): BoardState {
-  const owner = ownerIn(state, entry, confirmed, former);
-  const head = verifyEntry(state.head, entry, state.projectId, currentAuthor(state, entry.author, owner));
-  if (contents.length !== entry.changes.length) throw new E2eError('Content does not match the signed changes');
-  const isClosing = closingOf(entry) !== undefined;
-  rule(!state.purged || (entry.changes.length === 1 && entry.changes.every(({ kind }) => PURGED_PROJECT_KINDS.has(kind))), 'project_deleted', 'The project was removed for good');
-  rule((entry.seq === 1) === (entry.changes[0]?.kind === 'project.create'), 'invalid', 'A project starts with its creation');
-  rule(entry.author === keyId(owner) || !isTakeoverEntry(entry), 'forbidden', 'Only the owner may start, release or reject a takeover');
-  const problem = takeoverProblem(state.takeover, entry, contents);
-  rule(problem === null, 'takeover_running', problem ?? '');
-  const draft: Draft = { ...state, head, tickets: new Map(state.tickets), usedIds: new Set(state.usedIds), authors: new Map(state.authors) };
-  if (entry.seq === 1) Object.assign(draft, { owner, authors: emptyBoard(state.projectId, owner).authors });
-
-  const deletion = { ...head, time: entry.time, author: entry.author };
-  // Members first: the rest of the entry already belongs to the new epoch
-  entry.changes.forEach((change, index) => {
-    const content = contents[index] ?? null;
-    const part = content === null ? missingPart(entry, change, index, ticketIdOf(change)) : null;
-    if (part !== null) draft.missing = new Map([...draft.missing, [partKey(part), part]]);
-    applyChange({ draft, entry, change, content, deletion }, [owner, confirmed, ...former]);
-    if (change.kind.endsWith('.purge')) draft.missing = new Map([...draft.missing].filter(([, { ticketId }]) => change.kind === 'ticket.purge' && ticketId !== change.objectId));
-  });
-  rule(draft.list !== null, 'invalid', 'A project needs a member list');
-  const incomplete = isOwnerChange(entry) ? ownerChangeProblem(entry, state, draft.list, owner) : null;
-  rule(incomplete === null, 'invalid', incomplete ?? '');
-  const unclosed = isClosing ? closingProblem(entry, state, draft.epoch) : null;
-  rule(unclosed === null, 'invalid', unclosed ?? '');
-  if (draft.away.size > 0) draft.away = new Set([...draft.away].filter((id) => !(draft.list as MemberList).members.some(({ agentId }) => agentId === id)));
-  if (entry.epoch !== draft.epoch) throw new E2eError('Entry uses the key of another epoch');
-  checkBoard(draft);
-  return draft;
-}
-
-/** Keys of the author if it may write now: the owner or a current member. */
-function currentAuthor(state: BoardState, author: string, owner: PublicKeys): PublicKeys | undefined {
-  if (author === keyId(owner)) return owner;
-  return state.list?.members.find((member) => keyId(member.keys) === author)?.keys;
-}
-
-/** Items whose content is gone although nobody with the right to do so removed it. */
-export function missingContent(state: BoardState): string[] {
-  const tickets = [...state.tickets.values()].filter((ticket) => ticket.incomplete).map((ticket) => ticket.id);
-  return state.incomplete ? [state.projectId, ...tickets] : tickets;
 }

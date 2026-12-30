@@ -3,8 +3,10 @@ import { E2eError } from './encoding.js';
 /**
  * Which projects the owner knows, and how each one is kept. Signed by the owner, so
  * that no server can show an encrypted project as readable or invent a readable twin.
+ * `deleted`: a readable project that was removed for good after its takeover. Says neither
+ * its name nor where work goes on. Every client forgets what it still has of it.
  */
-export type ProjectMode = 'plain' | 'encrypted';
+export type ProjectMode = 'plain' | 'encrypted' | 'deleted';
 
 /**
  * After a restore of the server. `uncheckable`: the first member list of this
@@ -29,6 +31,7 @@ export interface ProjectDirectory {
 
 export const DIRECTORY_PURPOSE = 'project-directory';
 export const PROJECT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const MODES: readonly ProjectMode[] = ['plain', 'encrypted', 'deleted'];
 const MAX_PROJECTS = 10_000;
 const MAX_NAME = 1000;
 const sorted = <T>(entries: [string, T][]): Record<string, T> => Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : 1)));
@@ -43,7 +46,7 @@ export function parseDirectory(value: unknown): ProjectDirectory {
   const entries = Object.entries(projects as Record<string, unknown>);
   if (entries.length > MAX_PROJECTS) throw new E2eError('The project directory is too large');
   for (const [id, mode] of entries) {
-    if (!PROJECT_ID.test(id) || (mode !== 'plain' && mode !== 'encrypted')) throw new E2eError('The project directory has an invalid entry');
+    if (!PROJECT_ID.test(id) || !MODES.includes(mode as ProjectMode)) throw new E2eError('The project directory has an invalid entry');
   }
   if (typeof names !== 'object' || names === null) throw new E2eError('The project directory has invalid names');
   const named = Object.entries(names as Record<string, unknown>);
@@ -64,9 +67,9 @@ function parseDecided(value: unknown): Record<string, Decided> {
   return Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
-/** An encrypted project stays encrypted for good. A readable one may be withdrawn. */
+/** An encrypted project stays encrypted for good, and a deleted one deleted. A readable one may be withdrawn. */
 export function downgraded(before: ProjectDirectory, after: ProjectDirectory): string[] {
-  return Object.keys(before.projects).filter((id) => before.projects[id] === 'encrypted' && after.projects[id] !== 'encrypted');
+  return Object.keys(before.projects).filter((id) => before.projects[id] !== 'plain' && after.projects[id] !== before.projects[id]);
 }
 
 /** Such a decision stays, also when a copy of the project turns up. Only the target of an old project can be chosen again. */

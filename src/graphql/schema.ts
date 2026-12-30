@@ -128,12 +128,12 @@ export const typeDefs = gql`
     timestamp: String!
   }
 
-  """One signed change of an encrypted project. Both fields are JSON; only members can decrypt the contents."""
+  """A new entry of an encrypted project. The field stored is the entry with its encrypted blocks in the form of src/e2e/wire.ts, in Base64. Null if it is large: then clients fetch it."""
   type EncryptedEntry {
     projectId: ID!
     seq: Int!
-    entry: String!
-    contents: String!
+    hash: String!
+    stored: String
   }
 
   type Query {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { E2eError, fromBase64, toBase64 } from './encoding.js';
+import { E2eError } from './encoding.js';
 import { LARGEST_MESSAGE } from './transport.js';
 
 /**
@@ -7,17 +7,17 @@ import { LARGEST_MESSAGE } from './transport.js';
  * messages stay as they are, and nobody has to take in more at once than before.
  */
 
-/** Bytes of one part. In Base64 it leaves room for path and headers. */
-export const PART_SIZE = 12_000_000;
+/** Bytes of one part. Leaves room for path and headers. */
+export const PART_SIZE = 16_000_000;
 
 /** `id` belongs to one request or answer, `index` counts from 0. */
 export interface Part { readonly id: string; readonly index: number; readonly count: number }
 
 export const fitsInMessage = (message: Uint8Array): boolean => message.length <= LARGEST_MESSAGE;
 export const countParts = (body: Uint8Array): number => Math.ceil(body.length / PART_SIZE);
-export const partOf = (body: Uint8Array, index: number): string => toBase64(body.subarray(index * PART_SIZE, (index + 1) * PART_SIZE));
+export const partOf = (body: Uint8Array, index: number): Buffer => Buffer.from(body.buffer, body.byteOffset, body.length).subarray(index * PART_SIZE, (index + 1) * PART_SIZE);
 
-export function* inParts(body: Uint8Array): Generator<{ part: Part; body: string }> {
+export function* inParts(body: Uint8Array): Generator<{ part: Part; body: Buffer }> {
   const [id, count] = [randomUUID(), countParts(body)];
   for (let index = 0; index < count; index++) yield { part: { id, index, count }, body: partOf(body, index) };
 }
@@ -39,9 +39,9 @@ export class Joined {
   /** The whole body with its last part. */
   add({ id, index, count }: Part, body: unknown): Buffer | undefined {
     if (id !== this.id || count !== this.count || index !== this.pieces.length) throw new E2eError('A part is missing');
-    const piece = fromBase64(body);
-    if (piece.length > PART_SIZE) throw new E2eError('Too large');
-    this.pieces.push(piece);
+    if (!Buffer.isBuffer(body)) throw new E2eError('Malformed part');
+    if (body.length > PART_SIZE) throw new E2eError('Too large');
+    this.pieces.push(body);
     return this.pieces.length === count ? Buffer.concat(this.pieces) : undefined;
   }
 }

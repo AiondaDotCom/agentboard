@@ -1,6 +1,6 @@
 import type { BatchOperationResult, Project as PlainProject } from '../../src/types.js';
 import { ServerError } from './connection.js';
-import { isWorthAnotherAttempt, isWrite, PlainOperations, type Ids, type Operation } from './plain-operations.js';
+import { isWorthAnotherAttempt, isWrite, PlainOperations, requireAgent, type Ids, type Operation } from './plain-operations.js';
 import { TamperError, type Workspace } from './project.js';
 import { REPEATED, SAME_CALL, saidByServer, told } from './repeated.js';
 
@@ -20,7 +20,6 @@ function checkProject({ op, args, ids }: Wire, outcome: Outcome): Outcome {
   const wanted = op === 'create_project' ? ids?.objectId : args['project_id'];
   return (outcome.result as PlainProject | undefined)?.id === wanted ? outcome : failed(op, 'Do not trust this server right now: it answered with another project. Whether something was changed is not known');
 }
-const wait = (milliseconds: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 /**
  * Projects the server can read, through the same encrypted connection and with the
@@ -161,7 +160,7 @@ export class PlainProjects {
   /** Repeats after a lost connection. The ids make sure that everything is executed once. */
   private async send(wires: readonly Wire[]): Promise<BatchOperationResult[]> {
     const operations = wires.map(({ op, args, ids }) => ({ op, args, ...(ids === undefined ? {} : { operation_id: ids.operationId, object_id: ids.objectId, data_set: ids.dataSet }) }));
-    const since = Date.now();
+    requireAgent();
     for (let attempt = 1; ; attempt++) {
       try {
         const { results } = await this.workspace.api.request<{ results: BatchOperationResult[] }>('POST', '/api/batch', { operations });
@@ -170,8 +169,7 @@ export class PlainProjects {
       } catch (error) {
         // A refusal says nothing about an earlier attempt without an answer
         if (error instanceof ServerError && attempt > 1) throw new Error(told(error), { cause: error });
-        if (error instanceof ServerError || !isWorthAnotherAttempt(attempt, since)) throw error;
-        await wait(300 * attempt);
+        if (error instanceof ServerError || !await isWorthAnotherAttempt(attempt)) throw error;
       }
     }
   }

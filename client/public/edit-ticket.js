@@ -17,7 +17,8 @@
   };
   const route = ({ projectId, id }) => `/api/projects/${projectId}/tickets/${id}`;
   const FIELDS = [['title', 'Title'], ['description', 'Description'], ['priority', 'Priority'], ['blockedReason', 'Blocked reason']];
-  const LABELS = { ...Object.fromEntries(FIELDS), column: 'Status', workType: 'Work type', group: 'Group', assigneeId: 'Assignee', dependsOn: 'dependsOn', comment: 'New comment', attachment: 'Draft or process diagram' };
+  const LABELS = { ...Object.fromEntries(FIELDS), column: 'Status', workType: 'Work type', group: 'Group', assigneeId: 'Assignee', dependsOn: 'dependsOn', comment: 'New comment', attachment: 'Draft or process diagram', deletion: 'Trash' };
+  const DELETIONS = { deleted: 'Moved to the trash', restored: 'Restored' };
 
   function open(title, className, submitKey, submitClass, submit) {
     const dialog = el('dialog', undefined, `language-welcome key-dialog edit-ticket ${className}`);
@@ -107,8 +108,9 @@
   function remove(ticket) {
     let version = ticket.version_id;
     const { dialog, error } = open('Delete ticket', '', 'Delete', 'btn-danger', async () => {
+      let result;
       try {
-        await sendJSON('DELETE', route(ticket), { expected_version: version });
+        result = await sendJSON('DELETE', route(ticket), { expected_version: version });
       } catch (failure) {
         if (!failure.present) throw failure;
         const { ticket: now, changes } = failure.present;
@@ -117,7 +119,7 @@
         const list = el('ul');
         for (const { field, value, agentId } of changes ?? []) {
           const item = el('li');
-          const text = field === 'column' ? columnTitle(value) : field === 'priority' ? priorityMeta(value).label : field === 'assigneeId' ? agents[value]?.name ?? value : value;
+          const text = field === 'column' ? columnTitle(value) : field === 'priority' ? priorityMeta(value).label : field === 'assigneeId' ? agents[value]?.name ?? value : field === 'deletion' ? t(DELETIONS[value]) : value;
           item.append(el('strong', `${t(LABELS[field] ?? field)}${agentId ? ` (${agents[agentId]?.name ?? agentId})` : ''}: `), el('span', text || t('(empty)'), 'edit-ticket-text'));
           list.append(item);
         }
@@ -126,8 +128,15 @@
         else box.append(el('strong', t('The state you have opened no longer exists, probably because a backup was restored. Close this and read the ticket again.')));
         error.before(box);
         name.textContent = now.title;
-        version = now.version_id;
-        error.textContent = t('Not deleted. Check what has changed. Deleting again removes the ticket as it is now.');
+        if (changes) {
+          version = now.version_id;
+          error.textContent = t('Not deleted. Check what has changed. Deleting again removes the ticket as it is now.');
+        } else readFirst('Not deleted.');
+        error.hidden = false;
+        return;
+      }
+      if (!result.deleted) {
+        readFirst('Not deleted. This deletion had already arrived earlier, and the ticket was restored since. Close this and read the ticket again.');
         error.hidden = false;
         return;
       }
@@ -135,6 +144,14 @@
       closeModal();
       await loadBoard(ticket.projectId);
     });
+    /** Nobody has seen what would be deleted now. The ticket behind this shows it, once it is loaded again. */
+    function readFirst(reason) {
+      error.textContent = t(reason);
+      const submit = dialog.querySelector('[type=submit]');
+      submit.hidden = true;
+      dialog.querySelector('form').addEventListener('submit', (event) => { event.preventDefault(); event.stopImmediatePropagation(); }, true);
+      dialog.addEventListener('close', () => { void refreshOpenModal(); });
+    }
     const name = el('p', ticket.title, 'purge-name');
     error.before(name, el('p', t('The ticket moves to the trash with its comments, drafts and process diagrams. You can restore it there.')));
     dialog.showModal();

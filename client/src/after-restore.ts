@@ -1,7 +1,8 @@
 import { sign } from '../../src/e2e/keys.js';
 import { startAccess } from './access.js';
 import { Api } from './api.js';
-import { Past, type ChangeView } from './past.js';
+import { Past } from './past.js';
+import type { ChangeView } from './reading.js';
 import type { Store } from './store.js';
 
 /**

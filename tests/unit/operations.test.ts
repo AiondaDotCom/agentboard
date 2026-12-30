@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PNG } from 'pngjs';
 import { v7 } from 'uuid';
+import { signCard } from '../../src/e2e/entry.js';
+import { generateKeyPair } from '../../src/e2e/keys.js';
 import { AgentboardDB } from '../../src/db/database.js';
 import { EVENTS, PubSub, pubsub } from '../../src/graphql/pubsub.js';
 import { BoardService } from '../../src/services/board.service.js';
@@ -154,7 +156,7 @@ describe('repeated operations', () => {
 
   it('never reuse an id, also not that of an encrypted project or of something deleted for good', () => {
     const encrypted = randomUUID();
-    db.e2e.createProject(encrypted);
+    db.e2e.createProject(encrypted, signCard(encrypted, generateKeyPair()));
     const { id } = run('create_ticket', newTicket()).result as Ticket;
     for (const used of [projectId, id, encrypted]) expect(run('create_project', { name: 'Twin' }, { operation_id: v7(), object_id: used })).toMatchObject({ ok: false, error: 'This id is already in use' });
   });
