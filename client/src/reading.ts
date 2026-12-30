@@ -39,7 +39,7 @@ export function openKeys(projectId: string, keys: readonly WrappedKey[], identit
   const pairs = pairsOf(identity);
   const opened = new Map<number, Uint8Array[]>();
   const hashes = new Set<string>();
-  for (const wrapped of currentFirst(keys, identity)) {
+  for (const wrapped of keys) {
     const pair = pairs.get(wrapped.recipient);
     const hash = wrappedKeyHash(wrapped);
     if (pair === undefined || hashes.has(hash)) continue;
@@ -56,7 +56,7 @@ export function openKeys(projectId: string, keys: readonly WrappedKey[], identit
 /** Only the keys the owner has signed in this history. */
 export function keysOf(chain: Chain, keys: readonly WrappedKey[], identity: Identity): Keys {
   const { access, projectId } = chain;
-  return openKeys(projectId, keys.filter((key) => access.wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key)), identity);
+  return openKeys(projectId, currentFirst(keys, identity).filter((key) => access.wrappedKeys.get(`${String(key.epoch)}/${key.recipient}`) === wrappedKeyHash(key)), identity);
 }
 
 export interface Fitting {
@@ -69,12 +69,18 @@ export interface Fitting {
 }
 
 /**
- * The signed key can be a wrong one: whoever had stolen earlier owner keys could sign that. Every entry
- * is encrypted for its place in this project, so a key that opens one of them is the right one, wherever it comes from.
+ * The key that is signed now can be a wrong one: whoever had stolen earlier owner keys could sign that. Opening
+ * something proves nothing alone, because a member or the thief can write an entry with a key of their own. So only
+ * what an owner has signed in this history counts, and the first one: an epoch begins with its real key.
  */
 export function fittingKeys(chain: Chain, blocksOf: (hash: string, entry: Entry) => readonly (Buffer | null)[], keys: readonly WrappedKey[], identity: Identity): Fitting {
   const signed = keysOf(chain, keys, identity);
-  const known = openKeys(chain.projectId, keys, identity);
+  const order = new Map<string, number>();
+  for (const { seq, admin } of chain.entries) {
+    for (const [place, hash] of Object.entries(admin?.access?.keys ?? {})) if (!order.has(`${place}/${hash}`)) order.set(`${place}/${hash}`, seq);
+  }
+  const listed = keys.flatMap((key) => { const seq = order.get(`${String(key.epoch)}/${key.recipient}/${wrappedKeyHash(key)}`); return seq === undefined ? [] : [{ key, seq }]; });
+  const known = openKeys(chain.projectId, listed.sort((a, b) => a.seq - b.seq).map(({ key }) => key), identity);
   const contents = new Map<number, StoredEntry[]>();
   chain.entries.forEach((entry, index) => {
     if (entry.blocks.length === 0) return;
@@ -87,9 +93,9 @@ export function fittingKeys(chain: Chain, blocksOf: (hash: string, entry: Entry)
     const [own] = signed.get(epoch) ?? [];
     const there = contents.get(epoch) ?? [];
     const fits = (key: Uint8Array): boolean => there.some((stored) => { const { content } = openEntry(stored, key); return content !== 'gone' && 'changes' in content; });
-    const fitting = there.length === 0 ? own : [...own === undefined ? [] : [own], ...all].find(fits);
+    const fitting = there.length === 0 ? own : all.find(fits);
     if (fitting === undefined && there.length > 0) useless.add(epoch);
-    if (fitting !== undefined && fitting !== own) replaced.add(epoch);
+    if (fitting !== undefined && (own === undefined || !Buffer.from(own).equals(fitting))) replaced.add(epoch);
     const key = fitting ?? own;
     if (key !== undefined) found.set(epoch, key);
   }
