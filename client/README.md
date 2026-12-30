@@ -16,7 +16,7 @@ agentboard-client init https://agentboard.example.com   # once: asks for the fin
 agentboard-client ui                                    # opens the board on this computer
 ```
 
-On the server, `npm run keys -- fingerprint` shows its fingerprint. Create a project, click **0 agents** and choose **Create code** to let an agent in.
+On the server, `npm run keys -- fingerprint` shows its fingerprint. Open the full address from the terminal once in each browser; afterwards the address without the token works too. Create a project, click **0 agents** and choose **Create code** to let an agent in.
 
 ## Agent
 

@@ -789,7 +789,7 @@ test('a first setup on the computer of the server shows the admin key, and encry
   await other.close();
 });
 
-test('the local board is closed to everyone without its address', async ({ page, request }) => {
+test('the local board is closed to everyone without its address', async ({ page, request, browser }) => {
   const address = new URL((await setUpOwner(page)).address);
   const token = address.hash.replace('#token=', '');
   const projects = `${address.origin}/api/projects`;
@@ -811,6 +811,16 @@ test('the local board is closed to everyone without its address', async ({ page,
     await expect(page.locator('#local-create')).toBeVisible();
     await expect.poll(() => page.url()).not.toContain(token);
     expect(await page.context().cookies()).toEqual([]);
+    // A new tab or a bookmark works without the token, another browser does not
+    const tab = await page.context().newPage();
+    await tab.goto(address.origin);
+    await expect(tab.locator('#local-create')).toBeVisible();
+    await tab.close();
+    const stranger = await browser.newContext();
+    const theirs = await stranger.newPage();
+    await theirs.goto(address.origin);
+    await expect(theirs.getByText('Open the address that "agentboard-client ui" shows')).toBeVisible();
+    await stranger.close();
     // The page may still be loading, and one navigation ends the other
     await expect(async () => { await page.goto(`http://127.0.0.1:${String((other.address() as AddressInfo).port)}/`); }).toPass();
     await expect.poll(() => seen.length).toBeGreaterThan(1);

@@ -1,18 +1,19 @@
-// Loaded before everything else. The token of this session comes in the address
-// after "#", which browsers never send, and stays in this tab. No cookie: those
-// are shared with every other program that listens on 127.0.0.1.
+// Loaded before everything else. The token comes in the address after "#", which
+// browsers never send. The browser keeps it for this address, so that new tabs and
+// bookmarks work without it. No cookie: those are shared with every other program
+// that listens on 127.0.0.1.
 (() => {
   const takeToken = () => {
     const given = /^#token=([\w-]+)$/.exec(location.hash)?.[1];
     if (!given) return false;
-    sessionStorage.setItem('agentboard.token', given);
+    localStorage.setItem('agentboard.token', given);
     history.replaceState(null, '', location.pathname);
     return true;
   };
   takeToken();
   // The address was opened in a tab that shows the board already
   window.addEventListener('hashchange', () => { if (takeToken()) location.reload(); });
-  const token = sessionStorage.getItem('agentboard.token') ?? '';
+  const token = localStorage.getItem('agentboard.token') ?? '';
 
   const send = window.fetch.bind(window);
   window.fetch = async (address, options = {}) => {

@@ -9,6 +9,7 @@ import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
 import { askHidden, askPipe } from './hidden-input.js';
 import { AllowPlain } from './allow-plain.js';
 import { startAtSamePort } from './board-port.js';
+import { rememberedToken } from './board-token.js';
 import { createMcpServer } from './mcp.js';
 import { parseFingerprint, ServerError } from './connection.js';
 import { readFirstKey } from '../../src/first-key.js';
@@ -117,7 +118,7 @@ async function openBoard(store: Store, door: OwnerDoor, port?: number): Promise<
     board: files('./public/', '../../public/'), local: files('./local/', '../public/'),
     marked: files('./vendor/marked.js', '../../node_modules/marked/lib/marked.umd.js'),
     dompurify: files('./vendor/dompurify.js', '../../node_modules/dompurify/dist/purify.min.js'),
-  });
+  }, rememberedToken(store));
   log(`Open ${await startAtSamePort(ui, store, port)}`);
   return ui;
 }

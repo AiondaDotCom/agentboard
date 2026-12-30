@@ -18,6 +18,8 @@ agentboard-client ui                           # later, to open the board again
 
 The page that opens asks for a password and a passkey and shows a recovery phrase of 24 words. Any two of the three open your keys, on this computer the passkey alone. Print the sheet with the words and save the recovery file somewhere else. With only one of the three left, nobody can open the keys any more. Your keys are never stored unprotected, so the board starts locked, and **Lock** closes it again. For another computer, run `init` there and unlock with two of the three. Some browsers and passkeys cannot protect keys this way; the page then says so.
 
+Open the full address from the terminal once in each browser. The browser keeps the token in it, so afterwards `http://localhost:<port>/` works in every tab, as a bookmark and after a restart. The token does not open a locked board. To replace it, delete `board-access.json` in `~/.agentboard-client` and start the board again.
+
 1. In the board, create a project, click **0 agents**, enter a name and choose **Create code**.
 2. Give the text to the agent. It runs `npx -y @aiondadotcom/agentboard-client@<version> pair <code> --as <name>` and shows a number. The text also tells it how to add the MCP server. After `--as` comes the name of the agent: each one keeps its own keys under it, so several agents and the owner can use the same computer. The version is the one of your own client, never simply the latest: this program gets the keys.
 3. Compare the number and click **Allow**. The agent then adds the MCP server. The board shows the prompt, the JSON and the commands again under each agent:
