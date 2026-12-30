@@ -1,5 +1,7 @@
 # Konzept: Ende-zu-Ende-Verschlüsselung
 
+> **Veraltet:** Dieser Entwurf beschreibt an vielen Stellen noch Format 1, etwa Spalten und Abhängigkeiten im Klartext. Für Format 2 gelten das [Security Paper](e2e-security-paper.md) (Englisch) und die [Formatbeschreibung](e2e-format.md).
+
 Status: Als Prototyp umgesetzt, nur für Testdaten. Der Text beschreibt den Entwurf. Was gebaut ist, steht in der [README](../README.md#end-to-end-encrypted-projects-prototype) und im [Format](e2e-format.md). Verglichen wird mit dem Code-Stand `58513c6` davor.
 
 Dieses Dokument richtet sich an alle, die den Client, die Serveränderungen oder die Prüfung übernehmen. Es legt fest, wovor die Verschlüsselung schützt, wie Schlüssel verteilt werden und woran wir erkennen, dass es funktioniert.

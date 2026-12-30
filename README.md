@@ -349,7 +349,7 @@ flowchart LR
 
 Everything is stored in encrypted blocks of 8 KiB with random ids, filled up to 2, 4, 8 … blocks. Moving a ticket and writing a short comment look the same. The idea comes from [CryFS](https://www.cryfs.org/howitworks). Every block and every project carries the number of its format, so older and newer clients notice each other instead of misreading.
 
-The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design and its limits in [docs/e2e-encryption.md](docs/e2e-encryption.md) (German).
+The format is described in [docs/e2e-format.md](docs/e2e-format.md), the design and its limits in the [security paper](docs/e2e-security-paper.md).
 
 ### Start with encrypted projects
 
