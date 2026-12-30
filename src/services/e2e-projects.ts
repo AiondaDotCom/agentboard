@@ -453,7 +453,8 @@ export class E2eProjectService {
   private requireExactLosses(projectId: string, before: AccessState, after: AccessState, { access, close, remove, lostEpochs = [] }: Admin): void {
     const exact = (ok: boolean): void => { if (!ok) throw new AccessError('changed', 'The list of lost content is not exactly what is missing. Look at the project again'); };
     const { blocks, epochs: missingEpochs } = after.purged ? { blocks: [], epochs: [] } : this.missingParts(before);
-    const epochs = missingEpochs.filter((epoch) => !Object.hasOwn(access?.keys ?? {}, `${String(epoch)}/${keyId(after.owner)}`));
+    // The rules have checked that members come with both kinds of entries, unless the project is gone
+    const epochs = missingEpochs.filter((epoch) => !Object.hasOwn((access as NonNullable<Admin['access']>).keys, `${String(epoch)}/${keyId(after.owner)}`));
     exact(JSON.stringify(lostEpochs) === JSON.stringify(epochs));
     const removed = new Set([...before.removed, ...remove?.blocks ?? []]);
     const given = new Set(close?.lost);
