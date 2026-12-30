@@ -1,6 +1,6 @@
 {
   "name": "@aiondadotcom/agentboard-client",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Client for end-to-end encrypted Agentboard projects",
   "type": "module",
   "bin": { "agentboard-client": "dist/cli.js" },

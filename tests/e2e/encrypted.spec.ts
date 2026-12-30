@@ -439,6 +439,23 @@ test('the owner locks and unlocks, changes the factors and opens a new computer'
   await expect(second.locator('#error')).toContainText('older');
   await other.close();
   expect(errors).toEqual([]);
+
+  // The next start has the same address, so the browser still knows the language
+  await end(program.child);
+  const visitor = await (await browser.newContext({ locale: 'en-US' })).newPage();
+  const start = async (): Promise<string> => {
+    const board = run('owner', 'ui');
+    await visitor.goto(await addressOf(board));
+    await expect(visitor.locator('#passkey-only')).toBeVisible();
+    const { origin } = new URL(visitor.url());
+    const language = await visitor.locator('[data-language-select]').inputValue();
+    await visitor.selectOption('[data-language-select]', 'de');
+    await end(board.child);
+    return `${origin} ${language}`;
+  };
+  const { origin } = new URL(page.url());
+  expect(await start()).toBe(`${origin} en`);
+  expect(await start()).toBe(`${origin} de`);
 });
 
 test('the page of the owner keys speaks the language of the browser, or the chosen one', async ({ browser }) => {

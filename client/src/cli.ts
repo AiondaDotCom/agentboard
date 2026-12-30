@@ -8,6 +8,7 @@ import { fingerprint } from '../../src/e2e/keys.js';
 import { confirmRestore, lostChanges, renewAccess } from './after-restore.js';
 import { askHidden, askPipe } from './hidden-input.js';
 import { AllowPlain } from './allow-plain.js';
+import { startAtSamePort } from './board-port.js';
 import { createMcpServer } from './mcp.js';
 import { parseFingerprint, ServerError } from './connection.js';
 import { readFirstKey } from '../../src/first-key.js';
@@ -112,13 +113,13 @@ const files = (built: string, source: string): string => {
   return existsSync(next) ? next : fileURLToPath(new URL(source, import.meta.url));
 };
 
-async function openBoard(door: OwnerDoor, port?: number): Promise<LocalUi> {
+async function openBoard(store: Store, door: OwnerDoor, port?: number): Promise<LocalUi> {
   const ui = new LocalUi(door, {
     board: files('./public/', '../../public/'), local: files('./local/', '../public/'),
     marked: files('./vendor/marked.js', '../../node_modules/marked/lib/marked.umd.js'),
     dompurify: files('./vendor/dompurify.js', '../../node_modules/dompurify/dist/purify.min.js'),
   });
-  log(`Open ${await ui.start(port)}`);
+  log(`Open ${await startAtSamePort(ui, store, port)}`);
   return ui;
 }
 
@@ -167,7 +168,7 @@ async function main(args: readonly string[]): Promise<void> {
       const server = await ask('Fingerprint of the server', 'AGENTBOARD_SERVER_FINGERPRINT');
       const door = await connectWithFirstKey(store, argument, server, log);
       if (door !== undefined) log('The first admin key of this server was found on this computer. The page shows it, so that you can save it.');
-      await openBoard(door ?? await OwnerDoor.connect(store, argument, server, await askAdminKey(), log));
+      await openBoard(store, door ?? await OwnerDoor.connect(store, argument, server, await askAdminKey(), log));
       return;
     }
     case 'pair': {
@@ -186,7 +187,7 @@ async function main(args: readonly string[]): Promise<void> {
     case 'take-over': {
       if (argument === undefined || argument.startsWith('-')) throw new Error('Name the project: take-over <id>. The board shows its id');
       if (option !== undefined && !['--reject', '--delete-old'].includes(option)) throw new Error(`Unknown option "${option}". Use --reject or --delete-old`);
-      const ui = await openBoard(OwnerDoor.open(store, log));
+      const ui = await openBoard(store, OwnerDoor.open(store, log));
       try {
         log('Unlock there, then continue here.');
         const takeOver = new TakeOver(await ui.unlocked(), argument, dialog);
@@ -212,7 +213,7 @@ async function main(args: readonly string[]): Promise<void> {
         await decide(new Workspace(store.requireIdentity(), store));
         return;
       }
-      const ui = await openBoard(OwnerDoor.open(store, log));
+      const ui = await openBoard(store, OwnerDoor.open(store, log));
       try {
         log('Unlock there, then continue here.');
         await decide(await ui.unlocked());
@@ -246,7 +247,7 @@ async function main(args: readonly string[]): Promise<void> {
       return;
     }
     case 'ui': {
-      await openBoard(OwnerDoor.open(store, log), argument === undefined ? 0 : Number(argument));
+      await openBoard(store, OwnerDoor.open(store, log), argument === undefined ? 0 : Number(argument));
       return;
     }
     case 'mcp':
