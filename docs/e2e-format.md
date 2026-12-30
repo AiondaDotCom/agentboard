@@ -176,7 +176,7 @@ Each entry: `{format, projectId, seq, prev, epoch, time, operationId, author, bl
 
 - `seq` starts at 1, `prev` is the `entry-hash` of the entry before, empty for the first. The hash is over `{entry, sig}`, with the entry without its signature. Two contents therefore always give two chains.
 - Signature, purpose `entry`: all fields except `sig`, exactly as they are. Fields that are missing do not exist in the signed bytes either.
-- `operationId` is random and identifies one attempt. A repeated request is executed once.
+- `operationId` is a UUID and identifies one attempt. That of an agent is a version 7 and contains the time it was made, which `time` shows as well. A repeated request is executed once.
 - `time` is in milliseconds. The server refuses a difference of more than five minutes.
 
 ### Decisions the server carries out: `admin`

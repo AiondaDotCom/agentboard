@@ -192,15 +192,9 @@ A running server also sees sign-ins, IP addresses, and when each client reads an
 
 Projects without encryption still exist and are fully readable by the server.
 
-### Planned: hiding author and time in the database
+### Why author and time stay visible
 
-**This is a plan under review. It is not implemented.** It would protect against a stolen database or backup, not against a running server.
-
-- Normal entries would no longer have `author`, `time` and `sig` in the clear. Hiding only the name is not enough: anybody could try the public keys of all members on an open signature.
-- All three would be in a field `seal` of fixed length, encrypted with a key derived from the project key.
-- A second signature by a write key shared by all members of an epoch would show the server that some member wrote the entry, but not which one.
-- Administrative entries would stay as they are.
-- Costs: the server could no longer reject a wrong personal signature, and storage limits for each agent would need another solution.
+We looked at encrypting both and decided against it. It would only help against a stolen database or backup: a running server sees who signs in and when anyway. Hiding the author also means hiding the signature, because anybody could try the public keys of all members on it. The server could then no longer check personal signatures or limit the storage of each agent, and could not say who wrote an invalid entry.
 
 ## 9. Moving existing projects
 
@@ -257,7 +251,7 @@ CryFS is an encrypted folder for one user, Agentboard a board shared by several 
 | Blocks | Same size, random ids, 16 or 32 KB (its documentation disagrees) | Same size, random ids, 8 KiB |
 | Visible size | Total size only | Size of each change, in steps |
 | Names and structure | Hidden | Hidden, except members |
-| Author and time | No users; file timestamps hidden | Visible; planned to be encrypted in the database |
+| Author and time | No users; file timestamps hidden | Visible |
 | Key protection | Password with scrypt | Two of password, passkey and phrase |
 | Several devices at once | Not supported | Supported |
 | Authorship | None described | Every change signed |
@@ -275,5 +269,5 @@ Sources: [CryFS: How it works](https://www.cryfs.org/howitworks), [Comparison](h
 4. Can a member and the server together show two people different content under the same chain?
 5. Is the rule "the first signed key that opens content" right after a theft of owner keys?
 6. Do the rules for closing entries allow a silent loss of changes?
-7. Does the planned `seal` with a shared write key hide the author in a stolen database? What does it weaken?
-8. Which visible metadata should be hidden next, and at what cost?
+7. Is it right to leave author and time visible, for the reasons in section 8?
+8. Which other visible metadata should be hidden, and at what cost?

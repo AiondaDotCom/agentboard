@@ -60,7 +60,7 @@ Lesbar für den Server:
 - `sig` ist die hybride Signatur (Ed25519 und ML-DSA-65) des Autors über alle übrigen Felder. Es gibt nur diese eine. Sie bindet über `ctHash` jeden Geheimtext.
 - `prev` ist der Hash des vorigen Eintrags samt Signatur. Zwei verschiedene Inhalte ergeben deshalb immer zwei verschiedene Ketten. Kein Mitglied kann mit dem Server zusammen zwei Personen Verschiedenes unter derselben Kette zeigen.
 - `time` steht außen, weil der Server den Zeitpunkt ohnehin kennt. Er lehnt wie heute mehr als fünf Minuten Abweichung ab.
-- `operationId` ist rein zufällig, ohne Uhrzeit.
+- `operationId` ist eine UUID. Bei Agenten enthält sie die Uhrzeit, die auch in `time` steht.
 - `admin` enthält alles, was der Server durchsetzen muss, siehe unten.
 
 Inhalt der Blöcke: `blocks` beginnt mit den Kopfblöcken. Der erste nennt, wie viele es sind. Der Kopf enthält die Änderungen (Art, Ziel, Bezug) und für jeden Inhalt die Block-IDs in ihrer Reihenfolge und die Länge. Werte, Texte und Bilder liegen nur in Inhaltsblöcken. Der Kopf enthält keinen Hash eines Klartexts, also bleibt nach dem Löschen nichts, woran man einen Wert erraten könnte.

@@ -79,7 +79,7 @@ export interface Entry {
   readonly epoch: number;
   /** Milliseconds since 1970 according to the client. */
   readonly time: number;
-  /** Identifies one attempt, so that a repeated request is executed once. Random, without a time in it. */
+  /** Identifies one attempt, so that a repeated request is executed once. A UUID, that of an agent with the time in it. */
   readonly operationId: string;
   readonly author: string;
   readonly blocks: readonly BlockRef[];
