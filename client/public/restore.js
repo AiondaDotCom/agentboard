@@ -272,9 +272,15 @@
     invitation = own;
     const end = () => { clearInterval(own.timer); if (invitation === own) invitation = null; };
     const cancel = button('Cancel', async () => { end(); await send('POST', `/invitations/${id}/reject`).catch(() => undefined); await load(); });
+    const copy = button('Copy', async () => {
+      await navigator.clipboard.writeText(prompt);
+      copy.textContent = `✓ ${t('Copied to the clipboard')}`;
+      copy.classList.add('copied');
+      setTimeout(() => { copy.textContent = t('Copy'); copy.classList.remove('copied'); }, 2000);
+    });
     place.replaceChildren(say('Copy this text into the prompt of the agent. The code works once, for ten minutes.'), make('code', { className: 'restore-prompt', text: prompt }), say('Is the agent still set up with earlier owner keys of yours? Then a person runs this command in a terminal on its computer and types the fingerprint of your keys.'),
       ...warnings.map(({ text, values }) => say(text, values)),
-      make('div', { className: 'door-row' }, button('Copy', () => navigator.clipboard.writeText(prompt)), cancel), waiting);
+      make('div', { className: 'door-row' }, copy, cancel), waiting);
     place.querySelector('button').focus();
     let isAsking = false;
     own.timer = setInterval(() => {

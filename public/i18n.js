@@ -529,6 +529,7 @@
     "This agent no longer exists on the server": "Diesen Agenten gibt es auf dem Server nicht mehr",
     "Choose a name": "Gib einen Namen an",
     "Take over projects": "Projekte übernehmen",
+    "Select all": "Alle auswählen",
     "Take over": "Übernehmen",
     "Reject": "Verwerfen",
     "Start": "Starten",

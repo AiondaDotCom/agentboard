@@ -10,6 +10,23 @@
   };
   const label = (key) => escapeHtml(t(key));
 
+  /** Puts "Select all" above the checkboxes of a list. It has no name, so the form does not send it. */
+  window.addSelectAll = (list) => {
+    const boxes = [...list.querySelectorAll('input[type=checkbox]')];
+    if (boxes.length < 2) return;
+    const row = el(`<label class="dialog-check select-all"><input type="checkbox"><span>${label('Select all')}</span></label>`);
+    const all = row.querySelector('input');
+    const show = () => {
+      const count = boxes.filter((box) => box.checked).length;
+      all.checked = count === boxes.length;
+      all.indeterminate = count > 0 && count < boxes.length;
+    };
+    all.addEventListener('change', () => { for (const box of boxes) box.checked = all.checked; show(); });
+    list.addEventListener('change', show);
+    list.querySelector('legend').after(row);
+    show();
+  };
+
   // The key of the owner decides here, there is no admin key to enter
   document.getElementById('purge-admin-key').required = false;
 
@@ -130,6 +147,7 @@
       <p id="local-error" class="dialog-error" role="alert" hidden></p>
     </dialog>`);
     document.body.append(dialog);
+    window.addSelectAll(dialog.querySelector('.local-projects'));
     dialog.addEventListener('close', () => { clearInterval(polling); dialog.remove(); });
     bindActions(dialog, { close: () => { dialog.close(); } });
     renderMembers(dialog);
@@ -182,7 +200,7 @@
         ${block('Codex', `codex mcp add agentboard-encrypted -- ${mcpCommand(name)}`)}
       </details>
     </details>`);
-    bindActions(help, { 'copy-mcp': (button) => { void navigator.clipboard.writeText(button.previousElementSibling.textContent); } });
+    bindActions(help, { 'copy-mcp': (button) => { copyText(button, button.previousElementSibling.textContent); } });
     return help;
   }
 
@@ -223,7 +241,7 @@
       <div class="dialog-actions"><button type="button" class="btn-copy" data-action="copy">${label('Copy')}</button></div>
       ${warnings(notes)}
       <p id="local-waiting">${label('Waiting for the agent …')}</p>`;
-    bindActions(box, { copy: () => { void navigator.clipboard.writeText(prompt); } });
+    bindActions(box, { copy: (button) => { copyText(button, prompt); } });
     let asked = false;
     polling = setInterval(() => {
       if (asked) return;

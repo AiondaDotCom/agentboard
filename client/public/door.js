@@ -163,7 +163,9 @@
   for (const [button, source] of [['copy-first-key', 'first-key'], ['copy-claude', 'connect-claude'], ['copy-codex', 'connect-codex'], ['copy-json', 'connect-json']]) {
     onClick(button, async () => {
       await navigator.clipboard.writeText($(source).textContent);
-      write($(button), () => t('Copied to the clipboard'));
+      write($(button), () => `✓ ${t('Copied to the clipboard')}`);
+      $(button).classList.add('copied');
+      setTimeout(() => { write($(button), () => t('Copy')); $(button).classList.remove('copied'); }, 2000);
     });
   }
   onClick('print', () => { window.print(); });
