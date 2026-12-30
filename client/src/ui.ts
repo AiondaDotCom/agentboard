@@ -22,6 +22,7 @@ import { AgentProjects } from './agent-projects.js';
 import { ServerError } from './api.js';
 import { reasonOf } from './connection.js';
 import { attachmentRoutes } from './attachment-routes.js';
+import { ignoreClosedBrowser } from './broken-connection.js';
 import { attachmentTitles } from './attachment-view.js';
 import { OwnerChangedError } from '../../src/e2e/owner-change.js';
 import { MessageError } from './message.js';
@@ -104,6 +105,7 @@ export class LocalUi {
     this.sockets = new WebSocketServer({ server: this.server, path: '/graphql', verifyClient: ({ req }: { req: IncomingMessage }): boolean => this.isAllowed(req) });
     this.second.on('request', (req, res) => { this.server.emit('request', req, res); });
     this.second.on('upgrade', (req, socket, head) => { this.server.emit('upgrade', req, socket, head); });
+    this.sockets.on('connection', ignoreClosedBrowser);
     // Only the owner gets this far
     useServer({ schema, context: (): GraphqlContext => ({ isPerson: () => true }) }, this.sockets as unknown as Parameters<typeof useServer>[1]);
   }
