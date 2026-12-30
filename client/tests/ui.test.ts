@@ -207,6 +207,15 @@ it('invites and removes agents', async () => {
   await call('POST', `/api/local/invitations/${String(second.id)}/approve`);
   expect((await also).agentId).toBe(plain);
   expect((await call('GET', '/api/agents')).body.find(({ id }: { id: string }) => id === plain)).toMatchObject({ name: 'Plain', deactivatedAt: null });
+  // To another project and back without a code
+  const { body: other } = await call('POST', '/api/projects', { name: 'Other' });
+  const route = `/api/local/members/${String(agentId)}/projects`;
+  expect((await call('PATCH', route, { add: [other.id] })).status).toBe(200);
+  const views = (await call('GET', '/api/local/members')).body as { id: string }[];
+  expect(views.find(({ id }) => id === agentId)).toMatchObject({ problem: null, stays: true, projects: [{ id: other.id, member: true }, { id: project.id, member: true }] });
+  expect((await call('PATCH', route, { remove: [project.id, other.id] })).status).toBe(200);
+  expect((await call('GET', '/api/agents')).body.find(({ id }: { id: string }) => id === agentId)).toMatchObject({ deactivatedAt: null });
+  expect(await call('PATCH', route, { add: [project.id, 'unknown'] })).toMatchObject({ status: 409, body: { messages: [{ text: 'These projects were changed: {projects}' }, {}, { values: { id: 'unknown' } }] } });
   await call('DELETE', `/api/local/members/${plain}`);
   expect((await call('GET', '/api/agents')).body).toHaveLength(1);
   await call('DELETE', `/api/local/members/${String(agentId)}`);

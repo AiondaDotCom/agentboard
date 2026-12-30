@@ -55,7 +55,7 @@ function membersOf({ state }: Project): MemberView[] {
   });
 }
 
-const nameOf = (project: Project): string => textOf(project.state.texts['name']);
+export const nameOf = (project: Project): string => textOf(project.state.texts['name']);
 
 /** What was deleted has its title only in the history. */
 function disputedIn({ identity }: Workspace, { entries, past }: Project): DisputedView[] {

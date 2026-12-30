@@ -9,6 +9,7 @@ import type { StoredEntry } from '../../src/e2e/wire.js';
 import { DEFAULT_COLUMNS } from '../../src/types.js';
 import { computerOf, memberOf } from '../src/computer.js';
 import { OwnerDoor, type NewPasskey } from '../src/owner.js';
+import { AgentProjects } from '../src/agent-projects.js';
 import { ownerStatus, removeAgent, removeComputer } from '../src/owner-projects.js';
 import type { Project, Workspace } from '../src/project.js';
 import { AllowPlain } from '../src/allow-plain.js';
@@ -651,6 +652,22 @@ describe('agents after a theft', () => {
     expect((await phone.workspace.open(gone.id)).state).toMatchObject({ purged: true, owner: next.identity.owner });
     expect(phone.workspace.problems.size).toBe(0);
     expect(await membersOfTakeOver(phone.workspace)).toEqual([]);
+  });
+
+  it('are added to no other project until every project belongs to the new keys', async () => {
+    const laptop = await setUp();
+    const [one, two] = [await laptop.workspace.create('One', '', DEFAULT_COLUMNS), await laptop.workspace.create('Two', '', DEFAULT_COLUMNS)];
+    const id = (await server.agent(laptop.workspace, 'Hermes', [one.id])).identity.agentId as string;
+    const next = await change(laptop.door);
+    const agents = new AgentProjects(next.workspace);
+    // Whoever had the earlier keys could have signed another key for the agent
+    await changeProject(next.workspace, two.id);
+    await expect(agents.change(id, [two.id], [])).rejects.toThrow(/Nothing was changed.*earlier owner keys/s);
+    await expect(agents.change(id, [], [one.id])).rejects.toThrow(/"One".*earlier owner keys/);
+    await changeProject(next.workspace, one.id);
+    await confirmFor('Hermes', next.identity.keys);
+    await agents.change(id, [two.id], []);
+    expect((await reopen('Hermes').open(two.id)).state.members.map(({ name }) => name)).toContain('Hermes');
   });
 
   it('do not come back after another computer has removed them', async () => {

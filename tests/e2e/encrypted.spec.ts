@@ -891,6 +891,122 @@ async function shoot(page: Page, name: string, fullPage = false): Promise<void> 
   await page.setViewportSize(size);
 }
 
+test('a paired agent gets further projects without a code, and loses single ones', async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.addInitScript(() => { if (window === window.top) localStorage.setItem('agentboard.language', 'en'); });
+  const { address } = await setUpOwner(page);
+  const createProject = (name: string): Promise<string> => page.evaluate(async (given) => {
+    const response = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: given }) });
+    return ((await response.json()) as { id: string }).id;
+  }, name);
+  const createTicket = async (title: string): Promise<void> => {
+    await page.click('#local-create');
+    await page.fill('dialog[open] input[name=title]', title);
+    await page.click('dialog[open] button[type=submit]');
+    await expect(page.locator('.ticket-card', { hasText: title })).toBeVisible();
+  };
+  const [first, second, third] = [await createProject('First project'), await createProject('Second project'), await createProject('Third project')];
+  await page.goto(`${new URL(address).origin}/projects/${first}`);
+  await expect(page.locator('#board')).toBeVisible();
+  await invite(page, 'Hermes');
+  const identity = (): string => fs.readFileSync(path.join(directory, 'Hermes', 'identity.json'), 'utf8');
+  const before = identity();
+  // One connection for the whole test: nothing happens on the computer of the agent
+  const hermes = await connect('Hermes');
+  const titlesIn = async (id: string): Promise<string[]> => ((await hermes('list_tickets', { project_id: id })).data as { title: string }[]).map(({ title }) => title).sort();
+  await expect(hermes('list_tickets', { project_id: second })).rejects.toThrow();
+
+  await page.goto(`${new URL(address).origin}/projects/${second}`);
+  await createTicket('From before');
+  await page.click('#agent-count');
+  const row = page.locator('.agent-row', { hasText: 'Hermes' });
+  const box = (id: string): ReturnType<Page['locator']> => row.locator(`input[value="${id}"]`);
+  const save = row.locator('[type=submit]');
+  await expect(row.locator('.local-membership > p')).toHaveText('Projects: First project');
+  await shoot(page, 'closed');
+  await row.locator('summary', { hasText: 'Choose projects' }).click();
+  await expect(box(first)).toBeChecked();
+  await expect(row).toContainText(second);
+  await expect(save).toBeDisabled();
+  await box(second).check();
+  await shoot(page, 'chosen');
+  await save.click();
+  await expect(row.locator('[role=status]')).toHaveText('Saved.');
+  await expect(row.locator('.local-membership > p')).toHaveText('Projects: First project, Second project');
+  await expect(save).toBeDisabled();
+  await shoot(page, 'saved');
+
+  expect(await titlesIn(second)).toEqual(['From before']);
+  await hermes('create_ticket', { project_id: second, title: 'From Hermes' });
+  await expect(page.locator('.ticket-card', { hasText: 'From Hermes' })).toBeVisible();
+  expect(identity()).toBe(before);
+
+  // One of two does not work. What did stays, and saving again repeats only the other
+  const questions: string[] = [];
+  let answer = false;
+  page.on('dialog', (dialog) => { questions.push(dialog.message()); void (answer ? dialog.accept() : dialog.dismiss()); });
+  await box(second).uncheck();
+  await box(third).check();
+  await save.click();
+  expect(questions[0]).toContain(`Remove Hermes from these projects: Second project (${second})?`);
+  expect(questions[0]).toContain('What it has already read stays known to it.');
+  await expect(box(second)).not.toBeChecked();
+  expect(await titlesIn(second)).toEqual(['From Hermes', 'From before']);
+  answer = true;
+  await page.route('**/api/local/members/*/projects', async (route) => {
+    const { add, remove } = route.request().postDataJSON() as { add: string[]; remove: string[] };
+    await route.continue({ postData: JSON.stringify({ add: [...add, 'unknown'], remove }) });
+  }, { times: 1 });
+  await save.click();
+  await expect(row.locator('[role=alert]')).toHaveText(/These projects were changed: "Second project".*"Third project".*not changed.*"unknown" \(unknown\): Project not found/s);
+  await shoot(page, 'partly');
+  await expect(row.locator('.local-membership > p')).toHaveText('Projects: First project, Third project');
+
+  // New content of the project it was removed from stays secret, also from the running program
+  await page.click('dialog[open] [data-action=close]');
+  await createTicket('After the removal');
+  await expect(hermes('list_tickets', { project_id: second })).rejects.toThrow();
+  await expect(hermes('create_ticket', { project_id: second, title: 'x' })).rejects.toThrow();
+  await expect(page.locator('.ticket-card')).toHaveCount(3);
+  expect((await hermes('list_projects')).filter(({ error }: { error?: string }) => error === undefined).map(({ id }: { id: string }) => id).sort()).toEqual([first, third].sort());
+  await hermes('create_ticket', { project_id: third, title: 'Goes on' });
+
+  // Without any project it stays there, and comes back without a code
+  await page.click('#agent-count');
+  await row.locator('summary', { hasText: 'Choose projects' }).click();
+  await row.locator('.select-all input').check();
+  await row.locator('.select-all input').uncheck();
+  await save.click();
+  await expect(row.locator('.local-membership > p')).toHaveText('Set up, but in no project at the moment.');
+  expect(questions.at(-1)).toContain('stays set up');
+  await expect(hermes('list_tickets', { project_id: first })).rejects.toThrow();
+  await box(second).check();
+  await save.click();
+  await expect(row.locator('.local-membership > p')).toHaveText('Projects: Second project');
+  expect(await titlesIn(second)).toEqual(['After the removal', 'From Hermes', 'From before']);
+  expect(identity()).toBe(before);
+
+  // Whoever cannot be added can still be removed, and the reasons are translated
+  await page.route('**/api/local/members', async (route) => {
+    const views = await (await route.fetch()).json() as { problem: unknown; projects: { id: string; name: string; deleted: boolean; problem: unknown }[] }[];
+    for (const view of views) {
+      view.problem = { text: 'This agent has two different keys in your projects. One of them may be outdated or stolen, so it cannot be added to projects. Invite it again with a new code, or remove it from all projects.' };
+      for (const project of view.projects) if (project.id === first) Object.assign(project, { name: 'A project with a much longer name that needs more than one line on a phone', problem: { text: 'Waits until you finish the restore of the server' } });
+    }
+    await route.fulfill({ json: views });
+  });
+  await page.click('dialog[open] [data-action=close]');
+  await page.evaluate(() => { (window as unknown as { i18n: { setLanguage: (value: string) => void } }).i18n.setLanguage('de'); });
+  await page.click('#agent-count');
+  await row.locator('summary', { hasText: 'Projekte wählen' }).click();
+  await expect(row).toContainText('zwei verschiedene Schlüssel');
+  await expect(row).toContainText('Wartet, bis du die Rücksicherung des Servers abgeschlossen hast');
+  await expect(box(first)).toBeDisabled();
+  await expect(box(third)).toBeDisabled();
+  await expect(box(second)).toBeEnabled();
+  await shoot(page, 'refused');
+});
+
 test('the owner takes over a readable project in the board, with its agents and files', async ({ page, browser }) => {
   test.setTimeout(90_000);
   const errors: string[] = [];

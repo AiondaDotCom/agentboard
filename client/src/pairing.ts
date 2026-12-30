@@ -6,11 +6,12 @@ import {
 } from '../../src/e2e/pairing.js';
 import { formerOwners } from '../../src/e2e/owner-change.js';
 import { startAccess } from './access.js';
+import { readProjects } from './agent-projects.js';
 import { Api, ServerError } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import { listOf } from './owner-projects.js';
 import type { Approval } from './prepared-agents.js';
-import { Project, type Workspace } from './project.js';
+import type { Project, Workspace } from './project.js';
 import { Restore, waitingProjects } from './restore.js';
 import { confirmOwner } from './replace-owner.js';
 import type { Identity, Store } from './store.js';
@@ -138,19 +139,9 @@ export class Invitation {
     if (waiting.size > 0) await new Restore(this.workspace).grant(agent.id, chosen.filter((id) => waiting.has(id)));
   }
 
-  /** For projects that wait for the owner, the copies here have to do: the server has older ones or none. */
   private async projects(waiting: ReadonlySet<string>, hadKey: boolean): Promise<Project[]> {
-    const { api, directory, identity, problems, store } = this.workspace;
-    const unreadable: string[] = [];
-    let projects: Project[];
-    if (waiting.size === 0) {
-      projects = await this.workspace.refresh();
-      unreadable.push(...[...problems.keys()].filter((id) => id !== 'project-directory'));
-    } else {
-      const opened = (await this.workspace.ids()).all.map(async (id) => (waiting.has(id) ? new Project(id, identity, api, store)
-        : this.workspace.open(id).catch(() => { unreadable.push(id); return null; })));
-      projects = (await Promise.all(opened)).filter((project) => project !== null && (waiting.has(project.id) || !project.state.purged)) as Project[];
-    }
+    const { directory } = this.workspace;
+    const { projects, unreadable } = await readProjects(this.workspace, waiting);
     // Nobody can be a member of a project the owner has given up
     const missing = unreadable.filter((id) => this.projectIds.includes(id) || (hadKey && !directory.isGivenUp(id)));
     if (missing.length === 0) return projects;

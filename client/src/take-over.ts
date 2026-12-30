@@ -5,6 +5,7 @@ import { BoardRuleError, ORIGIN } from '../../src/e2e/board.js';
 import type { Decided } from '../../src/e2e/directory.js';
 import type { ChainHead, Member } from '../../src/e2e/entry.js';
 import { releaseTakeover } from '../../src/e2e/history.js';
+import { knownAgents } from './agent-projects.js';
 import { ServerError } from './api.js';
 import { message, MessageError, type Message } from './message.js';
 import { readIfThere, readSource } from './only-there.js';
@@ -357,29 +358,13 @@ export class TakeOver {
     return new TakeoverPlan(source, { ...origin, groups: Object.fromEntries(groups) }, members);
   }
 
-  /**
-   * Agents the owner has already paired. Everything about them was signed by the
-   * owner, but not which key is the newest: the server decides about the order.
-   * So an agent with two keys is in `ambiguous` and gets no access.
-   */
-  private knownAgents(): { known: Member[]; ambiguous: Member[] } {
-    const membersOf = (projects: readonly Project[]): Member[] => projects.flatMap(({ state }) => state.members.filter((member) => member.computer !== true));
-    const prepared = this.workspace.prepared.list();
-    const keys = new Map<string, Set<string>>();
-    // The trash counts as well: an old key may only be left there
-    for (const { agentId, keys: publicKeys } of [...prepared, ...membersOf(this.projects)]) keys.set(agentId, (keys.get(agentId) ?? new Set()).add(keyId(publicKeys)));
-    const agents = [...new Map([...this.workspace.preparedAgents(), ...membersOf(this.projects.filter(({ state }) => state.deleted === null))].map((member) => [member.agentId, member])).values()];
-    const isClear = ({ agentId }: Member): boolean => keys.get(agentId)?.size === 1;
-    return { known: agents.filter(isClear), ambiguous: agents.filter((member) => !isClear(member)) };
-  }
-
   private async chooseMembers({ tickets, agents, project }: TakeoverSource): Promise<Member[]> {
     // It could contain another key of an agent
     const unreadable = [...this.workspace.problems.keys()].find((id) => id !== 'project-directory');
     if (unreadable !== undefined) throw new MessageError(message('The encrypted project {id} cannot be read at the moment, so it is not certain which keys your agents have. Nothing was changed. Try again later.', { id: unreadable }));
     const outdated = this.projects.filter(({ isOutdated }) => isOutdated);
     if (outdated.length > 0) throw new MessageError(message('These projects still belong to the earlier owner keys: {projects}. Whoever has those keys could have added an agent there. Nothing was changed. First change all projects to the new keys, under "Owner keys and computers".', { projects: listOf(outdated) }));
-    const { known, ambiguous } = this.knownAgents();
+    const { known, ambiguous } = knownAgents(this.workspace, this.projects);
     if (ambiguous.length > 0) {
       this.dialog.say(message('These agents have two different keys in your projects, so they get no access: {names}. One of the keys may be outdated or stolen. Pair these agents again, or remove them from all projects. You can also invite them after the release.', { names: ambiguous.map(({ agentId, name }) => `${name} (${agentId})`).join(', ') }));
     }
