@@ -15,8 +15,10 @@ import { Invitation, pairAgent } from '../src/pairing.js';
 import { replaceOwner } from '../src/replace-owner.js';
 import type { Entry } from '../../src/e2e/entry.js';
 import type { StoredEntry } from '../../src/e2e/wire.js';
+import type { DraftVersion } from '../../src/e2e/attachments.js';
 import { signOwnerLine } from '../../src/e2e/owner-change.js';
 import { saveDraft } from '../src/attachments.js';
+import { htmlOf } from '../src/attachment-view.js';
 import type { Identity } from '../src/store.js';
 import { forged } from './forge.js';
 import { blocksLeft, contentOf, loseBlocks, snapshot, storedIn } from './losing.js';
@@ -58,8 +60,8 @@ const newSplit = async ({ door }: Computer, password = OLD): Promise<Factors> =>
   await door.protect(factors);
   return factors;
 };
-const newKeys = async ({ door }: Computer): Promise<Computer & { factors: Factors }> => {
-  const factors = newFactors(door, NEW);
+const newKeys = async ({ door }: Computer, password = NEW): Promise<Computer & { factors: Factors }> => {
+  const factors = newFactors(door, password);
   return { ...at(door, await door.change({ ...factors, adminKey: ADMIN_KEY })), factors };
 };
 /** Which of these blocks the server still has. */
@@ -970,12 +972,13 @@ it('Inhalt, den ein anderer Verlauf entfernt hat, fehlt beim letzten Lesen: the 
   expect([...closed.state.tickets.values()].map((each) => each.texts['title'])).toEqual(['First epoch', 'Second epoch']);
 });
 
-it('Neu umhüllter Projektschlüssel fehlt in der Sicherung: what can be read with the former one is in the board that is written down', async () => {
+it.each([false, true])('Neu umhüllter Projektschlüssel fehlt in der Sicherung: what can be read with the former one stays, and the server gets the key back (owner keys changed once more: %s)', async (isAgain) => {
   const laptop = await setUp();
   const project = await laptop.workspace.create('One', '', DEFAULT_COLUMNS);
   const { id } = project;
   const ticket = await project.createTicket({ title: 'First epoch', description: 'Readable' });
   await project.addComment(ticket, 'Also readable');
+  await saveDraft(project, ticket, { title: 'Screen', html: '<p>Draft</p>' });
   const own = project.state.members;
   await project.setMembers([...own, { agentId: 'agent-gone', name: 'Gone', keys: generateKeyPair().publicKeys }]);
   await project.setMembers(own);
@@ -989,11 +992,22 @@ it('Neu umhüllter Projektschlüssel fehlt in der Sicherung: what can be read wi
   const backup = server.backup();
   server.replaceAndRun(backup);
   putBack();
-  const { workspace } = await enter('laptop', back.factors);
+  const entered = await enter('laptop', back.factors);
+  const { workspace, factors } = isAgain ? await newKeys(entered, 'third-Horse9battery staple') : { ...entered, factors: back.factors };
   const restore = new Restore(workspace);
   const found = (await restore.view()).projects.find((each) => each.id === id) as ProjectRestore;
-  expect(found).toMatchObject({ missingEpochs: [1], withheld: false, formerOwner: false, name: 'One' });
-  const closed = await restore.close(id, { head: found.head as ReviewedHead, acceptLost: true });
+  expect(found).toMatchObject({ missing: [], missingEpochs: [], heldEpochs: [1], withheld: false, formerOwner: isAgain, name: 'One' });
+  if (isAgain) await expect(restore.requireUndisputed(id)).rejects.toThrow(/A project key is missing/);
+  // Nothing is lost, so nothing has to be given up: the server gets the key back
+  const closed = await restore.close(id, { head: found.head as ReviewedHead, confirmOwner: isAgain });
+  expect(closed.entries.filter(({ admin }) => admin?.lostEpochs !== undefined || admin?.remove !== undefined)).toEqual([]);
   expect(ticketViews(closed).map(({ title }) => title).sort()).toEqual(['First epoch', 'Second epoch']);
   expect(closed.state.tickets.get(ticket)).toMatchObject({ texts: { description: 'Readable' }, comments: [{ body: 'Also readable' }] });
+  expect((await restore.view()).projects.find((each) => each.id === id)).toBeUndefined();
+  // Files are not in the new board, but in their old blocks. Everybody can open them, also a new agent
+  const hermes = await server.agent(workspace, 'Hermes', [id]);
+  for (const each of [closed, await (await enter('fresh', factors)).workspace.open(id), await hermes.open(id)]) {
+    expect(titles(each).sort()).toEqual(['First epoch', 'Second epoch']);
+    expect(htmlOf(each, each.state.tickets.get(ticket)?.drafts[0]?.versions[0] as DraftVersion)).toBe('<p>Draft</p>');
+  }
 });

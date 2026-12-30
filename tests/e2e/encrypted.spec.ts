@@ -1234,7 +1234,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
       history('a', { current: true, orders: [hash('e')], disputed: [deletion], takeover: 'released', changes: [change(5, 'ticket.create', 't1', { title: 'Pay by invoice', description: 'Customers ask for it' }), change(6, 'comment.create', 't1', { body: 'Agreed with the bank' })] }),
       history('b', { recommended: true, changes: [change(5, 'ticket.update', 't2', {}, { column: 'done', assignee: 'g1' })] }),
     ],
-    disputed: false, withheld: false, stuck: null, formerOwner: true, back: { seq: 4, hash: hash('0'), until: time, takeover: 'running' }, missingEpochs: [2], missingPeriods: [{ epoch: 2, from: time, until: time }], steps: [],
+    disputed: false, withheld: false, stuck: null, formerOwner: true, back: { seq: 4, hash: hash('0'), until: time, takeover: 'running' }, missingEpochs: [2], heldEpochs: [], missingPeriods: [{ epoch: 2, from: time, until: time }], steps: [],
     onlyHere: { digest: hash('9'), isOldThere: false, tickets: [{ id: 't1', title: 'Pay by invoice', parts: ['the whole ticket'] }, { id: 't2', title: 'Login fails', parts: ['comments', 'drafts'] }] },
     gaps: [{ missingUntil: 11, known: [{ seq: 12, kinds: ['ticket.create'] }] }],
     missing: [
@@ -1251,7 +1251,7 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
     columns: [{ id: 'backlog', title: 'Backlog' }, { id: 'done', title: 'Done' }], tickets: { t1: 'Pay by invoice', t2: 'Login fails' },
   };
   const stuck = {
-    ...project, id: 'p2', name: 'p2', head: null, formerOwner: false, back: null, until: null, takeover: null, histories: [], gaps: [], missing: [], missingEpochs: [], missingPeriods: [], orders: [], computers: [], agents: [], onlyHere: null,
+    ...project, id: 'p2', name: 'p2', head: null, formerOwner: false, back: null, until: null, takeover: null, histories: [], gaps: [], missing: [], missingEpochs: [], heldEpochs: [], missingPeriods: [], orders: [], computers: [], agents: [], onlyHere: null,
     problem: 'The history of this project is damaged or incomplete in every copy so far. Nobody can check who was allowed to write, so the project stays locked. Set up more agents or computers that have a copy',
     stuck: { source: 'old1', sourceExists: false, givenUp: false },
   };
@@ -1476,6 +1476,19 @@ test('nothing is given up after a restore without an explicit answer', async ({ 
   await expect(content).not.toContainText('Something was deleted for good');
   await expect(content).not.toContainText('what was deleted');
   await shoot(page, 'restore-11-key', true);
+  // This computer still has the key, so nothing has to be given up
+  view.projects = [{ ...keyOnly, formerOwner: false, problem: null, computers: [], missingEpochs: [], heldEpochs: [2] }] as unknown as typeof view.projects;
+  await page.reload();
+  await expect(content).toContainText('this computer still has it');
+  await expect(content).not.toContainText('accept the loss');
+  await shoot(page, 'restore-11-held', true);
+  await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
+  await expect(content).toContainText('this computer still has it');
+  await expect(content).not.toContainText('I give up');
+  await shoot(page, 'restore-11-held-finish', true);
+  view.projects = [keyOnly] as unknown as typeof view.projects;
+  await page.goto(`${board}/restore.html#1`);
+  await page.reload();
   await page.locator('#steps button', { hasText: 'Decide' }).press('Enter');
   await expect(question).toHaveText('Is this your project?');
   view.projects = [{ ...keyOnly, disputed: true, histories: [project.histories[0]] }] as unknown as typeof view.projects;

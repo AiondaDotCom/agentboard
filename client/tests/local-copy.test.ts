@@ -610,7 +610,7 @@ it('nothing is signed if something the owner has just read would be missing', as
   await project.sync();
   const { head, members } = project.state;
   const shown = project.state.tickets.get(ticket) as BoardTicket;
-  const close = (board: BoardState, purged: readonly string[] = []): Promise<void> => project.close({ number: 1, set: 's', dropped: [], missing: [], lostEpochs: [], members, purge: { project: false, tickets: new Set(purged), blocks: [] } }, head, { entries: new Map(), keys: new Map(), board });
+  const close = (board: BoardState, purged: readonly string[] = []): Promise<void> => project.close({ number: 1, set: 's', dropped: [], missing: [], lostEpochs: [], members, purge: { project: false, tickets: new Set(purged), blocks: [] } }, head, { entries: new Map(), keys: new Map(), held: new Set(), board });
   const withTicket = (each: BoardTicket): BoardState => ({ ...project.state, tickets: new Map([...project.state.tickets, [each.id, each]]) });
   const other = randomUUID();
   for (const board of [

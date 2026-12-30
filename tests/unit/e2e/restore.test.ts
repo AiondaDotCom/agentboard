@@ -297,13 +297,25 @@ it('Projektschlüssel fehlt nach einem Wechsel der Eigentümerschlüssel: the ch
   expect((await post(forge.ownerChange(members(), { lost: [1], remove }))).body.error).toMatch(/not exactly/);
   sql('DELETE FROM sealed_keys WHERE epoch = 1');
   expect((await statusOf()).missing.epochs).toEqual([1]);
-  expect((await post(forge.ownerChange(members()))).body.error).toMatch(/not exactly/);
   // Nobody can read these any more, so nothing of them stays
   expect((await post(forge.ownerChange(members(), { lost: [1] }))).body.error).toMatch(/not exactly/);
   expect((await post(forge.ownerChange(members(), { lost: [1], remove }))).status).toBe(200);
   expect(blocksAt(1)).toEqual([null, null]);
   expect((await statusOf()).missing).toEqual(NO_GAPS);
   expect((await close()).status).toBe(200);
+});
+
+it('Projektschlüssel fehlt nach einem Wechsel der Eigentümerschlüssel, der Eigentümer hat ihn noch: the change brings it back', async () => {
+  backup();
+  const next = generateKeyPair();
+  forge.confirm(next);
+  restore();
+  await send('put', '/owner', person, { keys: next.publicKeys, line: signOwnerLine(next, [owner.publicKeys]), approval: signOwnerChange(owner, next.publicKeys, [owner.publicKeys]) });
+  sql('DELETE FROM sealed_keys WHERE epoch = 1');
+  const before = blocksAt(1);
+  expect((await post(forge.ownerChange(members()))).status).toBe(200);
+  expect((await statusOf()).missing).toEqual(NO_GAPS);
+  expect(blocksAt(1)).toEqual(before);
 });
 
 describe('check access', () => {
@@ -1010,6 +1022,24 @@ describe('lost content', () => {
     expect([...forge.state.lostEpochs]).toEqual([1]);
     expect((await statusOf()).missing).toEqual(NO_GAPS);
     expect([blocksAt(first.entry.seq), blocksAt(later.entry.seq)]).toEqual([[null, null], later.blocks]);
+  });
+
+  it('Projektschlüssel einer Epoche fehlt, der Eigentümer hat ihn noch: it comes back with the closing entry, and nothing is given up', async () => {
+    const first = await write(hermes);
+    await must(forge.membership(members().slice(0, 1)));
+    await write(hermes);
+    await restoreNow();
+    sql('DELETE FROM sealed_keys WHERE epoch = 1');
+    const closing = forge.closing((await status()).set);
+    const { access } = closing.entry.admin as Required<Admin>;
+    const again = forge.access(members(), [1, forge.state.epoch + 1], []);
+    // Both at once is not exact either
+    const remove = { blocks: forge.sent.slice(0, 2).flatMap(idsOf), rejected: [] };
+    const signed = (more: object): Submission => forge.sign(forge.owner, { admin: { ...closing.entry.admin, access: { ...access, keys: again.access.keys }, ...more }, keys: again.keys, epoch: forge.state.epoch + 1, count: 2 });
+    expect((await send('post', entries(), person, signed({ lostEpochs: [1], remove }))).body.error).toMatch(/not exactly/);
+    await must(signed({}));
+    expect((await statusOf()).missing).toEqual(NO_GAPS);
+    expect(blocksAt(first.entry.seq)).toEqual(first.blocks);
   });
 
   it('Erster Eintrag beschädigt, ein Agent hat ihn: brings the whole history, and the owner chooses it', async () => {

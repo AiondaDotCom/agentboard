@@ -447,12 +447,13 @@ export class E2eProjectService {
 
   /**
    * The owner accepts exactly what is gone: nothing may be left open, and nothing given
-   * up that is there. Without its head or its project key, nobody could say later which
+   * up that is there. A project key can come back with the entry, wrapped again. Without its head or its project key, nobody could say later which
    * ticket a block belongs to. So everything of such an entry has to be removed for good.
    */
-  private requireExactLosses(projectId: string, before: AccessState, after: AccessState, { close, remove, lostEpochs = [] }: Admin): void {
+  private requireExactLosses(projectId: string, before: AccessState, after: AccessState, { access, close, remove, lostEpochs = [] }: Admin): void {
     const exact = (ok: boolean): void => { if (!ok) throw new AccessError('changed', 'The list of lost content is not exactly what is missing. Look at the project again'); };
-    const { blocks, epochs } = after.purged ? { blocks: [], epochs: [] } : this.missingParts(before);
+    const { blocks, epochs: missingEpochs } = after.purged ? { blocks: [], epochs: [] } : this.missingParts(before);
+    const epochs = missingEpochs.filter((epoch) => !Object.hasOwn(access?.keys ?? {}, `${String(epoch)}/${keyId(after.owner)}`));
     exact(JSON.stringify(lostEpochs) === JSON.stringify(epochs));
     const removed = new Set([...before.removed, ...remove?.blocks ?? []]);
     const given = new Set(close?.lost);

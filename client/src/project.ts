@@ -60,6 +60,8 @@ export interface Seen {
   readonly entries: ReadonlyMap<string, StoredEntry>;
   /** By epoch. A key can be here for former keys of the owner only. */
   readonly keys: ReadonlyMap<number, Uint8Array>;
+  /** Epochs of which the server has no key for the owner any more, but this computer has one. They are wrapped again. */
+  readonly held: ReadonlySet<number>;
   /** The board all of that leads to. */
   readonly board: BoardState;
 }
@@ -82,6 +84,8 @@ interface Draft {
   keys: WrappedKey[];
   /** Key of a new epoch. Used from the moment the server has accepted the change. */
   key?: Uint8Array;
+  /** Keys of earlier epochs that are wrapped again for everyone, see `Seen.held`. */
+  held?: ReadonlyMap<number, Uint8Array>;
   /** Blocks the entry has at least. */
   count?: number;
   /** The time the caller was already told. */
@@ -536,14 +540,14 @@ export class Project {
       const own = computer === undefined ? [] : [memberOf(computer)];
       // Every computer has a new key now. The one in the list could be known to the thief
       const members = [...this.current.members.filter((member) => confirmed.has(keyId(member.keys)) && member.computer !== true), ...own];
-      const next = this.replaceMembers(draft, members, true, []);
+      const next = this.replaceMembers(this.withHeld(draft, seen), members, true, []);
       const access = next.admin?.access as NonNullable<Admin['access']>;
       if (lostEpochs.length === 0) return { ...next, admin: { owner: true, card, access } };
       const away = new Set([...this.current.away].filter((id) => !access.removed.includes(id)));
       const board = this.recovered(seen);
       return {
         ...next, changes: stateChanges(requireAll(repaired(board, members, away, draft.author), seen)),
-        admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs), rejected: this.rejectedIn(board) } },
+        admin: { owner: true, card, access, lostEpochs, remove: { blocks: this.unreadableBlocks(lostEpochs, seen), rejected: this.rejectedIn(board) } },
       };
     }, 'new owner');
   }
@@ -554,14 +558,14 @@ export class Project {
       if (head.hash !== this.chain.head.hash) throw new BoardRuleError('changed', 'The project was changed since you looked at it. Look at it again');
       const close = { number, set, dropped, lost: [] };
       if (this.current.purged) return { ...draft, admin: { close } };
-      const next = this.replaceMembers(draft, members, true, [], true);
+      const next = this.replaceMembers(this.withHeld(draft, seen), members, true, [], true);
       const access = next.admin?.access as NonNullable<Admin['access']>;
       const epochs = lostEpochs.length === 0 ? {} : { lostEpochs };
       if (purge.project) {
         const { seq, hash } = this.current.deleted ?? head;
         return { ...next, admin: { close, access, ...epochs, project: { step: 'purge', refers: { seq, hash } } } };
       }
-      const blocks = new Set([...this.unreadableBlocks(lostEpochs), ...purge.blocks, ...[...purge.tickets].flatMap((id) => this.blocksOfTicket(id))].filter((id) => !this.current.removed.has(id)));
+      const blocks = new Set([...this.unreadableBlocks(lostEpochs, seen), ...purge.blocks, ...[...purge.tickets].flatMap((id) => this.blocksOfTicket(id))].filter((id) => !this.current.removed.has(id)));
       const isRunning = this.current.takeover?.status === 'running';
       // What is written down can contain more than the board so far, so its verdict counts
       const board = isRunning ? this.current : this.recovered(seen);
@@ -592,9 +596,14 @@ export class Project {
     return buildBoard(this.id, this.identity.owner, steps, recovering(removed));
   }
 
+  /** The server has lost the keys the owner had there, so what was signed about them does not help anybody any more. */
+  private withHeld(draft: Draft, seen?: Seen): Draft {
+    return { ...draft, held: new Map([...seen?.held ?? []].map((epoch) => [epoch, seen?.keys.get(epoch) as Uint8Array])) };
+  }
+
   /** `isKeeping`: whoever is missing in the list is only not back yet. */
   private replaceMembers(draft: Draft, members: readonly Member[], isNewEpoch: boolean, gone: readonly string[], isKeeping = false): Draft {
-    const keys = new Map(this.projectKeys);
+    const keys = new Map([...this.projectKeys, ...draft.held ?? []]);
     const next = { ...draft, ...(isNewEpoch ? { epoch: this.current.epoch + 1, key: newKey() } : {}) };
     if (next.key !== undefined) keys.set(next.epoch, next.key);
     const isListed = (id: string): boolean => members.some(({ agentId }) => agentId === id);
@@ -608,7 +617,7 @@ export class Project {
     for (const recipient of [this.identity.owner, ...members.map((member) => member.keys)]) {
       for (const [epoch, key] of keys) {
         // The current key for everyone, older ones only for whoever does not have them yet
-        if (epoch === draft.epoch || !known.has(`${String(epoch)}/${keyId(recipient)}`)) draft.keys.push(wrapProjectKey(key, this.id, epoch, recipient));
+        if (epoch === draft.epoch || draft.held?.has(epoch) === true || !known.has(`${String(epoch)}/${keyId(recipient)}`)) draft.keys.push(wrapProjectKey(key, this.id, epoch, recipient));
       }
     }
     return { members, removed, keys: Object.fromEntries(draft.keys.map((key) => [`${String(key.epoch)}/${key.recipient}`, wrappedKeyHash(key)])) };
@@ -696,8 +705,11 @@ export class Project {
   }
 
   /** Entries nobody can open any more: no one could tell later which of their blocks belong to a ticket that is deleted. */
-  private unreadableBlocks(lostEpochs: readonly number[]): string[] {
-    return this.steps.flatMap(({ entry, content }) => (content === 'gone' || lostEpochs.includes(entry.epoch) ? entry.blocks.map(({ id }) => id) : [])).filter((id) => !this.current.removed.has(id));
+  private unreadableBlocks(lostEpochs: readonly number[], seen?: Seen): string[] {
+    // What only a key for former keys of the owner opens can be read as well
+    const steps = seen === undefined || seen.held.size === 0 ? this.steps
+      : this.chain.steps((entry, hash) => this.store.blocks(this.id, { entry, hash }), new Map([...this.projectKeys, ...[...seen.keys].filter(([epoch]) => seen.held.has(epoch))]));
+    return steps.flatMap(({ entry, content }) => (content === 'gone' || lostEpochs.includes(entry.epoch) ? entry.blocks.map(({ id }) => id) : [])).filter((id) => !this.current.removed.has(id));
   }
 
   /**
@@ -854,7 +866,7 @@ export class Project {
           const body = { ...stored, keys: draft.keys };
           const head = await this.send(() => deliver?.(body) ?? this.api.call('POST', isNew ? '/projects' : route`/projects/${this.id}/entries`, body));
           if (head.hash === entryHash(entry)) {
-            this.take(chain, [stored], draft.keys, draft.key === undefined ? new Map() : new Map([[draft.epoch, draft.key]]));
+            this.take(chain, [stored], draft.keys, draft.key === undefined ? new Map() : new Map([...draft.held ?? [], [draft.epoch, draft.key]]));
             return undefined;
           }
         } catch (error) {

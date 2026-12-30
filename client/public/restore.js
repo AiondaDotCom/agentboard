@@ -151,7 +151,8 @@
     if (isWithoutRestore()) {
       const isClosing = hasDecisions();
       return [
-        ...(open.some(isKeyless) ? [say('A project key is gone on the server and on this computer. The project can only be used again when a computer or agent brings the key back, or when you accept the loss.', {}, 'restore-text')] : []),
+        ...(open.some(({ heldEpochs }) => heldEpochs.length > 0) ? [say(HELD, {}, 'restore-text')] : []),
+        ...(open.some((project) => isKeyless(project) && project.missingEpochs.length > 0) ? [say('A project key is gone on the server and on this computer. The project can only be used again when a computer or agent brings the key back, or when you accept the loss.', {}, 'restore-text')] : []),
         ...(open.length > 0 && open.every(isKeyless) ? [] : [say(isClosing ? 'A restore was finished, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too, so that changes disappear.' : 'Something was deleted for good, signed with earlier owner keys of yours. Perhaps you did that yourself before you changed the keys. But somebody who has stolen the earlier keys could have done it too.', {}, 'restore-text')]),
         list([t('These projects can only be read until you have decided: {count}', { count: open.length })]),
         make('h3', { text: t('You can take your time') }),
@@ -192,9 +193,9 @@
   // ---- 3 Bring back, and 5 set up agents ----
 
   /** What was given up does not wait for anything any more. */
-  const isWaiting = ({ open, disputed, stuck, missingEpochs }) => (open || disputed || missingEpochs.length > 0) && !stuck?.givenUp;
+  const isWaiting = ({ open, disputed, stuck, missingEpochs, heldEpochs }) => (open || disputed || missingEpochs.length + heldEpochs.length > 0) && !stuck?.givenUp;
   /** Only a key is gone, without a restore. */
-  const isKeyless = ({ open, disputed, missingEpochs }) => !open && !disputed && missingEpochs.length > 0;
+  const isKeyless = ({ open, disputed, missingEpochs, heldEpochs }) => !open && !disputed && missingEpochs.length + heldEpochs.length > 0;
   /** Deletions of a former key wait here, but nobody has restored a backup. The first look decides: a choice locks the project like a restore. */
   const isWithoutRestore = () => notes.withoutRestore === true;
   const looksWithoutRestore = () => view.projects.some((project) => !project.open && isWaiting(project)) && !view.projects.some(({ open }) => open) && !view.agents.some(({ suspended }) => suspended) && view.refused.length === 0;
@@ -334,7 +335,7 @@
 
   /** Whoever comes back with something new changes what has to be decided. */
   function draftOf(project) {
-    const about = JSON.stringify([project.head, project.histories.map(({ hash }) => hash), project.missing, project.missingEpochs, project.gaps, project.orders, project.steps, project.onlyHere?.digest]);
+    const about = JSON.stringify([project.head, project.histories.map(({ hash }) => hash), project.missing, project.missingEpochs, project.heldEpochs, project.gaps, project.orders, project.steps, project.onlyHere?.digest]);
     const known = drafts.get(project.id);
     if (known?.about === about) return known;
     const draft = { about, at: 0, choice: known?.choice, confirmed: [], owner: false, computers: new Set(), orders: new Set(), lost: false, gaps: false, dropped: false, alone: false, onlyHere: false };
@@ -507,6 +508,8 @@
     check(t('Go on without them'), draft.alone, (isOn) => { draft.alone = isOn; }, { must: true }),
   ];
 
+  const HELD = 'The server has lost a project key, but this computer still has it. Once you finish the project, the server gets it back. Nothing is lost by that.';
+
   /** The last one: everything that was answered, before it is signed. */
   function askFinish(project, draft) {
     const ready = readyAgents(project);
@@ -527,6 +530,7 @@
         ...closings.map((order) => t('Restore finished on {time}, as you have confirmed', { time: time(order.time) })),
         ...chosen.map((order) => [t('Deleted for good, as you have confirmed: {what}', { what: orderText(order) }), ...workLost(order)]),
       ])]),
+      ...(project.heldEpochs.length === 0 ? [] : [say(HELD)]),
       ...(project.takeover === null || [...certain, ...chosen].every((order) => order.project || order.tickets.length === 0) ? [] : [say('This project was taken over from a readable one. The original tickets there are not deleted by this.')]),
       ...(project.purged ? [] : [make('details', { open: silentIn(project).length === 0 }, make('summary', { text: t('Who can use the project afterwards') }),
         list([t('You, on this computer'), ...computers.map(({ name }) => t('You, on {name}', { name })), ...ready.map(({ name }) => t('{name}, set up again', { name }))]),
@@ -623,7 +627,7 @@
   function showProject(project) {
     if (project.withheld) return showWithheld(project);
     // Without a project key, the keys of the owner cannot be changed there. Then it is finished here
-    if (project.disputed && !project.open && project.histories.length === 1 && project.missingEpochs.length === 0) return showDeletions(project);
+    if (project.disputed && !project.open && project.histories.length === 1 && project.missingEpochs.length + project.heldEpochs.length === 0) return showDeletions(project);
     const isNewer = currentOf(project)?.newer === true;
     if (project.problem !== null && (!project.formerOwner || isNewer)) {
       // Another history can still be one this version understands

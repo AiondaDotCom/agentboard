@@ -85,6 +85,8 @@ export interface ProjectRestore {
   readonly missing: readonly MissingView[];
   /** Epochs whose project key no copy has. Their texts are lost with it. */
   readonly missingEpochs: readonly number[];
+  /** Gone on the server, but this computer has the key. Finishing the project puts it back. */
+  readonly heldEpochs: readonly number[];
   readonly orders: readonly OrderView[];
   /** Computers of the owner. An agent becomes a member when it is set up again. */
   readonly computers: readonly MemberChoice[];
@@ -186,9 +188,9 @@ const headOf = (entries: readonly Entry[], length = entries.length): ChainHead =
   return last === undefined ? { seq: 0, hash: '' } : { seq: last.seq, hash: entryHash(last) };
 };
 const timeAt = (entries: readonly Entry[], length = entries.length): string => new Date(entries[length - 1]?.time ?? 0).toISOString();
-const reviewed = ({ state, histories, pieces, missing, orders }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
+const reviewed = ({ state, histories, pieces, missing, orders, seen }: Loaded, set: string, agents: readonly Member[]): ReviewedHead => ({
   ...state.head, review: createHash('sha256').update(JSON.stringify([
-    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
+    histories.map(({ tip }) => tip).sort(), pieces.map((piece) => piece.map(({ entry }) => entryHash(entry))).sort(), missing, [...seen.held], orders.map(({ entry, certain }) => [entryHash(entry), certain]).sort(), set, agents.map(({ agentId, keys }) => [agentId, keyId(keys)]).sort(),
   ])).digest('hex'),
 });
 /** The highest closing number, then the longest one. */
@@ -273,7 +275,7 @@ export class Restore {
   private async project(status: RestoreProject, all: RestoreStatus): Promise<{ view: ProjectRestore; agents: string[] }> {
     const empty = {
       id: status.id, open: status.open, name: status.id, deleted: false, purged: false, withheld: false, head: status.head === null ? null : { ...status.head, review: '' }, until: null, closing: status.closing, takeover: null, stuck: null, formerOwner: false, back: null, steps: [], onlyHere: null,
-      histories: [], gaps: [], missing: [], missingEpochs: status.missing.epochs, orders: [], computers: [], agents: [],
+      histories: [], gaps: [], missing: [], missingEpochs: status.missing.epochs, heldEpochs: [], orders: [], computers: [], agents: [],
     };
     if (status.head === null) {
       const stuck = await this.stuck(status.id);
@@ -310,7 +312,7 @@ export class Restore {
     const takeoverAt = (seq: number): string | null => chain.states[seq - 1]?.takeover?.status ?? null;
     const view: ProjectRestore = {
       ...empty, head: reviewed(loaded, all.set, ready), name: loaded.title, deleted: state.deleted !== null, purged: state.purged, until: timeAt(main), takeover: state.takeover?.status ?? null,
-      problem: withheld ? WITHHELD : isUnknown ? NEWER : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, formerOwner: isOutdated,
+      problem: withheld ? WITHHELD : isUnknown ? NEWER : isOutdated ? OUTDATED : null, withheld, missingEpochs: missing.epochs, heldEpochs: [...loaded.seen.held], formerOwner: isOutdated,
       back: loaded.back === null ? null : { ...loaded.back, until: timeAt(main, loaded.back.seq), takeover: takeoverAt(loaded.back.seq) },
       onlyHere,
       steps: this.steps(loaded).map((step) => ({ ...step, until: timeAt(main, step.seq), takeover: takeoverAt(step.seq) })),
@@ -391,7 +393,7 @@ export class Restore {
     const chain = Chain.start(id, identity).with(main.map(({ entry }) => entry));
     // What is missing and which histories there are was said about this one
     if (status.head !== null && chain.states[status.head.seq - 1]?.head.hash !== status.head.hash) throw new BoardRuleError('changed', CHANGED);
-    const { others, missing, withheld: isLacking } = own.combine(chain, main, given.entries, status.missing);
+    const { others, missing: lacking, withheld: isLacking } = own.combine(chain, main, given.entries, status.missing);
     const filled = own.fill(main, others, [...keys, ...given.keys]);
     const known = new Map([...filled.others, ...filled.counted].map((stored) => [entryHash(stored.entry), stored]));
     const read = (tip: Chain): Omit<History, 'chain'> & { steps: Step[] } => ({ tip: tip.head.hash, ...readHistory(tip, (hash) => known.get(hash)?.blocks ?? [], filled.keys, identity) });
@@ -459,7 +461,14 @@ export class Restore {
     const { removed } = state;
     // Calculated like the one that is going to be written down, but only from what is here now
     const whole = chain.steps((entry, hash) => (known.get(hash)?.blocks ?? []).map((data, index) => (removed.has(entry.blocks[index]?.id as string) ? null : data)), keysHere);
-    const seen = { entries: known, keys: keysHere, board: buildBoard(id, identity.owner, whole, recovering(removed)) };
+    // Only a key that opens something: a wrong one would make the entries unreadable for good, although they look saved
+    const opens = (epoch: number): boolean => {
+      const there = whole.filter(({ entry, content }) => entry.epoch === epoch && content !== 'gone');
+      return there.length === 0 || there.some(({ content }) => content !== 'gone' && 'changes' in content);
+    };
+    const held = new Set(lacking.epochs.filter((epoch) => keysHere.has(epoch) && opens(epoch)));
+    const missing = { ...lacking, epochs: lacking.epochs.filter((epoch) => !held.has(epoch)) };
+    const seen = { entries: known, keys: keysHere, held, board: buildBoard(id, identity.owner, whole, recovering(removed)) };
     // A piece belongs to no checked history, so it can come after a change of the rules nobody sees
     const isHidden = histories.some(({ board }) => isNewer(board)) || pieces.flat().some(({ entry }) => (entry.admin?.rules ?? 0) > RULES && this.isFromOwner(entry));
     return {
@@ -555,7 +564,7 @@ export class Restore {
     const entries = loaded?.chain.entries ?? this.workspace.store.entries(id);
     if (head !== undefined && headOf(entries).hash !== head.hash) throw new BoardRuleError('changed', 'The project was changed since you looked at it. Compare its members again');
     if (!this.disputed(entries).every((entry) => confirmed.includes(entryHash(entry)))) throw new BoardRuleError('invalid', `${DISPUTED}. Both are on the page about the restored backup`);
-    if (loaded !== undefined && loaded.chain.isOutdated && loaded.missing.epochs.length > 0) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or confirm on the page about the restored backup that it is lost');
+    if (loaded !== undefined && loaded.chain.isOutdated && loaded.missing.epochs.length + loaded.seen.held.size > 0) throw new BoardRuleError('invalid', 'A project key is missing. Wait for more computers, or decide on the page about the restored backup how it goes on');
   }
 
   /** Signs what the owner has decided about one project. */
@@ -603,7 +612,7 @@ export class Restore {
       // Another answer of the server than the one before
       if (project.state.head.hash !== head.hash) throw new BoardRuleError('changed', CHANGED);
       // Named as missing or given: otherwise every other client would find out only after the signature
-      if (!state.purged && !isGone && project.unopened().some((epoch) => !epochs.includes(epoch))) throw new BoardRuleError('invalid', KEY_WITHHELD);
+      if (!state.purged && !isGone && project.unopened().some((epoch) => !epochs.includes(epoch) && !seen.held.has(epoch))) throw new BoardRuleError('invalid', KEY_WITHHELD);
       // The same for content, which would be written down as gone without a word
       const named = new Set([...missing.blocks.map((block) => block.id), ...gone]);
       if (!state.purged && !isGone && project.unexplained.some((block) => !named.has(block))) throw new BoardRuleError('invalid', CONTENT_WITHHELD);
