@@ -58,8 +58,7 @@ const HELP = `agentboard-client – end-to-end encrypted Agentboard projects
                   use the same computer
 
 Files are kept in ~/.agentboard-client, with --as in ~/.agentboard-client-<name>.
-AGENTBOARD_CLIENT_HOME names another directory.
-Prototype: use it with test data only.`;
+AGENTBOARD_CLIENT_HOME names another directory.`;
 
 /** Never from the arguments: they are visible to other programs and end up in the shell history. */
 async function ask(question: string, variable: string, read = askValue): Promise<string> {

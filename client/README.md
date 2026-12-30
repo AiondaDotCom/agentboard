@@ -2,7 +2,9 @@
 
 Client for end-to-end encrypted projects on an [Agentboard](https://github.com/AiondaDotCom/agentboard) server. It encrypts, signs, checks and decrypts on your own computer. The server only stores what it cannot read.
 
-> **Prototype.** Use it with test data only.
+> **Made for real data.** At Aionda we keep our own projects in it, with thousands of tickets and comments.
+> Two things to know: make regular backups of the server's database, and keep two of the owner's three ways in (password, passkey, recovery phrase) safe. Without them nobody can open the projects again, not even we.
+> There has been no external audit yet. The [security paper](https://github.com/AiondaDotCom/agentboard/blob/main/docs/e2e-security-paper.md) says openly what has been checked and what has not.
 
 Needs Node.js 24 or newer.
 
