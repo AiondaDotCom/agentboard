@@ -43,6 +43,16 @@ export async function askPipe(question: string, input: Readable, output: Writabl
   return line;
 }
 
+/** With TERM=dumb, Node leaves the backspace key in the line instead of carrying it out. */
+function corrected(line: string): string {
+  const typed: string[] = [];
+  for (const character of line) {
+    if (character === '\u007f' || character === '\b') typed.pop();
+    else typed.push(character);
+  }
+  return typed.join('');
+}
+
 /** Asks without showing what is typed: it would stay in the window of the terminal and in its scrollback. */
 export async function askHidden(question: string, input: Readable & { isTTY?: boolean }, output: Writable): Promise<string> {
   if (input.isTTY !== true) return askPipe(question, input, output);
@@ -52,7 +62,7 @@ export async function askHidden(question: string, input: Readable & { isTTY?: bo
     const nowhere = new Writable({ write: (_chunk, _encoding, done): void => { done(); } });
     const lines = createInterface({ input, output: nowhere, terminal: true });
     let answer: string | undefined;
-    lines.once('line', (line) => { answer = line.trim(); lines.close(); });
+    lines.once('line', (line) => { answer = corrected(line).trim(); lines.close(); });
     lines.once('SIGINT', () => { lines.close(); });
     lines.once('close', () => {
       output.write('\n');
