@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { askHidden, readLine } from '../src/hidden-input.js';
 
 const terminal = (): { input: PassThrough & { isTTY: boolean }; output: PassThrough; seen: () => string } => {
@@ -10,7 +10,10 @@ const terminal = (): { input: PassThrough & { isTTY: boolean }; output: PassThro
 };
 
 describe('a secret typed in the terminal', () => {
-  it('is never shown, also not after a correction', async () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each(['xterm-256color', 'dumb'])('is never shown, also not after a correction (TERM=%s)', async (term) => {
+    vi.stubEnv('TERM', term);
     const { input, output, seen } = terminal();
     const answer = askHidden('Admin key: ', input, output);
     input.write('secretX');
