@@ -19,6 +19,7 @@
     "build:client": "tsc -p client && node client/build.mjs",
     "test:client": "vitest run --config client/vitest.config.ts --coverage",
     "test:e2e": "playwright test",
+    "test:coverage:all": "node scripts/coverage.mjs",
     "screenshots": "npm run build && npm run build:client && node scripts/capture-readme.mjs"
   },
   "keywords": [

@@ -4,11 +4,17 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test as base } from '@playwright/test';
 import { ADMIN_KEY } from './admin-key.js';
 import { AgentboardDB } from '../../src/db/database.js';
+import { recordBrowser } from './coverage.js';
 
 export * from '@playwright/test';
+
+// Set by npm run test:coverage:all. Everything the tests start inherits it from here
+const coverage = process.env['AGENTBOARD_COVERAGE'];
+if (coverage !== undefined) process.env['NODE_OPTIONS'] = `${process.env['NODE_OPTIONS'] ?? ''} --import ${pathToFileURL(path.resolve('scripts/coverage-process.mjs')).href}`;
 
 async function freePort(): Promise<number> {
   const probe = createServer().listen(0, '127.0.0.1');
@@ -25,6 +31,12 @@ async function freePort(): Promise<number> {
  * file would count the entries of the others.
  */
 export const test = base.extend<object, { server: string }>({
+  browser: [async ({ browser }, use): Promise<void> => {
+    if (coverage === undefined) { await use(browser); return; }
+    const save = recordBrowser(browser, coverage);
+    await use(browser);
+    await save();
+  }, { scope: 'worker' }],
   server: [async ({}, use): Promise<void> => {
     const dir = mkdtempSync(path.join(tmpdir(), 'agentboard-e2e-'));
     process.env['DB_PATH'] = path.join(dir, 'e2e.db');
@@ -47,7 +59,7 @@ export const test = base.extend<object, { server: string }>({
       await use(url);
     } finally {
       if (child.exitCode === null) {
-        child.kill('SIGKILL');
+        child.kill();
         await once(child, 'exit');
       }
       rmSync(dir, { recursive: true, force: true });

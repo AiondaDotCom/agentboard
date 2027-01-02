@@ -400,9 +400,12 @@ Inviting agents, taking over existing projects, stolen computers and restored ba
 | `npm run test:coverage` | Unit tests with coverage of the backend |
 | `npm run test:client` | Tests of `agentboard-client` |
 | `npm run test:e2e` | Browser tests for desktop and phone |
+| `npm run test:coverage:all` | All of these tests, with coverage of the whole application |
 | `npm run screenshots` | Take all pictures of this page again |
 
 `npm run screenshots` needs Google Chrome. It starts its own servers with temporary databases and never touches a running board.
+
+`npm run test:coverage:all` counts the executable lines of server, client and both frontends in the same way, whether unit tests, the browser or a process started by the browser tests ran them, and files that no test loads count as not covered. It prints every file and the total, and fails below 80 %; options go to Playwright, for example `npm run test:coverage:all -- --workers=2`.
 
 Built with TypeScript, Express, better-sqlite3, Apollo Server, `@modelcontextprotocol/sdk` and a frontend in plain JavaScript. Tested with Vitest and Playwright.
 
